@@ -143,6 +143,33 @@ def upload_evidence(report, images):
         raise
 
 
+def confirm_button_maintenance(button, performed_on, title, description, worker_id, worker_name, name, affected):
+    next_due = (next_date(performed_on, button.maintenance_interval, button.maintenance_unit)
+                if button.maintenance_interval else None)
+    LatestMaintenance.objects.update_or_create(
+        maintenance_key=button.maintenance_key,
+        defaults=dict(title=title, description=description, performed_on=performed_on),
+    )
+    if next_due:
+        button.last_maintenance = performed_on
+        button.next_maintenance = next_due
+        button.save(update_fields=['last_maintenance', 'next_maintenance'])
+    active_notices(button).delete()
+    confirmations = []
+    for recipient in sorted(affected):
+        message = (f'Tu mantención fue aceptada con éxito. {name} · Plano {button.plan.name}.'
+                   if recipient == worker_id else '')
+        item, _ = MaintenanceNotification.objects.update_or_create(
+            kind=MaintenanceNotification.Kind.CONFIRMED, maintenance_key=button.maintenance_key, recipient_id=recipient,
+            defaults=dict(responsible_id=worker_id, responsible_name=worker_name,
+                          last_maintenance=performed_on, due_date=next_due, plan_name=button.plan.name,
+                          button_name=name, day=timezone.localdate(), button_deleted=False,
+                          message=message),
+        )
+        confirmations.append(item.pk)
+    reset_push(MaintenanceNotification.objects.filter(pk__in=confirmations))
+
+
 @transaction.atomic
 def review_report(report, reviewer, *, accept):
     button = published_button(report.maintenance_key, lock=True)
@@ -164,28 +191,8 @@ def review_report(report, reviewer, *, accept):
         if not same_cycle:
             raise ValidationError('La programación cambió. Rechaza este reporte para cerrar la revisión.')
         performed_on = timezone.localdate(report.created_at)
-        next_due = next_date(performed_on, button.maintenance_interval, button.maintenance_unit)
-        LatestMaintenance.objects.update_or_create(
-            maintenance_key=report.maintenance_key,
-            defaults=dict(title=report.title, description=report.description, performed_on=performed_on),
-        )
-        button.last_maintenance = performed_on
-        button.next_maintenance = next_due
-        button.save(update_fields=['last_maintenance', 'next_maintenance'])
-        active_notices(button).delete()
-        confirmations = []
-        for recipient in sorted(affected):
-            message = (f'Tu mantención fue aceptada con éxito. {report.button_name} · Plano {button.plan.name}.'
-                       if recipient == report.submitted_by_id else '')
-            item, _ = MaintenanceNotification.objects.update_or_create(
-                kind=MaintenanceNotification.Kind.CONFIRMED, maintenance_key=button.maintenance_key, recipient_id=recipient,
-                defaults=dict(responsible_id=report.submitted_by_id, responsible_name=report.responsible_name,
-                              last_maintenance=performed_on, due_date=next_due, plan_name=button.plan.name,
-                              button_name=report.button_name, day=timezone.localdate(), button_deleted=False,
-                              message=message),
-            )
-            confirmations.append(item.pk)
-        reset_push(MaintenanceNotification.objects.filter(pk__in=confirmations))
+        confirm_button_maintenance(button, performed_on, report.title, report.description, report.submitted_by_id,
+                                   report.responsible_name, report.button_name, affected)
     elif button.next_maintenance and report.submitted_by in responsible:
         active_notices(button).filter(recipient=report.submitted_by).delete()
         MaintenanceNotification.objects.create(
@@ -278,6 +285,8 @@ def archive_plan_buttons(plan, buttons):
 
 
 def cleanup_reports():
+    from .repair_evidence import cleanup_repair_evidence
+    cleanup_repair_evidence()
     cutoff = timezone.now() - timedelta(hours=1)
     MaintenanceSubmission.objects.filter(
         status=MaintenanceSubmission.Status.UPLOADING, created_at__lt=cutoff,

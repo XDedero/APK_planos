@@ -111,6 +111,8 @@ def marker_data(marker):
         'button_color': marker.button_color, 'show_description': marker.show_description,
         'maintenance': schedule_data(marker),
         'maintenance_required': marker.maintenance_required,
+        'has_maintenance_defects': bool(marker.maintenance_defects),
+        'has_unscheduled_maintenance_result': marker.has_unscheduled_maintenance_result,
         'details_url': reverse('button_details', args=['pdf', marker.pk]),
         '_plan_button': True,
         'sheet_name': marker.sheet_name,
@@ -193,7 +195,8 @@ def import_pdf(request):
         return error_response('El archivo no es un PDF válido o está dañado.')
     finally:
         upload.seek(0)
-    plan = PdfPlan(name=upload.name, size=upload.size, imported_by=request.user, pages=pages)
+    plan = PdfPlan(name=upload.name, size=upload.size, imported_by=request.user,
+                   owner_username=request.user.get_username(), pages=pages)
     try:
         with transaction.atomic():
             plan.source.save(upload.name, upload, save=False)

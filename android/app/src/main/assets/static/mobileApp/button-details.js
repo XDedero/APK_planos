@@ -6,7 +6,7 @@
     dialog.tabIndex = -1;
     dialog.setAttribute('aria-labelledby', 'buttonDetailsTitle');
     dialog.innerHTML = `
-      <div class="modal-dialog modal-dialog-centered">
+      <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
         <div class="modal-content rounded-4 shadow">
           <div class="modal-header">
             <div class="min-w-0"><h2 class="modal-title fs-5 text-break" id="buttonDetailsTitle">Descripción del botón</h2>
@@ -34,6 +34,36 @@
               ${window.buttonMaintenanceForm.fields('buttonDetails')}
               ${window.buttonMaintenanceForm.assignmentFields('buttonDetails')}
               <button type="button" class="btn btn-outline-secondary btn-sm mb-3" id="buttonDetailsClearMaintenance">Quitar programación</button>
+              <fieldset class="border rounded p-3 mb-3" id="buttonDetailsDefects">
+                <legend class="float-none w-auto px-1 mb-2 fs-6">Desperfectos <small class="text-muted">(opcional)</small></legend>
+                <p class="small text-secondary mb-2">Una urgencia mayor a 7,0 alerta al administrador principal. Puedes avisar también a un usuario con cualquier nivel de urgencia.</p>
+                <div id="buttonDetailsDefectRows"></div>
+                <button type="button" class="btn btn-outline-secondary btn-sm" id="buttonDetailsAddDefect">Añadir desperfecto</button>
+              </fieldset>
+              <template id="buttonDetailsDefectRow">
+                <div class="border rounded p-2 mb-2">
+                  <div class="row g-2">
+                    <label class="col-12 col-sm-6">Pieza
+                      <input class="form-control form-control-sm" name="key" maxlength="100" required>
+                    </label>
+                    <label class="col-12 col-sm-6">Urgencia (1 a 10)
+                      <input type="number" class="form-control form-control-sm" name="urgency" min="1" max="10" step="any" required>
+                    </label>
+                    <label class="col-12">Desperfecto
+                      <textarea class="form-control form-control-sm" name="value" maxlength="2000" rows="2" required></textarea>
+                    </label>
+                    <label class="col-12">Avisar a un usuario (opcional)
+                      <select class="form-select form-select-sm" name="recipient"></select>
+                    </label>
+                    <label class="col-12" data-repair-control hidden>
+                      <input type="checkbox" class="form-check-input me-1" name="assign_repair">
+                      Asignar el arreglo al usuario avisado
+                    </label>
+                    <span class="small text-secondary" data-repair-status hidden>Arreglo asignado · Pendiente de confirmación</span>
+                  </div>
+                  <button type="button" class="btn btn-outline-secondary btn-sm mt-2">Quitar desperfecto</button>
+                </div>
+              </template>
             </div>
             <p id="buttonDetailsMaintenanceStatus" class="alert alert-warning mb-3 py-2" role="status" hidden></p>
             <dl id="buttonDetailsMaintenanceSummary" class="button-details-list border rounded p-3 mb-3" hidden>
@@ -45,6 +75,10 @@
               <h3 class="h6 mb-2">Última mantención confirmada</h3>
               <p class="small mb-1"><strong id="buttonDetailsMaintenanceResultTitle"></strong> · <time id="buttonDetailsMaintenanceResultDate"></time></p>
               <p id="buttonDetailsMaintenanceResultDescription" class="small text-break mb-0" style="white-space: pre-wrap"></p>
+            </section>
+            <section id="buttonDetailsDefectSummary" class="border rounded p-3 mb-3" hidden>
+              <h3 class="h6 mb-1">Desperfectos</h3>
+              <dl class="button-details-list mb-0"></dl>
             </section>
             <div id="buttonDetailsRows"></div>
             <button type="button" class="btn btn-outline-secondary btn-sm mt-2" id="buttonDetailsAdd" hidden>Añadir descripción</button>
@@ -68,6 +102,8 @@
     const maintenanceForm = window.buttonMaintenanceForm.connect('buttonDetails');
     const assignmentForm = window.buttonMaintenanceForm.connectAssignment('buttonDetails');
     const controls = ['Edit', 'EditMaintenance', 'ClearMaintenance', 'Save', 'Cancel', 'Add', 'Assign', 'Excel'];
+    const defectRows = byId('DefectRows');
+    const urgencyFormat = new Intl.NumberFormat('es-CL', { minimumFractionDigits: 1, maximumFractionDigits: 16 });
     let current = null;
 
     function status(message, error = false) {
@@ -132,6 +168,71 @@
         }
     }
 
+    function addDefect(defect = {}) {
+        const row = byId('DefectRow').content.firstElementChild.cloneNode(true);
+        for (const field of ['key', 'value', 'urgency']) row.querySelector(`[name="${field}"]`).value = defect[field] ?? '';
+        const recipient = row.querySelector('select');
+        recipient.add(new Option('Ningún usuario adicional', ''));
+        for (const { value, label } of current.data.defect_recipient_options) recipient.add(new Option(label, value));
+        if (defect.recipient && ![...recipient.options].some(option => option.value === defect.recipient)) {
+            recipient.add(new Option('Usuario no disponible', defect.recipient));
+        }
+        recipient.value = defect.recipient || '';
+        const checkbox = row.querySelector('[name="assign_repair"]');
+        row.dataset.repairId = defect.repair_id || '';
+        checkbox.checked = Boolean(defect.repair_id);
+        const locked = current.data.locked_repairs.includes(defect.repair_id);
+        row.querySelector('[data-repair-control]').hidden = !current.data.can_assign_repair;
+        row.querySelector('[data-repair-status]').hidden = !locked;
+        function updateAssignment() {
+            const eligible = current.data.defect_recipient_options.find(option => option.value === recipient.value)?.can_repair;
+            checkbox.disabled = locked || !eligible;
+            if (!locked && !eligible) checkbox.checked = false;
+        }
+        recipient.onchange = updateAssignment;
+        updateAssignment();
+        if (locked) {
+            for (const field of row.querySelectorAll('input, textarea, select, button')) field.disabled = true;
+        }
+        row.querySelector('button').onclick = () => {
+            row.remove();
+            byId('AddDefect').focus();
+        };
+        defectRows.append(row);
+        return row;
+    }
+
+    function readDefects() {
+        return [...defectRows.children].map(row => {
+            const [key, urgency, value, recipient] = row.querySelectorAll('input, textarea, select');
+            if (!key.value.trim() || !value.value.trim()) throw new Error('Completa la pieza y su desperfecto.');
+            if (!urgency.validity.valid) throw new Error('Indica una urgencia entre 1 y 10.');
+            const result = { key: key.value.trim(), value: value.value.trim(), urgency: urgency.valueAsNumber, recipient: recipient.value };
+            if (row.dataset.repairId) result.repair_id = row.dataset.repairId;
+            const assigned = row.querySelector('[name="assign_repair"]').checked;
+            if (assigned !== Boolean(result.repair_id)) result.assign_repair = assigned;
+            return result;
+        });
+    }
+
+    function renderDefectSummary(defects, editing) {
+        const section = byId('DefectSummary');
+        section.hidden = editing || !defects?.length;
+        const list = section.querySelector('dl');
+        list.replaceChildren();
+        if (section.hidden) return;
+        for (const { key, value, urgency } of defects) {
+            const row = document.createElement('div');
+            const piece = document.createElement('dt'), description = document.createElement('dd');
+            const severity = document.createElement('strong');
+            piece.textContent = key;
+            severity.textContent = `Urgencia ${urgencyFormat.format(urgency)}/10`;
+            description.append(severity, document.createElement('br'), value);
+            row.append(piece, description);
+            list.append(row);
+        }
+    }
+
     function render(context) {
         const { data, editing, saving, options } = context;
         const mode = context.mode || 'description';
@@ -145,6 +246,7 @@
         byId('MaintenanceEditor').hidden = !editing || mode !== 'maintenance';
         byId('ClearMaintenance').hidden = !data?.maintenance || data.maintenance_required;
         byId('MaintenanceSummary').hidden = editing || !data?.maintenance;
+        renderDefectSummary(data?.maintenance_defects, editing);
         const latest = data?.latest_maintenance;
         byId('MaintenanceResult').hidden = editing || !latest;
         if (latest) {
@@ -180,6 +282,7 @@
         for (const control of byId('Appearance').querySelectorAll('input')) control.disabled = saving;
         byId('Maintenance').disabled = saving;
         byId('Assignment').disabled = saving;
+        byId('Defects').disabled = saving;
         for (const control of byId('Rows').querySelectorAll('input,textarea,button')) control.disabled = saving;
         byId('Color').disabled = saving || !byId('CustomColor').checked;
     }
@@ -222,6 +325,8 @@
             maintenanceForm.set(current.data.maintenance);
             maintenanceForm.setRequired(current.data.maintenance_required);
             assignmentForm.set(current.data.maintenance_assignment);
+            defectRows.replaceChildren();
+            for (const defect of current.data.maintenance_defects) addDefect(defect);
         }
         render(current);
         status('');
@@ -231,6 +336,7 @@
     byId('Edit').onclick = () => startEdit('description');
     byId('EditMaintenance').onclick = () => startEdit('maintenance');
     byId('ClearMaintenance').onclick = () => maintenanceForm.set(null);
+    byId('AddDefect').onclick = () => addDefect().querySelector('input').focus();
     byId('CustomColor').onchange = () => { byId('Color').disabled = !byId('CustomColor').checked; };
     byId('Add').onclick = () => {
         if (!current?.editing || current.draft.length >= 64) return;
@@ -257,6 +363,8 @@
             try {
                 data.maintenance = maintenanceForm.read();
                 data.maintenance_assignment = assignmentForm.read();
+                const defects = readDefects();
+                if (JSON.stringify(defects) !== JSON.stringify(context.data.maintenance_defects)) data.maintenance_defects = defects;
             }
             catch (error) { status(error.message, true); return; }
         }

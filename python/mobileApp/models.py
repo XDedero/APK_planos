@@ -265,6 +265,7 @@ class ButtonSource(models.Model):
     maintenance_key = models.UUIDField(null=True, blank=True, editable=False, db_index=True)
     maintenance_responsibles = models.JSONField(null=True, blank=True, editable=False)
     maintenance_supervisors = models.JSONField(null=True, blank=True, editable=False)
+    maintenance_defects = models.JSONField(default=list, blank=True)
     last_maintenance = models.DateField(null=True, blank=True)
     maintenance_interval = models.PositiveSmallIntegerField(null=True, blank=True)
     maintenance_unit = models.CharField(max_length=6, choices=MaintenanceUnit.choices, blank=True)
@@ -283,6 +284,11 @@ class ButtonSource(models.Model):
     @property
     def maintenance_required(self):
         return bool(self.category_id and self.category.maintenance_required)
+
+    @property
+    def has_unscheduled_maintenance_result(self):
+        return bool(self.maintenance_key and not self.next_maintenance
+                    and LatestMaintenance.objects.filter(pk=self.maintenance_key).exists())
 
     class Meta:
         abstract = True
@@ -394,6 +400,9 @@ class MaintenanceNotification(models.Model):
         RETRY = 'retry', 'Mantención por completar'
         CONFIRMED = 'confirmed', 'Mantención confirmada'
         REVIEW = 'review', 'Mantención realizada'
+        DEFECT = 'defect', 'Desperfecto de mantención'
+        REPAIR = 'repair', 'Arreglo asignado'
+        INSPECT = 'inspect', 'Arreglo por validar'
 
     class PushState(models.TextChoices):
         PENDING = 'pending'
@@ -415,6 +424,7 @@ class MaintenanceNotification(models.Model):
     category_name = models.CharField(max_length=80, blank=True)
     reply_to = models.ForeignKey('self', null=True, on_delete=models.SET_NULL, related_name='+')
     review_report = models.ForeignKey('MaintenanceSubmission', null=True, on_delete=models.CASCADE, related_name='+')
+    repair = models.ForeignKey('DefectRepair', null=True, on_delete=models.CASCADE, related_name='notices')
     sender_name = models.CharField(max_length=301, blank=True)
     message = models.TextField(blank=True)
     title = models.CharField(max_length=120, blank=True)
@@ -424,6 +434,8 @@ class MaintenanceNotification(models.Model):
 
     @property
     def can_dismiss(self):
+        if self.repair_id:
+            return self.repair.status == DefectRepair.Status.DONE
         return self.button_deleted or self.kind not in (*self.ACTION_KINDS, self.Kind.REVIEW)
 
     @classmethod
@@ -521,6 +533,47 @@ class LatestMaintenance(models.Model):
     title = models.CharField(max_length=120)
     description = models.TextField(blank=True)
     performed_on = models.DateField()
+
+
+class DefectRepair(models.Model):
+    class Status(models.TextChoices):
+        OPEN = 'open', 'Pendiente de arreglo'
+        REVIEW = 'review', 'En revisión'
+        DONE = 'done', 'Arreglo confirmado'
+
+    id = models.UUIDField(primary_key=True)
+    maintenance_key = models.UUIDField(db_index=True)
+    plan_key = models.CharField(max_length=80)
+    plan_name = models.CharField(max_length=255)
+    button_name = models.CharField(max_length=255)
+    piece = models.CharField(max_length=100)
+    defect = models.TextField()
+    assigned_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name='+')
+    assignee = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name='+')
+    assigner_name = models.CharField(max_length=301)
+    assignee_name = models.CharField(max_length=301)
+    status = models.CharField(max_length=8, choices=Status.choices, default=Status.OPEN, db_index=True)
+    attempt = models.PositiveIntegerField(default=0)
+    performed_on = models.DateField(null=True)
+    title = models.CharField(max_length=120, blank=True)
+    description = models.TextField(blank=True)
+    maintenance_title = models.CharField(max_length=120, blank=True)
+    maintenance_description = models.TextField(blank=True)
+    maintenance_result = models.CharField(max_length=8, blank=True)
+    repair_feedback = models.TextField(blank=True)
+    maintenance_feedback = models.TextField(blank=True)
+
+
+class RepairEvidence(models.Model):
+    repair = models.ForeignKey(DefectRepair, null=True, on_delete=models.SET_NULL, related_name='photos')
+    maintenance = models.BooleanField(default=False)
+    drive_id = models.CharField(max_length=128, unique=True)
+    cleanup_after = models.DateTimeField(db_index=True)
+
+
+class ResolvedDefect(models.Model):
+    # Older cloud snapshots can outlive a permanently deleted history entry.
+    id = models.UUIDField(primary_key=True)
 
 
 class SavedProject(models.Model):

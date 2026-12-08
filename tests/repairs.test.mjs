@@ -1,0 +1,502 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {webcrypto, createHash} from 'node:crypto';
+import {createInbox} from '../supabase-api/functions/mobile-api/inbox.mjs';
+import {createRepairs} from '../supabase-api/functions/mobile-api/repairs.mjs';
+
+globalThis.crypto ??= webcrypto;
+
+class PublicError extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const COMPANY = '5ce63a52-107b-44b6-a986-925d9e02ad24';
+const REPAIR_ID = '11111111-1111-4111-8111-111111111111';
+const MAINT_KEY = '22222222-2222-4222-8222-222222222222';
+const OP_ID = '33333333-3333-4333-8333-333333333333';
+
+const ownerUser = {
+  company_id: COMPANY, principal_id: 'owner:1', username: 'company_owner',
+  first_name: 'Owner', last_name: 'Uno', role: 'administrator', primary_administrator: true,
+};
+const adminTwo = {
+  company_id: COMPANY, principal_id: 'member:2', username: 'company_member_2',
+  first_name: 'Admin', last_name: 'Dos', role: 'administrator', primary_administrator: false,
+};
+const workerUser = {
+  company_id: COMPANY, principal_id: 'member:3', username: 'company_member_3',
+  first_name: 'Trabajador', last_name: 'Tres', role: 'worker', primary_administrator: false,
+};
+
+function createHarness() {
+  const state = {
+    users: [
+      {id: 1, username: 'company_owner', first_name: 'Owner', last_name: 'Uno', is_active: true, role: 'administrator', primary_administrator: true, rut: '1-9'},
+      {id: 2, username: 'company_member_2', first_name: 'Admin', last_name: 'Dos', is_active: true, role: 'administrator', primary_administrator: false, rut: '2-7'},
+      {id: 3, username: 'company_member_3', first_name: 'Trabajador', last_name: 'Tres', is_active: true, role: 'worker', primary_administrator: false, rut: '3-5'},
+      {id: 4, username: 'company_member_4', first_name: 'Viewer', last_name: 'Cuatro', is_active: true, role: 'viewer', primary_administrator: false, rut: '4-3'},
+    ],
+    pdfplans: [],
+    pdfmarkers: [],
+    repairs: [],
+    resolved: new Set(),
+    evidences: [],
+    notifications: [],
+    latest: new Map(),
+    projects: [],
+    operations: new Map(),
+    inboxStates: new Map(),
+    driveCalls: [],
+    driveFiles: new Map(),
+    nextId: 100,
+  };
+
+  const recipientKeyFor = (companyId, row) => {
+    if (row.username === 'company_owner' || row.primary_administrator) return 'admin:' + companyId;
+    if (row.username.startsWith('company_member_')) return 'user:' + row.username.slice('company_member_'.length);
+    return String(row.id);
+  };
+
+  const q = async (sql, args = []) => {
+    const s = sql.replace(/\s+/g, ' ').trim();
+    if (s.includes('information_schema.tables')) return [{ok: 1}];
+    if (s.includes('information_schema.columns')) return [{column_name: 'sector_id'}, {column_name: 'maintenance_defects'}];
+    if (s.startsWith('SELECT to_char(') && s.includes('AS today')) return [{today: '2026-12-07'}];
+    if (s.startsWith('SELECT id FROM') && s.includes('auth_user')) {
+      const u = state.users.find(row => row.username === args[0] && row.is_active);
+      return u ? [{id: u.id}] : [];
+    }
+    if (s.includes('FROM "tenant_') && s.includes('mobileApp_pdfplan"') && s.includes('WHERE cloud_key=$1 OR')) {
+      const p = state.pdfplans.find(row => row.cloud_key === args[0] || (row.cloud_origin === args[1] && !row.draft_of_id));
+      return p ? [p] : [];
+    }
+    if (s.startsWith('SELECT id, page, x, y, label')) {
+      return state.pdfmarkers.filter(m => m.plan_id === args[0]);
+    }
+    if (s.startsWith('INSERT INTO') && s.includes('mobileApp_pdfplan"')) {
+      const p = {
+        id: ++state.nextId, name: args[0], size: args[1], pages: args[2], imported_by_id: args[3],
+        cloud_key: args[4], cloud_origin: args[5], cloud_workbook_version: args[6],
+        owner_username: args[7], display_settings: args[8], sectors: args[9], draft_of_id: null,
+      };
+      state.pdfplans.push(p);
+      return [{id: p.id}];
+    }
+    if (s.startsWith('UPDATE') && s.includes('mobileApp_pdfplan"')) {
+      const p = state.pdfplans.find(row => row.id === args[0]);
+      if (p) Object.assign(p, {cloud_key: args[1], cloud_origin: args[2], name: args[4], owner_username: args[5]});
+      return [];
+    }
+    if (s.startsWith('DELETE FROM') && s.includes('mobileApp_pdfmarker"')) {
+      state.pdfmarkers = state.pdfmarkers.filter(m => m.plan_id !== args[0]);
+      return [];
+    }
+    if (s.startsWith('INSERT INTO') && s.includes('mobileApp_pdfmarker"')) {
+      const m = {
+        id: ++state.nextId, plan_id: args[0], page: args[1], x: args[2], y: args[3], label: args[4],
+        sheet_name: args[5], button_creator: args[22], last_maintenance: args[23], maintenance_interval: args[24],
+        maintenance_key: args[25], maintenance_unit: args[26], next_maintenance: args[27],
+        maintenance_responsibles: args[28], maintenance_supervisors: args[29],
+        sector_id: args[30], maintenance_defects: args[31],
+      };
+      state.pdfmarkers.push(m);
+      return [];
+    }
+    if (s.startsWith('SELECT id::text AS id FROM') && s.includes('mobileApp_resolveddefect"')) {
+      return [...state.resolved].map(id => ({id}));
+    }
+    if (s.startsWith('INSERT INTO') && s.includes('mobileApp_resolveddefect"')) {
+      state.resolved.add(args[0]);
+      return [];
+    }
+    if (s.startsWith('SELECT id::text AS id, maintenance_key::text')) {
+      return state.repairs.filter(r => r.status !== 'done').map(r => ({id: r.id, maintenance_key: r.maintenance_key}));
+    }
+    if (s.includes('mobileApp_latestmaintenance"') && !s.includes('mobileApp_maintenancenotification"')) {
+      if (s.startsWith('INSERT INTO')) {
+        state.latest.set(args[0], {maintenance_key: args[0], title: args[1], description: args[2], performed_on: args[3]});
+        return [];
+      }
+      if (s.includes('WHERE maintenance_key=$1::uuid AND performed_on > $2::date')) {
+        const l = state.latest.get(args[0]);
+        return l && l.performed_on > args[1] ? [{ok: 1}] : [];
+      }
+      if (s.includes('JOIN keys')) {
+        return [...state.latest.values()];
+      }
+      return [...state.latest.values()];
+    }
+    if (s.includes('mobileApp_defectrepair"') && !s.includes('mobileApp_maintenancenotification"')) {
+      if (s.includes('WHERE id = ANY($1::uuid[]) AND status <>')) {
+        return state.repairs.filter(r => args[0].includes(r.id) && r.status !== 'done');
+      }
+      if (s.includes('WHERE id = ANY($1::uuid[]) LIMIT 1')) {
+        return state.repairs.filter(r => args[0].includes(r.id)).slice(0, 1);
+      }
+      if (s.includes('WHERE id = ANY($1::uuid[])')) {
+        return state.repairs.filter(r => args[0].includes(r.id)).map(r => ({...r, pk: r.id}));
+      }
+      if (s.includes('WHERE plan_key=$1 AND status <>')) {
+        return state.repairs.filter(r => r.plan_key === args[0] && r.status !== 'done');
+      }
+      if (s.includes("WHERE status='done'")) {
+        return state.repairs.filter(r => r.status === 'done').map(r => ({...r, pk: r.id}));
+      }
+      if (s.startsWith('INSERT INTO')) {
+        if (!state.repairs.some(r => r.id === args[0])) {
+          state.repairs.push({
+            id: args[0], maintenance_key: args[1], plan_key: args[2], plan_name: args[3], button_name: args[4],
+            piece: args[5], defect: args[6], assigned_by_id: args[7], assignee_id: args[8],
+            assigner_name: args[9], assignee_name: args[10], status: 'open', attempt: 0,
+            performed_on: null, title: '', description: '', maintenance_title: '', maintenance_description: '',
+            maintenance_result: '', repair_feedback: '', maintenance_feedback: '',
+          });
+        }
+        return [];
+      }
+      if (s.includes('WHERE id=$1::uuid AND assignee_id=$2 FOR UPDATE') || s.includes('WHERE id=$1::uuid AND assignee_id=$2')) {
+        if (s.includes('assigned_by_id IS DISTINCT FROM $2')) {
+          return state.repairs.filter(r => r.id === args[0] && r.assignee_id === args[1] && r.assigned_by_id !== args[1] && r.status !== 'done');
+        }
+        return state.repairs.filter(r => r.id === args[0] && r.assignee_id === args[1]);
+      }
+      if (s.includes('WHERE id=$1::uuid AND assigned_by_id=$2 FOR UPDATE')) {
+        return state.repairs.filter(r => r.id === args[0] && r.assigned_by_id === args[1]).map(r => ({...r, performed_day: r.performed_on}));
+      }
+      if (s.includes("WHERE id=$1::uuid AND status='done' FOR UPDATE")) {
+        return state.repairs.filter(r => r.id === args[0] && r.status === 'done');
+      }
+      if (s.startsWith('UPDATE') && s.includes('SET title=$2')) {
+        const r = state.repairs.find(row => row.id === args[0]);
+        Object.assign(r, {
+          title: args[1], description: args[2], maintenance_title: args[3], maintenance_description: args[4],
+          maintenance_result: args[5], attempt: r.attempt + 1, performed_on: args[6], status: 'review',
+        });
+        return [];
+      }
+      if (s.startsWith('UPDATE') && s.includes('SET status=$2')) {
+        const r = state.repairs.find(row => row.id === args[0]);
+        Object.assign(r, {status: args[1], repair_feedback: args[2], maintenance_feedback: args[3], maintenance_result: args[4]});
+        return [];
+      }
+      if (s.startsWith('DELETE FROM')) {
+        state.repairs = state.repairs.filter(r => r.id !== args[0]);
+        return [];
+      }
+    }
+    if (s.includes('mobileApp_repairevidence"')) {
+      if (s.includes('WHERE repair_id = ANY($1::uuid[])')) {
+        return state.evidences.filter(e => args[0].includes(e.repair_id)).map(e => ({pk: e.id, repair_id: e.repair_id, maintenance: e.maintenance}));
+      }
+      if (s.startsWith('INSERT INTO')) {
+        state.evidences.push({id: ++state.nextId, repair_id: args[0], maintenance: args[1], drive_id: args[2]});
+        return [];
+      }
+      if (s.startsWith('UPDATE') && s.includes('SET repair_id=NULL')) {
+        const matching = state.evidences.filter(e => e.repair_id === args[0]);
+        for (const e of matching) e.repair_id = null;
+        return matching.map(e => ({id: e.id, drive_id: e.drive_id}));
+      }
+      if (s.startsWith('DELETE FROM')) {
+        state.evidences = state.evidences.filter(e => e.id !== args[0]);
+        return [];
+      }
+      if (s.includes('JOIN')) {
+        const e = state.evidences.find(row => row.id === args[0]);
+        const r = e && state.repairs.find(rep => rep.id === e.repair_id && rep.status === 'review');
+        return e && r ? [{drive_id: e.drive_id, assignee_id: r.assignee_id, assigned_by_id: r.assigned_by_id}] : [];
+      }
+    }
+    if (s.includes('mobileApp_maintenancenotification"')) {
+      if (s.startsWith('INSERT INTO')) {
+        if (s.includes("VALUES ('inspect'")) {
+          state.notifications.push({
+            id: ++state.nextId, kind: 'inspect', repair_id: args[0], recipient_id: args[1], day: args[2],
+            plan_name: args[3], button_name: args[4], message: args[5], description: '', sender_name: '', button_deleted: false,
+          });
+        } else if (s.includes("VALUES ('general'")) {
+          state.notifications.push({
+            id: ++state.nextId, kind: 'general', repair_id: null, recipient_id: args[0], day: args[1],
+            plan_name: '', button_name: '', sender_name: args[2], message: args[3], title: 'Solicitud de arreglo eliminada', description: '', button_deleted: false,
+          });
+        } else if (s.includes("VALUES ('confirmed'")) {
+          state.notifications.push({
+            id: ++state.nextId, kind: 'confirmed', repair_id: null, recipient_id: Number(args[0]), responsible_id: args[1],
+            responsible_name: args[2], maintenance_key: args[3], last_maintenance: args[4], due_date: args[5],
+            day: args[6], plan_name: args[7], button_name: args[8], message: args[9], button_deleted: false,
+          });
+        } else {
+          state.notifications.push({
+            id: ++state.nextId, kind: args[0], repair_id: args[1], recipient_id: args[2], day: '2026-12-07',
+            plan_name: args[3], button_name: args[4], sender_name: args[5], message: args[6], description: args[7], button_deleted: false,
+          });
+        }
+        return [];
+      }
+      if (s.startsWith('UPDATE') && s.includes("kind='repair'")) {
+        for (const n of state.notifications) {
+          if (n.repair_id === args[0] && n.kind === 'repair') {
+            n.day = args[1];
+            n.message = args[2];
+          }
+        }
+        return [];
+      }
+      if (s.startsWith('UPDATE') && s.includes("kind='confirmed'")) {
+        return [];
+      }
+      if (s.startsWith('DELETE FROM')) {
+        if (s.includes("kind='inspect'")) {
+          state.notifications = state.notifications.filter(n => !(n.repair_id === args[0] && n.kind === 'inspect'));
+        } else if (s.includes('WHERE repair_id=$1::uuid')) {
+          state.notifications = state.notifications.filter(n => n.repair_id !== args[0]);
+        } else if (s.includes('WHERE n.id=$1 AND n.recipient_id=$2')) {
+          const idx = state.notifications.findIndex(n => {
+            if (n.id !== args[0] || n.recipient_id !== args[1]) return false;
+            if (n.repair_id) {
+              const r = state.repairs.find(rep => rep.id === n.repair_id);
+              return r && r.status === 'done';
+            }
+            return n.button_deleted || !['alert', 'reminder', 'retry', 'review'].includes(n.kind);
+          });
+          if (idx < 0) return [];
+          const [removed] = state.notifications.splice(idx, 1);
+          return [{id: removed.id}];
+        } else if (s.includes("kind IN ('alert','reminder','retry')")) {
+          state.notifications = state.notifications.filter(n => !(n.maintenance_key === args[0] && ['alert', 'reminder', 'retry'].includes(n.kind)));
+        }
+        return [];
+      }
+      if (s.startsWith('SELECT n.*, n.id AS pk')) {
+        return state.notifications
+          .filter(n => n.recipient_id === args[0])
+          .map(n => ({...n, pk: n.id, due_date: n.due_date || null, last_maintenance: n.last_maintenance || null, push_state: 'pending'}));
+      }
+    }
+    if (s.includes('mobileApp_maintenanceinboxstate"')) {
+      if (s.startsWith('INSERT INTO')) {
+        state.inboxStates.set(String(args[0]), args[1]);
+        return [];
+      }
+      return [{day: '2026-12-07', revision: state.inboxStates.get(String(args[0])) || ''}];
+    }
+    if (s.includes('app_mobile.operations')) {
+      if (s.startsWith('SELECT * FROM app_mobile.operations')) {
+        const op = state.operations.get(args[0]);
+        return op && op.company_id === args[1] && op.principal_id === args[2] ? [op] : [];
+      }
+      if (s.startsWith('INSERT INTO app_mobile.operations')) {
+        state.operations.set(args[0], {
+          id: args[0], company_id: args[1], principal_id: args[2], entity: args[3], kind: 'repair_report',
+          base_revision: args[4], payload: structuredClone(args[5]), state: 'reserved',
+        });
+        return [];
+      }
+      if (s.startsWith("UPDATE app_mobile.operations SET state='committed'")) {
+        const op = state.operations.get(args[0]);
+        if (op) op.state = 'committed';
+        return [];
+      }
+    }
+    if (s.includes('app_mobile.projects')) {
+      if (s.startsWith('SELECT manifest FROM app_mobile.projects')) {
+        const p = state.projects.find(row => row.company_id === args[0] && row.project_key === args[1]);
+        return p ? [{manifest: p.manifest}] : [];
+      }
+      if (s.startsWith('UPDATE app_mobile.projects SET manifest=$3')) {
+        const p = state.projects.find(row => row.company_id === args[0] && row.project_key === args[1]);
+        if (p) p.manifest = structuredClone(args[2]);
+        return [];
+      }
+    }
+    if (s.includes('mobileApp_pdfmarker') && s.includes('b.maintenance_key=$1::uuid')) {
+      const m = state.pdfmarkers.find(row => row.maintenance_key === args[0]);
+      if (!m) return [];
+      const p = state.pdfplans.find(row => row.id === m.plan_id);
+      return [{...m, last_day: m.last_maintenance, due_day: m.next_maintenance, plan_name: p.name, imported_by_id: p.imported_by_id, owner_username: p.owner_username, plan_pk: p.id, kind: 'pdf', marker: 'pdfmarker'}];
+    }
+    if (s.includes('WHERE b.maintenance_key=$1::uuid FOR UPDATE') || s.includes('SELECT id, maintenance_defects FROM')) {
+      if (s.includes('mobileApp_motor')) return [];
+      return state.pdfmarkers.filter(m => m.maintenance_key === args[0]);
+    }
+    if (s.startsWith('UPDATE') && s.includes('mobileApp_pdfmarker" SET maintenance_defects=$2')) {
+      const m = state.pdfmarkers.find(row => row.id === args[0]);
+      if (m) m.maintenance_defects = structuredClone(args[1]);
+      return [];
+    }
+    if (s.startsWith('UPDATE') && s.includes('mobileApp_pdfmarker" SET last_maintenance=$2')) {
+      const m = state.pdfmarkers.find(row => row.id === args[0]);
+      if (m) {
+        m.last_maintenance = args[1];
+        m.next_maintenance = args[2];
+      }
+      return [];
+    }
+    if (s.includes('FROM "tenant_') && s.includes('auth_user" u LEFT JOIN')) {
+      return state.users.filter(u => u.is_active);
+    }
+    if (s.includes('mobileApp_planrole"')) return [];
+    return [];
+  };
+
+  const db = {
+    json: value => value,
+    begin: async callback => callback({unsafe: q}),
+  };
+  const table = (schema, name) => `"${schema}"."${name}"`;
+  const tenant = user => `tenant_${user.company_id.replaceAll('-', '')}`;
+  const requireValue = (cond, msg, status = 400) => { if (!cond) throw new PublicError(msg, status); };
+  const credentials = async () => ({folders: {pdf: 'pdf', excel: 'excel', originals: 'orig'}});
+  const drive = async (_user, path, opts = {}) => {
+    state.driveCalls.push({path, method: opts.method || 'GET'});
+    if (path.startsWith('/files/generateIds')) {
+      const count = Number(new URLSearchParams(path.split('?')[1]).get('count') || 1);
+      return new Response(JSON.stringify({ids: Array.from({length: count}, (_, i) => `drivefile_${state.driveCalls.length}_${i}`)}), {status: 200});
+    }
+    if (path.includes('uploadType=multipart')) {
+      const bodyText = await opts.body.text();
+      const id = /"id":"([^"]+)"/.exec(bodyText)[1];
+      state.driveFiles.set(id, {id, trashed: false});
+      return new Response(JSON.stringify({id}), {status: 200});
+    }
+    if (path.includes('fields=id,trashed')) {
+      const id = path.split('/')[2].split('?')[0];
+      return new Response(JSON.stringify(state.driveFiles.get(id) || {id, trashed: false}), {status: 200});
+    }
+    if (path.includes('?alt=media')) {
+      return new Response(new Uint8Array([255, 216, 1, 255, 217]), {status: 200, headers: {'Content-Type': 'image/jpeg'}});
+    }
+    if (opts.method === 'DELETE') {
+      const id = path.split('/')[2];
+      state.driveFiles.delete(id);
+      return new Response(null, {status: 204});
+    }
+    return new Response('{}', {status: 200});
+  };
+  const directory = async () => state.users.filter(u => u.is_active).map(u => ({...u, recipient_key: recipientKeyFor(COMPANY, u)}));
+  const userId = async user => state.users.find(u => u.username === user.username)?.id ?? null;
+
+  const inbox = createInbox({db, q, table, tenant, userId, drive, credentials, requireValue});
+  const repairs = createRepairs({db, q, table, tenant, drive, credentials, requireValue, PublicError, inbox, directory, recipientKeyFor});
+  return {state, db, inbox, repairs, recipientKeyFor};
+}
+
+test('defect alerts, repair lifecycle, independent validation, and history deletion', async () => {
+  const {state, db, inbox, repairs} = createHarness();
+  const manifest = {
+    format: 'motor-plan-project', version: 3, kind: 'pdf', name: 'Planta Norte',
+    owner_username: 'company_owner', sectors: [], display_settings: {},
+    markers: [{
+      page: 1, x: 0.4, y: 0.5, label: 'Bomba 1', sheet: 'Bomba 1',
+      maintenance_key: MAINT_KEY,
+      maintenance_defects: [
+        {key: 'Rodamiento', value: 'Ruido excesivo', urgency: 8.5, recipient: `user:2`, repair_id: REPAIR_ID},
+        {key: 'Sello', value: 'Fuga menor', urgency: 3, recipient: ''},
+      ],
+    }],
+  };
+  const op = {entity: 'project_1', payload: {name: 'Planta Norte', owner_username: 'company_owner', manifest: structuredClone(manifest), pages: [{width: 600, height: 800}], files: {source: {size: 100}}}};
+
+  await db.begin(tx => repairs.syncPublishedProject(ownerUser, tx, op, {source: {id: 'pdf_1'}, workbook: {id: 'wb_1'}}, 'rev_1'));
+  state.projects.push({company_id: COMPANY, project_key: 'project_1', manifest: structuredClone(op.payload.manifest)});
+  assert.equal(state.repairs.length, 1);
+  assert.equal(state.repairs[0].id, REPAIR_ID);
+  assert.equal(state.repairs[0].assignee_id, 2);
+  // Expect both primary-admin defect alert (urgency > 7) and assignee repair notice.
+  assert.equal(state.notifications.filter(n => n.kind === 'defect' && n.recipient_id === 1).length, 1);
+  assert.equal(state.notifications.filter(n => n.kind === 'repair' && n.recipient_id === 2).length, 1);
+
+  let snap2 = await inbox.snapshot(adminTwo, 2);
+  assert.equal(snap2.items.length, 1);
+  assert.equal(snap2.items[0].can_dismiss, false);
+  assert.equal(snap2.items[0].repair.status, 'open');
+  assert.match(snap2.events[0].id, /:open:0$/);
+  await assert.rejects(inbox.dismiss(adminTwo, 2, snap2.items[0].pk), e => e.status === 404);
+
+  // Worker cannot assign a repair.
+  const badOp = {
+    entity: 'project_2',
+    payload: {
+      name: 'Planta Dos', owner_username: 'company_member_3',
+      pages: [{width: 600, height: 800}], files: {source: {size: 100}},
+      manifest: {
+        ...manifest, name: 'Planta Dos',
+        markers: [{page: 1, x: 0.2, y: 0.2, label: 'M2', sheet: 'M2', maintenance_key: '44444444-4444-4444-8444-444444444444', maintenance_defects: [{key: 'Eje', value: 'Falla', urgency: 5, recipient: 'user:3', repair_id: '55555555-5555-4555-8555-555555555555'}]}],
+      },
+    },
+  };
+  await assert.rejects(db.begin(tx => repairs.syncPublishedProject(workerUser, tx, badOp, {source: {id: 'pdf_2'}, workbook: {id: 'wb_2'}}, 'rev_2')), e => e.status === 403);
+
+  // Submit repair + full unscheduled maintenance with photos.
+  await repairs.reserve(adminTwo, 2, REPAIR_ID, {
+    operation_id: OP_ID, attempt: 0, title: 'Cambio rodamiento', description: 'Se cambió SKF 6205',
+    performed_on: '2026-12-07', full_maintenance: true, maintenance_title: 'Mantención completa',
+    maintenance_description: 'Limpieza general', photos: [{maintenance: false}, {maintenance: true}],
+  });
+  const jpeg = new Uint8Array([255, 216, 1, 2, 255, 217]);
+  await repairs.upload(adminTwo, OP_ID, 1, new Request('https://example.test', {method: 'PUT', headers: {'Content-Type': 'image/jpeg', 'Content-Length': String(jpeg.length)}, body: jpeg}));
+  await repairs.upload(adminTwo, OP_ID, 2, new Request('https://example.test', {method: 'PUT', headers: {'Content-Type': 'image/jpeg', 'Content-Length': String(jpeg.length)}, body: jpeg}));
+  await repairs.confirm(adminTwo, 2, OP_ID);
+
+  assert.equal(state.repairs[0].status, 'review');
+  assert.equal(state.repairs[0].attempt, 1);
+  assert.equal(state.evidences.length, 2);
+
+  const snap1 = await inbox.snapshot(ownerUser, 1);
+  const inspectNotice = snap1.items.find(i => i.kind === 'inspect');
+  assert.ok(inspectNotice);
+  assert.equal(inspectNotice.repair.assigned_by_me, true);
+  assert.equal(inspectNotice.repair.evidence.length, 2);
+
+  const evRes = await repairs.evidence(ownerUser, 1, inspectNotice.repair.evidence[0].pk);
+  assert.equal(evRes.headers.get('Content-Type'), 'image/jpeg');
+
+  // Review: approve repair and approve unscheduled general maintenance.
+  await repairs.review(ownerUser, 1, REPAIR_ID, {
+    attempt: 1, repair_decision: 'accept', maintenance_decision: 'accept',
+  });
+  assert.equal(state.repairs[0].status, 'done');
+  assert.ok(state.resolved.has(REPAIR_ID));
+  assert.equal(state.latest.get(MAINT_KEY).title, 'Mantención completa');
+  assert.equal(state.pdfmarkers[0].maintenance_defects.length, 1);
+  assert.equal(state.projects[0].manifest.markers[0].maintenance_defects.length, 1);
+  assert.equal(state.evidences.length, 0);
+
+  snap2 = await inbox.snapshot(adminTwo, 2);
+  const doneNotice = snap2.items.find(i => i.kind === 'repair');
+  assert.equal(doneNotice.can_dismiss, true);
+  await inbox.dismiss(adminTwo, 2, doneNotice.pk);
+
+  const hist = await repairs.history(ownerUser, 1);
+  assert.equal(hist.items.length, 1);
+  assert.equal(hist.items[0].piece, 'Rodamiento');
+
+  await repairs.deleteHistory(ownerUser, 1, REPAIR_ID, {confirm: 'yes'});
+  assert.equal(state.repairs.length, 0);
+  assert.ok(state.resolved.has(REPAIR_ID));
+});
+
+test('declining assigned repair unlocks defect and notifies assigner', async () => {
+  const {state, db, repairs} = createHarness();
+  const manifest = {
+    format: 'motor-plan-project', version: 3, kind: 'pdf', name: 'Planta Sur',
+    owner_username: 'company_owner', sectors: [], display_settings: {},
+    markers: [{
+      page: 1, x: 0.4, y: 0.5, label: 'Motor X', sheet: 'Motor X',
+      maintenance_key: MAINT_KEY,
+      maintenance_defects: [{key: 'Bobina', value: 'Aislación baja', urgency: 6, recipient: 'user:2', repair_id: REPAIR_ID}],
+    }],
+  };
+  const op = {entity: 'project_sur', payload: {name: 'Planta Sur', owner_username: 'company_owner', manifest: structuredClone(manifest), pages: [{width: 600, height: 800}], files: {source: {size: 100}}}};
+  await db.begin(tx => repairs.syncPublishedProject(ownerUser, tx, op, {source: {id: 'pdf_s'}, workbook: {id: 'wb_s'}}, 'rev_s'));
+  state.projects.push({company_id: COMPANY, project_key: 'project_sur', manifest: structuredClone(op.payload.manifest)});
+
+  await repairs.decline(adminTwo, 2, REPAIR_ID);
+  assert.equal(state.repairs.length, 0);
+  assert.equal(state.pdfmarkers[0].maintenance_defects[0].repair_id, undefined);
+  assert.equal(state.projects[0].manifest.markers[0].maintenance_defects[0].repair_id, undefined);
+  assert.ok(state.notifications.some(n => n.kind === 'general' && n.recipient_id === 1 && n.title === 'Solicitud de arreglo eliminada'));
+});

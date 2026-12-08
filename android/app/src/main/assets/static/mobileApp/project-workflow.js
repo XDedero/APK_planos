@@ -31,6 +31,7 @@
         <button type="button" id="btnPlanFullscreenMenu" aria-label="Menú del plano" aria-expanded="false" aria-controls="fullscreenPlanMenu">⋮</button>
         </header>
         <nav id="fullscreenPlanMenu" class="fullscreen-plan-menu" aria-label="Acciones del plano" hidden>
+          <p class="small text-break px-2 py-1 mb-0"><strong>Dueño del plano</strong> · <span id="fullscreenPlanOwner"></span></p>
           <button type="button" data-project-action="add">Agregar botón</button>
           <button type="button" data-project-action="move" id="fullscreenMoveMarker">Mover botón</button>
           <button type="button" data-project-action="saved-motors">Importar pieza guardada</button>
@@ -204,6 +205,9 @@
         badge.textContent = saveState;
         badge.classList.toggle('has-changes', saving || Boolean(active.plan._saveRequestError) || active.plan._projectDirty || active.plan.cloud_status !== 'synced');
         byId('fullscreenPlanName').textContent = `${active.plan.name} · ${active.kind.toUpperCase()}`;
+        const owner = active.plan.owner_name || 'Sin información';
+        byId(active.kind === 'pdf' ? 'pdfPlanOwner' : 'cadPlanOwner').textContent = owner;
+        byId('fullscreenPlanOwner').textContent = owner;
         byId('fullscreenOpenListing').hidden = !active.plan.listing;
         byId('fullscreenMoveMarker').hidden = !canMove();
         const pageSelect = byId('fullscreenPage');

@@ -2,6 +2,7 @@ from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.db import OperationalError, connection, transaction
+from django.db.models import Prefetch
 from django.http import HttpResponse, HttpResponseForbidden, Http404, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -17,7 +18,7 @@ from .maintenance_reports import (
     review_report, upload_evidence,
 )
 from .maintenance_storage import EvidenceDrive, EvidenceUnavailable, prepared_images
-from .models import LatestMaintenance, MaintenanceInboxState, MaintenanceNotification, MaintenanceSubmission, Motor, PdfMarker
+from .models import LatestMaintenance, MaintenanceInboxState, MaintenanceNotification, MaintenanceSubmission, Motor, PdfMarker, RepairEvidence
 from .pwa import asset_version
 from .tenant_runtime import workspace
 
@@ -52,7 +53,8 @@ def notifications(request):
     revision = inbox_revision(request.user)
     items = MaintenanceNotification.objects.filter(MaintenanceNotification.inbox_visibility(), recipient=request.user)
     # The pending review cards below render these notices together with their evidence and actions.
-    items = items.exclude(kind=MaintenanceNotification.Kind.REVIEW)
+    items = items.exclude(kind=MaintenanceNotification.Kind.REVIEW).select_related('repair').prefetch_related(
+        Prefetch('repair__photos', queryset=RepairEvidence.objects.only('id', 'repair_id', 'maintenance'), to_attr='evidence'))
     open_reports = MaintenanceSubmission.objects.filter(status__in=OPEN_STATUSES)
     page = Paginator(items, 25).get_page(request.GET.get('page'))
     own_notices = [item for item in page if can_report(request.user) and

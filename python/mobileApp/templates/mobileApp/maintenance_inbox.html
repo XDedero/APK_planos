@@ -82,7 +82,7 @@
         </div>
       </div>
       {% include 'mobileApp/maintenance_notice_text.html' %}
-      {% if not item.button_deleted and item.kind != 'general' and item.kind != 'confirmed' and item.kind != 'reply' %}
+      {% if not item.button_deleted and not item.repair_id and item.kind != 'defect' and item.kind != 'general' and item.kind != 'confirmed' and item.kind != 'reply' %}
         {% if item.responsible_id == request.user.pk %}
           {% if item.awaiting_review %}
             <p class="small mb-0 text-secondary">Reporte en espera de revisión.</p>
@@ -128,7 +128,7 @@
     if (submitting) event.preventDefault();
     else submitting = true;
   });
-  const writing = () => Array.from(
+  const writing = () => !!inbox.querySelector('dialog[open]') || Array.from(
     inbox.querySelectorAll('[data-maintenance-submit] input:not([type="hidden"]), [data-maintenance-submit] textarea')
   ).some(field => field.value);
 
@@ -171,5 +171,6 @@
   }
 </script>
 <script src="{% static 'mobileApp/device-push.js' %}?v={{ asset_version }}" defer></script>
+<script src="{% static 'mobileApp/repair-dialogs.js' %}?v={{ asset_version }}" defer></script>
 </body>
 </html>

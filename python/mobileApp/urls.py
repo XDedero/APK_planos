@@ -8,6 +8,7 @@ from . import piece_views
 from . import button_views
 from . import management_views
 from . import maintenance_views
+from . import repair_views
 from . import notification_views
 from . import sector_views
 from . import accounts_views
@@ -34,6 +35,12 @@ urlpatterns = [
     path('administracion/', management_views.management_panel, name='management_panel'),
     path('administracion/notificaciones/', notification_views.compose_announcement, name='compose_announcement'),
     path('notificaciones/', maintenance_views.notifications, name='notifications'),
+    path('notificaciones/arreglos/<uuid:repair_id>/informar/', repair_views.submit_repair, name='submit_repair'),
+    path('notificaciones/arreglos/<uuid:repair_id>/revisar/', repair_views.review_repair, name='review_repair'),
+    path('notificaciones/arreglos/<uuid:repair_id>/declinar/', repair_views.decline_repair, name='decline_repair'),
+    path('notificaciones/arreglos/imagen/<int:photo_id>/', repair_views.repair_image, name='repair_image'),
+    path('desperfectos/historial/', repair_views.repair_history, name='repair_history'),
+    path('desperfectos/historial/<uuid:repair_id>/eliminar/', repair_views.delete_repair_history, name='delete_repair_history'),
     path('notificaciones/<int:notification_id>/eliminar/', notification_views.dismiss_notification, name='dismiss_notification'),
     path('api/notificaciones/dispositivo/', notification_views.push_subscription, name='push_subscription'),
     path('notificaciones/cambios/', maintenance_views.notification_changes, name='notification_changes'),

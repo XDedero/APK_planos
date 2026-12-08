@@ -28,7 +28,7 @@ def install():
     original_eligible_users = maintenance_assignments.eligible_users
 
     def eligible_users(user=None):
-        if user is not None and user.is_staff:
+        if user is not None and user.is_authenticated:
             refresh_directory()
         return original_eligible_users(user)
 
@@ -84,8 +84,15 @@ def cache_category(item):
     return category
 
 
+def _directory_cache_path():
+    from .engine import active_directory
+    return active_directory / 'directory.json' if active_directory else None
+
+
 def refresh_directory():
+    from uuid import uuid4
     from django.contrib.auth import get_user_model
+    from django.contrib.auth.models import Permission
     from mobileApp.models import UserProfile
     from .cloud import CloudError, request
     from .engine import active_directory, current_user
@@ -97,14 +104,27 @@ def refresh_directory():
         data = request('/directory', timeout=5)
     except CloudError:
         return
+    if not isinstance(data, dict) or not isinstance(data.get('users'), list):
+        return
+    cache_path = _directory_cache_path()
+    if cache_path is not None:
+        temporary = cache_path.with_name('directory-' + uuid4().hex + '.tmp')
+        try:
+            temporary.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+            temporary.replace(cache_path)
+        finally:
+            temporary.unlink(missing_ok=True)
     users = get_user_model().objects
     items = data.get('users', [])
-    remote_ruts = {item['username']: item['rut'] for item in items}
+    active_usernames = {item['username'] for item in items}
+    remote_ruts = {item['username']: item['rut'] for item in items if 'rut' in item}
+    permission = Permission.objects.filter(content_type__app_label='mobileApp', codename='administer_application').first()
     with transaction.atomic():
-        cached = UserProfile.objects.exclude(user=actor).select_related('user')
-        stale_profiles = [profile.pk for profile in cached if remote_ruts.get(profile.user.username) != profile.rut]
-        UserProfile.objects.filter(pk__in=stale_profiles).delete()
-        users.exclude(pk=actor.pk).exclude(username__in=remote_ruts).update(is_active=False)
+        if remote_ruts:
+            cached = UserProfile.objects.exclude(user=actor).select_related('user')
+            stale_profiles = [profile.pk for profile in cached if remote_ruts.get(profile.user.username) != profile.rut]
+            UserProfile.objects.filter(pk__in=stale_profiles).delete()
+        users.exclude(pk=actor.pk).exclude(username__in=active_usernames).update(is_active=False)
         for item in items:
             if item['username'] == actor.username:
                 continue
@@ -114,12 +134,94 @@ def refresh_directory():
             if created:
                 member.set_unusable_password()
             member.save()
-            UserProfile.objects.update_or_create(user=member, defaults={
-                'rut': item['rut'], 'role': item['role'], 'is_primary_administrator': item['primary_administrator'],
-            })
+            if permission is not None:
+                if member.is_staff:
+                    member.user_permissions.add(permission)
+                else:
+                    member.user_permissions.remove(permission)
+            if 'rut' in item:
+                UserProfile.objects.update_or_create(user=member, defaults={
+                    'rut': item['rut'], 'role': item['role'], 'is_primary_administrator': item['primary_administrator'],
+                })
         for item in data.get('categories', []):
             cache_category(item)
     directory_expiry[active_directory] = monotonic() + 60
+
+
+def android_recipient_catalog(*, include_rut=False):
+    from django.contrib.auth import get_user_model
+    from mobileApp.maintenance_alerts import account_name
+    from mobileApp.models import UserProfile
+    from .engine import current_user, principal
+
+    refresh_directory()
+    cache_path = _directory_cache_path()
+    items = None
+    if cache_path is not None and cache_path.is_file():
+        try:
+            items = json.loads(cache_path.read_text(encoding='utf-8')).get('users')
+        except (OSError, ValueError):
+            items = None
+
+    company_id = principal['user']['company_id'] if principal else ''
+    legacy_company = '25c4e566-ed01-47dd-8107-a715fcd125d2'
+
+    def default_key(username, primary, fallback_pk):
+        if company_id and company_id != legacy_company:
+            if username == 'company_owner' or primary:
+                return f'admin:{company_id}'
+            if username.startswith('company_member_'):
+                return f"user:{username.removeprefix('company_member_')}"
+        return str(fallback_pk)
+
+    def label(name, rut):
+        return f'{name} · {rut}' if include_rut and rut else name
+
+    catalog = {}
+    if isinstance(items, list):
+        users_by_name = {
+            user.username: user
+            for user in get_user_model().objects.filter(is_active=True).select_related('app_profile')
+        }
+        for item in items:
+            if not item.get('is_active', True):
+                continue
+            username = item['username']
+            member = users_by_name.get(username)
+            if member is None:
+                continue
+            try:
+                profile = member.app_profile
+            except UserProfile.DoesNotExist:
+                profile = UserProfile(
+                    user=member, rut=item.get('rut', ''), role=item['role'],
+                    is_primary_administrator=bool(item.get('primary_administrator')),
+                )
+                member._state.fields_cache['app_profile'] = profile
+            key = item.get('recipient_key') or default_key(username, profile.is_primary_administrator, member.pk)
+            catalog[key] = (member, label(account_name(member), item.get('rut') or profile.rut))
+        return catalog
+
+    users = get_user_model().objects.filter(is_active=True).select_related('app_profile').order_by(
+        'first_name', 'last_name', 'username',
+    )
+    actor = current_user()
+    for user in users:
+        try:
+            profile = user.app_profile
+        except UserProfile.DoesNotExist:
+            profile = None
+        if profile is None and actor and user.pk == actor.pk and principal:
+            profile = UserProfile(
+                user=user, rut=principal['user'].get('rut', ''),
+                role=principal['user'].get('role', 'viewer'),
+                is_primary_administrator=bool(principal['user'].get('primary_administrator')),
+            )
+            user._state.fields_cache['app_profile'] = profile
+        primary = bool(profile and profile.is_primary_administrator)
+        key = default_key(user.username, primary, user.pk)
+        catalog[key] = (user, label(account_name(user), profile.rut if profile else ''))
+    return catalog
 
 def saved_project(sender, instance, **kwargs):
     from .models import PendingOperation, RemoteReference

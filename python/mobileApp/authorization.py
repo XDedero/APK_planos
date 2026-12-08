@@ -30,6 +30,16 @@ def owns_plan(user, plan):
     return plan.imported_by_id == user.pk
 
 
+def plan_owner_username(plan):
+    if plan.draft_of_id:
+        return plan_owner_username(plan.draft_of)
+    if plan.owner_username:
+        return plan.owner_username
+    if not getattr(plan, 'cloud_origin', '') and plan.imported_by_id:
+        return plan.imported_by.get_username()
+    return ''
+
+
 def can_delete_plan(user, plan):
     return bool(user.is_authenticated and user.is_active and (
         is_administrator(user) or (can_edit_plan(user, plan) and owns_plan(user, plan))))

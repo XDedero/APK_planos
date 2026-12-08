@@ -24,6 +24,14 @@ def account_name(user):
     return user.get_full_name() or user.get_username()
 
 
+def button_name(button):
+    name = (button.name if isinstance(button, Motor) else button.label).strip()
+    if name:
+        return name
+    buttons = button.plan.motors if isinstance(button, Motor) else button.plan.markers
+    return f'Botón {buttons.filter(pk__lt=button.pk).count() + 1}'
+
+
 def touch_inboxes(user_ids):
     if user_ids:
         revision = uuid4()
@@ -72,13 +80,9 @@ def record_notifications(button, today, responsible):
     missing = recipients - existing
     if not missing and not refresh_ids:
         return
-    name = (button.name if isinstance(button, Motor) else button.label).strip()
-    if not name:
-        buttons = button.plan.motors if isinstance(button, Motor) else button.plan.markers
-        name = f'Botón {buttons.filter(pk__lt=button.pk).count() + 1}'
     context = dict(
         day=today, last_maintenance=button.last_maintenance, due_date=due, plan_name=button.plan.name,
-        button_name=name, category_name=button.category.name if button.category_id else '',
+        button_name=button_name(button), category_name=button.category.name if button.category_id else '',
     )
     changed = set(missing)
     for pk, recipient in notifications.filter(pk__in=refresh_ids, day__lte=today).values_list('pk', 'recipient_id'):

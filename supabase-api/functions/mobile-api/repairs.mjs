@@ -1,0 +1,876 @@
+/** Defect alerts, repair assignments, independent validation, and repair history. */
+const dates = "to_char(now() AT TIME ZONE 'America/Santiago','YYYY-MM-DD')";
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const driveId = /^[A-Za-z0-9_-]{8,128}$/;
+const photoLimit = 5 * 1024 * 1024;
+const migratedSchemas = new Set();
+
+export function createRepairs({db, q, table, tenant, drive, credentials, requireValue: check, PublicError, inbox, directory, recipientKeyFor}) {
+  const model = (user, name) => table(tenant(user), 'mobileApp_' + name);
+  const query = (tx, text, args = []) => tx ? tx.unsafe(text, args) : q(text, args);
+  const displayName = row => [row.first_name, row.last_name].filter(Boolean).join(' ') || row.username;
+
+  async function hasTables(user, tx) {
+    const schema = tenant(user);
+    if (migratedSchemas.has(schema)) return true;
+    const rows = await query(tx, `SELECT 1 FROM information_schema.tables
+      WHERE table_schema=$1 AND table_name='mobileApp_defectrepair'`, [schema]);
+    if (rows.length) migratedSchemas.add(schema);
+    return rows.length > 0;
+  }
+
+  async function hasTable(user, name, tx) {
+    const rows = await query(tx, `SELECT 1 FROM information_schema.tables
+      WHERE table_schema=$1 AND table_name=$2`, [tenant(user), name]);
+    return rows.length > 0;
+  }
+
+  async function markerColumns(user, tx) {
+    const rows = await query(tx, `SELECT column_name FROM information_schema.columns
+      WHERE table_schema=$1 AND table_name='mobileApp_pdfmarker' AND column_name IN ('sector_id','maintenance_defects')`,
+      [tenant(user)]);
+    return new Set(rows.map(row => row.column_name));
+  }
+
+  function nextDate(isoDate, interval, unit) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate || '');
+    if (!match || !Number.isInteger(interval) || interval < 1) return null;
+    const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
+    if (unit === 'days') {
+      const value = new Date(Date.UTC(year, month - 1, day + interval));
+      return value.toISOString().slice(0, 10);
+    }
+    if (unit === 'weeks') {
+      const value = new Date(Date.UTC(year, month - 1, day + interval * 7));
+      return value.toISOString().slice(0, 10);
+    }
+    if (unit !== 'months' && unit !== 'years') return null;
+    const months = unit === 'years' ? interval * 12 : interval;
+    const total = year * 12 + (month - 1) + months;
+    const nextYear = Math.floor(total / 12);
+    const nextMonth = (total % 12) + 1;
+    const maxDay = new Date(Date.UTC(nextYear, nextMonth, 0)).getUTCDate();
+    const nextDay = Math.min(day, maxDay);
+    return `${String(nextYear).padStart(4, '0')}-${String(nextMonth).padStart(2, '0')}-${String(nextDay).padStart(2, '0')}`;
+  }
+
+  function formatUrgency(value) {
+    return Number.isInteger(value) ? `${value},0` : String(value).replace('.', ',');
+  }
+
+  function sameDefect(a, b) {
+    if (!a || !b) return false;
+    return a.key === b.key && a.value === b.value && a.urgency === b.urgency &&
+      (a.recipient || '') === (b.recipient || '') && (a.repair_id || '') === (b.repair_id || '');
+  }
+
+  function sameDefects(left, right) {
+    if (left.length !== right.length) return false;
+    return left.every((row, index) => sameDefect(row, right[index]));
+  }
+
+  function normalizeDefects(raw, priorDefects, resolvedIds, activeRepairs, user) {
+    if (!Array.isArray(raw)) return [];
+    const previous = new Map((priorDefects || []).map(row => [String(row.key || '').toLowerCase(), row]));
+    const keys = new Set();
+    const result = [];
+    for (const row of raw) {
+      if (!row || typeof row !== 'object') continue;
+      const key = typeof row.key === 'string' ? row.key.trim() : '';
+      const value = typeof row.value === 'string' ? row.value.trim() : '';
+      const urgency = row.urgency;
+      if (!key || key.length > 100 || !value || value.length > 2000) {
+        throw new PublicError('Los desperfectos del botón no son válidos.');
+      }
+      if (keys.has(key.toLowerCase())) {
+        throw new PublicError('Registra cada pieza una sola vez.');
+      }
+      keys.add(key.toLowerCase());
+      if (typeof urgency !== 'number' || !Number.isFinite(urgency) || urgency < 1 || urgency > 10) {
+        throw new PublicError('Indica una urgencia entre 1 y 10.');
+      }
+      const recipient = typeof row.recipient === 'string' && row.recipient.length <= 64 ? row.recipient : '';
+      const cleaned = {key, value, urgency, recipient};
+      if (row.repair_id) {
+        check(uuid.test(String(row.repair_id)), 'La referencia del arreglo no es válida.');
+        const repairId = String(row.repair_id);
+        if (resolvedIds.has(repairId)) continue;
+        const old = previous.get(key.toLowerCase());
+        if (activeRepairs.has(repairId) || old?.repair_id !== repairId) {
+          if (old?.repair_id !== repairId) {
+            check(user.role === 'administrator', 'Solo los administradores pueden asignar arreglos.', 403);
+          }
+          cleaned.repair_id = repairId;
+        }
+      }
+      result.push(cleaned);
+    }
+    return result;
+  }
+
+  async function projectState(user, projectKey) {
+    const latestExists = await hasTable(user, 'mobileApp_latestmaintenance');
+    let latest_maintenances = [];
+    if (latestExists) {
+      const pdfTableExists = await hasTable(user, 'mobileApp_pdfplan');
+      latest_maintenances = pdfTableExists
+        ? await q(`WITH keys AS (
+            SELECT b.maintenance_key FROM ${model(user, 'pdfmarker')} b
+            JOIN ${model(user, 'pdfplan')} p ON p.id=b.plan_id
+            WHERE p.cloud_key=$1 AND p.draft_of_id IS NULL AND b.maintenance_key IS NOT NULL
+            UNION
+            SELECT (m->>'maintenance_key')::uuid FROM app_mobile.projects p,
+              jsonb_array_elements(p.manifest->'markers') AS m
+            WHERE p.company_id=$2::uuid AND p.project_key=$1 AND p.deleted_at IS NULL
+              AND m->>'maintenance_key' ~ '^[0-9a-fA-F-]{36}$'
+          )
+          SELECT l.maintenance_key::text AS maintenance_key, l.title, l.description, l.performed_on::text AS performed_on
+          FROM ${model(user, 'latestmaintenance')} l JOIN keys k ON k.maintenance_key=l.maintenance_key`,
+          [projectKey, user.company_id])
+        : [];
+    }
+    if (!await hasTables(user)) {
+      return {active_repairs: [], resolved_defects: [], latest_maintenances};
+    }
+    const [active_repairs, resolved] = await Promise.all([
+      q(`SELECT id::text AS id, maintenance_key::text AS maintenance_key, plan_key, plan_name, button_name, piece, defect,
+           assigner_name, assignee_name, status, attempt, performed_on::text AS performed_on, title, description,
+           maintenance_title, maintenance_description, maintenance_result, repair_feedback, maintenance_feedback
+         FROM ${model(user, 'defectrepair')} WHERE plan_key=$1 AND status <> 'done'`, [projectKey]),
+      q(`SELECT id::text AS id FROM ${model(user, 'resolveddefect')} LIMIT 5000`),
+    ]);
+    return {active_repairs, resolved_defects: resolved.map(row => row.id), latest_maintenances};
+  }
+
+  async function syncPublishedProject(user, tx, op, files, revision) {
+    if (!(await hasTable(user, 'mobileApp_pdfplan', tx)) || !(await hasTable(user, 'mobileApp_pdfmarker', tx))) {
+      return;
+    }
+    const m = op.payload.manifest;
+    const cols = await markerColumns(user, tx);
+    const hasSector = cols.has('sector_id');
+    const hasDefects = cols.has('maintenance_defects');
+    const tablesReady = await hasTables(user, tx);
+
+    const [existingPlan] = await tx.unsafe(`SELECT id, cloud_key FROM ${model(user, 'pdfplan')}
+      WHERE cloud_key=$1 OR (cloud_origin=$2 AND draft_of_id IS NULL)
+      ORDER BY (cloud_key=$1) DESC, id DESC LIMIT 1 FOR UPDATE`, [op.entity, files.source.id]);
+
+    let priorMarkers = [];
+    if (existingPlan) {
+      priorMarkers = await tx.unsafe(`SELECT id, page, x, y, label, sheet_name AS sheet, maintenance_key::text AS maintenance_key
+        ${hasDefects ? ', maintenance_defects' : ''} FROM ${model(user, 'pdfmarker')} WHERE plan_id=$1 ORDER BY id`, [existingPlan.id]);
+    } else {
+      const [priorProject] = await tx.unsafe(`SELECT manifest FROM app_mobile.projects
+        WHERE company_id=$1::uuid AND project_key=$2 AND deleted_at IS NULL`, [user.company_id, op.entity]);
+      priorMarkers = Array.isArray(priorProject?.manifest?.markers) ? priorProject.manifest.markers : [];
+    }
+
+    const [ownerRow] = op.payload.owner_username && op.payload.owner_username !== 'remote-owner-unknown'
+      ? await tx.unsafe(`SELECT id FROM ${table(tenant(user), 'auth_user')} WHERE username=$1 LIMIT 1`, [op.payload.owner_username])
+      : [];
+    const ownerUid = ownerRow?.id ?? null;
+    const workbookVersion = `${files.workbook.id}:${revision}`;
+    let planId;
+    if (existingPlan) {
+      await tx.unsafe(`UPDATE ${model(user, 'pdfplan')}
+        SET cloud_key=$2, cloud_origin=$3, cloud_workbook_version=$4, name=$5, owner_username=$6, size=$7,
+            pages=$8::jsonb, sectors=$9::jsonb, display_settings=$10::jsonb, cloud_snapshot=NULL
+        WHERE id=$1`,
+        [existingPlan.id, op.entity, files.source.id, workbookVersion, op.payload.name, op.payload.owner_username || '',
+         op.payload.files.source.size, db.json(op.payload.pages), db.json(m.sectors || []), db.json(m.display_settings || {})]);
+      planId = existingPlan.id;
+    } else {
+      const [inserted] = await tx.unsafe(`INSERT INTO ${model(user, 'pdfplan')}
+        (name, source, size, imported_at, pages, imported_by_id, listing_id, workbook_id, cloud_snapshot,
+         cloud_key, cloud_origin, cloud_workbook_version, owner_username, cloud_base_state, display_settings, sectors,
+         draft_dirty, draft_markers, draft_of_id, draft_user_id, draft_version)
+        VALUES ($1, '', $2, now(), $3::jsonb, $4, NULL, NULL, NULL, $5, $6, $7, $8, NULL, $9::jsonb, $10::jsonb,
+                false, '{}'::jsonb, NULL, NULL, '') RETURNING id`,
+        [op.payload.name, op.payload.files.source.size, db.json(op.payload.pages), ownerUid, op.entity, files.source.id,
+         workbookVersion, op.payload.owner_username || '', db.json(m.display_settings || {}), db.json(m.sectors || [])]);
+      planId = inserted.id;
+    }
+
+    const resolvedIds = tablesReady
+      ? new Set((await tx.unsafe(`SELECT id::text AS id FROM ${model(user, 'resolveddefect')}`)).map(r => r.id))
+      : new Set();
+    const activeRepairs = tablesReady
+      ? new Map((await tx.unsafe(`SELECT id::text AS id, maintenance_key::text AS maintenance_key FROM ${model(user, 'defectrepair')} WHERE status <> 'done'`)).map(r => [r.id, r]))
+      : new Map();
+    const latestMap = (await hasTable(user, 'mobileApp_latestmaintenance', tx))
+      ? new Map((await tx.unsafe(`SELECT maintenance_key::text AS maintenance_key, performed_on::text AS performed_on FROM ${model(user, 'latestmaintenance')}`)).map(r => [r.maintenance_key, r.performed_on]))
+      : new Map();
+
+    await tx.unsafe(`DELETE FROM ${model(user, 'pdfmarker')} WHERE plan_id=$1`, [planId]);
+
+    const unmatched = [...priorMarkers];
+    const takePrior = marker => {
+      let index = marker.maintenance_key
+        ? unmatched.findIndex(item => item.maintenance_key && item.maintenance_key === marker.maintenance_key)
+        : -1;
+      if (index < 0) {
+        index = unmatched.findIndex(item => item.page === marker.page && (item.sheet || '') === (marker.sheet || '') && (item.label || '') === (marker.label || ''));
+      }
+      if (index < 0) {
+        index = unmatched.findIndex(item => item.page === marker.page && item.x === marker.x && item.y === marker.y);
+      }
+      return index >= 0 ? unmatched.splice(index, 1)[0] : null;
+    };
+
+    const defectChanges = [];
+    for (let index = 0; index < m.markers.length; index++) {
+      const b = m.markers[index];
+      const prior = takePrior(b);
+      let categoryId = null;
+      if (b.category_id && uuid.test(String(b.category_id)) && typeof b.category_name === 'string') {
+        await tx.unsafe(`INSERT INTO ${model(user, 'buttoncategory')}(id, name, maintenance_required)
+          VALUES($1::uuid, $2, false) ON CONFLICT DO NOTHING`, [b.category_id, b.category_name]);
+        categoryId = (await tx.unsafe(`SELECT id FROM ${model(user, 'buttoncategory')}
+          WHERE id=$1::uuid OR lower(name)=lower($2) LIMIT 1`, [b.category_id, b.category_name]))[0]?.id || null;
+      }
+
+      let maintenanceKey = b.maintenance_key && uuid.test(String(b.maintenance_key)) ? String(b.maintenance_key) : null;
+      let lastDate = null, interval = null, unit = '', nextDue = null;
+      if (b.maintenance && typeof b.maintenance === 'object') {
+        lastDate = b.maintenance.last_date || null;
+        interval = b.maintenance.interval ?? null;
+        unit = b.maintenance.unit || '';
+        if (lastDate && interval && unit) {
+          const approved = maintenanceKey ? latestMap.get(maintenanceKey) : null;
+          if (approved && approved > lastDate) lastDate = approved;
+          nextDue = nextDate(lastDate, interval, unit);
+        }
+        if (!maintenanceKey && nextDue) maintenanceKey = crypto.randomUUID();
+      }
+      const priorDefects = Array.isArray(prior?.maintenance_defects) ? prior.maintenance_defects : [];
+      const cleanedDefects = normalizeDefects(b.maintenance_defects || [], priorDefects, resolvedIds, activeRepairs, user);
+      if (cleanedDefects.some(row => row.repair_id) && !maintenanceKey) {
+        maintenanceKey = crypto.randomUUID();
+      }
+      b.maintenance_defects = cleanedDefects;
+      if (maintenanceKey) b.maintenance_key = maintenanceKey;
+
+      const responsibles = Array.isArray(b.maintenance_responsibles) ? b.maintenance_responsibles : null;
+      const supervisors = Array.isArray(b.maintenance_supervisors) ? b.maintenance_supervisors : null;
+      const creator = typeof b.button_creator === 'string' ? b.button_creator.slice(0, 150) : (op.payload.owner_username || user.username || '');
+      const buttonName = (b.label || '').trim() || `Botón ${index + 1}`;
+
+      const fields = [
+        'plan_id', 'page', 'x', 'y', 'label', 'sheet_name', 'workbook_id', 'category_id',
+        'has_area', 'area_radius_x', 'area_radius_y', 'area_color', 'area_shape',
+        'button_color', 'show_description', 'piece_source', 'button_scale',
+        'source_output', 'source_sheet', 'source_revision', 'source_workbook_id', 'descriptions',
+        'button_creator', 'last_maintenance', 'maintenance_interval', 'maintenance_key',
+        'maintenance_unit', 'next_maintenance', 'maintenance_responsibles', 'maintenance_supervisors',
+      ];
+      const values = [
+        planId, b.page, b.x, b.y, b.label || '', b.sheet || '', null, categoryId,
+        !!b.has_area, b.area_radius_x ?? null, b.area_radius_y ?? null, b.area_color || 'rgba(59, 130, 246, 0.25)', b.area_shape || 'ellipse',
+        b.button_color || '', !!b.show_description, !!b.piece_source, b.button_scale ?? 1,
+        '', '', null, null, b.descriptions ? db.json(b.descriptions) : null,
+        creator, lastDate, interval, maintenanceKey,
+        unit, nextDue, responsibles ? db.json(responsibles) : null, supervisors ? db.json(supervisors) : null,
+      ];
+      if (hasSector) {
+        fields.push('sector_id');
+        values.push(b.sector_id ?? null);
+      }
+      if (hasDefects) {
+        fields.push('maintenance_defects');
+        values.push(db.json(cleanedDefects));
+      }
+      const placeholders = values.map((_, idx) => {
+        const name = fields[idx];
+        if (['category_id', 'maintenance_key'].includes(name)) return `$${idx + 1}::uuid`;
+        if (['last_maintenance', 'next_maintenance'].includes(name)) return `$${idx + 1}::date`;
+        if (['descriptions', 'maintenance_responsibles', 'maintenance_supervisors', 'maintenance_defects'].includes(name)) return `$${idx + 1}::jsonb`;
+        return `$${idx + 1}`;
+      });
+      await tx.unsafe(`INSERT INTO ${model(user, 'pdfmarker')}(${fields.join(',')}) VALUES(${placeholders.join(',')})`, values);
+
+      if (!sameDefects(priorDefects, cleanedDefects) && (cleanedDefects.length || priorDefects.some(row => row.repair_id))) {
+        defectChanges.push({
+          buttonName, maintenanceKey, planName: op.payload.name, planKey: op.entity,
+          priorDefects, afterDefects: cleanedDefects,
+        });
+      }
+    }
+
+    if (tablesReady && defectChanges.length) {
+      await notifyDefects(user, tx, defectChanges);
+    }
+  }
+
+  async function notifyDefects(user, tx, changes) {
+    const pending = [];
+    for (const change of changes) {
+      const previous = new Map(change.priorDefects.map(row => [row.key.toLowerCase(), row]));
+      const after = new Map(change.afterDefects.map(row => [row.key.toLowerCase(), row]));
+      const replacedIds = [];
+      for (const [key, old] of previous.entries()) {
+        if (old.repair_id && !sameDefect(old, after.get(key))) {
+          replacedIds.push(old.repair_id);
+        }
+      }
+      if (replacedIds.length) {
+        const active = await tx.unsafe(`SELECT 1 FROM ${model(user, 'defectrepair')}
+          WHERE id = ANY($1::uuid[]) AND status <> 'done' LIMIT 1`, [replacedIds]);
+        check(!active.length, 'El arreglo de este botón cambió. Vuelve a abrir el plano.', 409);
+      }
+      for (const row of change.afterDefects) {
+        const old = previous.get(row.key.toLowerCase()) || {};
+        const updated = row.key !== old.key || row.value !== old.value || row.urgency !== old.urgency;
+        const primary = updated && row.urgency > 7;
+        const assigning = Boolean(row.repair_id && row.repair_id !== old.repair_id);
+        if (assigning) check(user.role === 'administrator', 'Solo los administradores pueden asignar arreglos.', 403);
+        const selected = (assigning || updated || (row.recipient || '') !== (old.recipient || '')) ? (row.recipient || '') : '';
+        if (primary || selected) {
+          pending.push({change, row, primary, selected, assigning});
+        }
+      }
+    }
+    if (!pending.length) return;
+
+    const newIds = pending.filter(item => item.assigning).map(item => item.row.repair_id);
+    if (newIds.length) {
+      const [existingRepair] = await tx.unsafe(`SELECT 1 FROM ${model(user, 'defectrepair')} WHERE id = ANY($1::uuid[]) LIMIT 1`, [newIds]);
+      const [existingResolved] = await tx.unsafe(`SELECT 1 FROM ${model(user, 'resolveddefect')} WHERE id = ANY($1::uuid[]) LIMIT 1`, [newIds]);
+      check(!existingRepair && !existingResolved, 'La solicitud de arreglo ya cambió. Vuelve a abrir el plano.', 409);
+    }
+
+    const members = await directory(user, tx);
+    const byRecipientKey = new Map(members.map(member => [recipientKeyFor(user.company_id, member), member]));
+    const primaryMember = members.find(member => member.primary_administrator) || null;
+    if (pending.some(item => item.primary)) {
+      check(primaryMember, 'Se necesita un administrador principal activo para enviar la alerta de urgencia.');
+    }
+    for (const item of pending) {
+      if (item.selected) {
+        check(byRecipientKey.has(item.selected), 'El usuario elegido ya no está disponible. Selecciona otra cuenta para la alerta.');
+      }
+      if (item.assigning) {
+        const target = byRecipientKey.get(item.selected);
+        check(['worker', 'administrator'].includes(target.role), 'La cuenta seleccionada ya no puede realizar arreglos.');
+      }
+    }
+
+    const [senderRow] = await tx.unsafe(`SELECT id FROM ${table(tenant(user), 'auth_user')} WHERE username=$1 AND is_active`, [user.username]);
+    const senderId = senderRow?.id ?? null;
+    const senderName = displayName(user);
+    const touched = new Set();
+
+    for (const {change, row, primary, selected, assigning} of pending) {
+      const recipientKeys = [...new Set([selected, primary ? recipientKeyFor(user.company_id, primaryMember) : ''].filter(Boolean))].sort();
+      const message = `Urgencia ${formatUrgency(row.urgency)}/10 · ${row.key} · ${change.buttonName}`;
+      for (const key of recipientKeys) {
+        const target = byRecipientKey.get(key);
+        let repairId = null;
+        if (assigning && key === selected) {
+          check(change.maintenanceKey && uuid.test(change.maintenanceKey), 'El botón asignado necesita una referencia de mantención válida.');
+          const assigneeName = displayName(target);
+          await tx.unsafe(`INSERT INTO ${model(user, 'defectrepair')}
+            (id, maintenance_key, plan_key, plan_name, button_name, piece, defect, assigned_by_id, assignee_id,
+             assigner_name, assignee_name, status, attempt, performed_on, title, description,
+             maintenance_title, maintenance_description, maintenance_result, repair_feedback, maintenance_feedback)
+            VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'open', 0, NULL, '', '', '', '', '', '', '')
+            ON CONFLICT (id) DO NOTHING`,
+            [row.repair_id, change.maintenanceKey, change.planKey, change.planName, change.buttonName, row.key, row.value,
+             senderId, target.id, senderName, assigneeName]);
+          repairId = row.repair_id;
+        }
+        await tx.unsafe(`INSERT INTO ${model(user, 'maintenancenotification')}
+          (kind, repair_id, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
+           plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state)
+          VALUES ($1, $2::uuid, $3, NULL, '', NULL, NULL, NULL, (${dates})::date, $4, $5, '', $6, $7, '', $8, false, 'pending')`,
+          [repairId ? 'repair' : 'defect', repairId, target.id, change.planName, change.buttonName, senderName, message, row.value]);
+        touched.add(target.id);
+      }
+    }
+    await inbox.touch(user, [...touched], tx);
+  }
+
+  async function todaySantiago(tx) {
+    const [row] = await query(tx, `SELECT ${dates} AS today`);
+    return row.today;
+  }
+
+  function cleanTextField(value, limit) {
+    const text = typeof value === 'string' ? value.trim() : '';
+    check(text.length > 0, 'Completa el título y la descripción de cada trabajo informado.');
+    check(text.length <= limit, `El campo supera el máximo de ${limit} caracteres.`);
+    return text;
+  }
+
+  async function repairOperation(user, opId, tx) {
+    check(uuid.test(opId), 'La referencia del informe no es válida.');
+    const [row] = await query(tx, `SELECT * FROM app_mobile.operations
+      WHERE id=$1::uuid AND company_id=$2::uuid AND principal_id=$3 ${tx ? 'FOR UPDATE' : ''}`,
+      [opId, user.company_id, user.principal_id]);
+    return row;
+  }
+
+  async function reserve(user, uid, repairId, value) {
+    check(uuid.test(repairId), 'La solicitud de arreglo no es válida.');
+    check(uuid.test(value.operation_id), 'La referencia del informe no es válida.');
+    check(await hasTables(user), 'Esta empresa aún no tiene habilitados los reportes de arreglo.', 503);
+
+    const existing = await repairOperation(user, value.operation_id);
+    if (existing) {
+      check(existing.kind === 'repair_report' && existing.entity === 'repair:' + repairId, 'La operación corresponde a otro arreglo.', 409);
+      return {committed: existing.state === 'committed', operation_id: existing.id};
+    }
+
+    const title = cleanTextField(value.title, 120);
+    const description = cleanTextField(value.description, 2000);
+    const today = await todaySantiago();
+    const performedOn = value.performed_on || today;
+    check(/^\d{4}-\d{2}-\d{2}$/.test(performedOn) && !Number.isNaN(Date.parse(performedOn + 'T00:00:00Z')), 'Indica una fecha válida para el arreglo.');
+    check(performedOn <= today, 'La fecha del arreglo no puede ser futura.');
+
+    const fullMaintenance = Boolean(value.full_maintenance);
+    let maintenanceTitle = '', maintenanceDescription = '';
+    if (fullMaintenance) {
+      maintenanceTitle = cleanTextField(value.maintenance_title, 120);
+      maintenanceDescription = cleanTextField(value.maintenance_description, 2000);
+    }
+
+    const photos = Array.isArray(value.photos) ? value.photos : [];
+    check(photos.length <= 4 && photos.every(p => p && typeof p === 'object' && typeof p.maintenance === 'boolean'),
+      'La lista de imágenes no es válida.');
+    const repairPhotoCount = photos.filter(p => !p.maintenance).length;
+    const maintenancePhotoCount = photos.filter(p => p.maintenance).length;
+    check(repairPhotoCount <= 1, 'Adjunta hasta una imagen del arreglo.');
+    check(fullMaintenance ? maintenancePhotoCount <= 3 : maintenancePhotoCount === 0, 'Puedes adjuntar hasta 3 imágenes de mantención.');
+
+    const [task] = await q(`SELECT * FROM ${model(user, 'defectrepair')} WHERE id=$1::uuid AND assignee_id=$2`, [repairId, uid]);
+    check(task, 'La solicitud de arreglo no existe.', 404);
+    check(task.status === 'open' && String(task.attempt) === String(value.attempt),
+      'Esta solicitud cambió. Revisa la versión actual en tu buzón.', 409);
+    if (fullMaintenance) {
+      check(task.maintenance_result !== 'accepted', 'La mantención de esta solicitud ya fue aprobada.', 400);
+    }
+
+    let ids = [];
+    if (photos.length) {
+      const response = await drive(user, '/files/generateIds?space=drive&count=' + photos.length);
+      check(response.ok, 'No se pudieron reservar las fotografías.', 503);
+      ids = (await response.json()).ids;
+      check(Array.isArray(ids) && ids.length === photos.length && ids.every(id => driveId.test(id)),
+        'Drive no confirmó las fotografías.', 503);
+    }
+
+    const payload = {
+      repair_id: repairId, attempt: task.attempt, title, description, performed_on: performedOn,
+      full_maintenance: fullMaintenance, maintenance_title: maintenanceTitle, maintenance_description: maintenanceDescription,
+      photos: photos.map((photo, index) => ({id: ids[index], maintenance: photo.maintenance})),
+    };
+    try {
+      await q(`INSERT INTO app_mobile.operations(id, company_id, principal_id, entity, kind, base_revision, payload)
+        VALUES($1::uuid, $2::uuid, $3, $4, 'repair_report', $5, $6::jsonb)`,
+        [value.operation_id, user.company_id, user.principal_id, 'repair:' + repairId, String(task.attempt), db.json(payload)]);
+    } catch (error) {
+      if (error.code === '23505') {
+        const retry = await repairOperation(user, value.operation_id);
+        if (retry) return {committed: retry.state === 'committed', operation_id: retry.id};
+        throw new PublicError('Este arreglo tiene otro envío en curso. Se reintentará automáticamente.', 423);
+      }
+      throw error;
+    }
+    return {committed: false, operation_id: value.operation_id};
+  }
+
+  async function upload(user, opId, index, request) {
+    const op = await repairOperation(user, opId);
+    check(op && op.kind === 'repair_report', 'El informe ya no está disponible.', 404);
+    if (op.state === 'committed') return {saved: true};
+    const spec = op.payload?.photos?.[index - 1];
+    check(spec && driveId.test(spec.id), 'La foto no corresponde al informe.', 404);
+    const length = Number(request.headers.get('content-length'));
+    check(request.headers.get('content-type') === 'image/jpeg' && length > 3 && length <= photoLimit,
+      'La foto supera el límite o no es JPEG.');
+    const photo = new Uint8Array(await request.arrayBuffer());
+    check(photo.length === length && photo[0] === 255 && photo[1] === 216 && photo.at(-2) === 255 && photo.at(-1) === 217,
+      'La imagen no es válida.');
+    const {folders} = await credentials(user);
+    const metadata = {id: spec.id, name: 'mantencion-temporal-' + crypto.randomUUID() + '.jpg', mimeType: 'image/jpeg'};
+    if (folders.originals) metadata.parents = [folders.originals];
+    const boundary = crypto.randomUUID();
+    const body = new Blob([
+      `--${boundary}\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(metadata)}\r\n--${boundary}\r\nContent-Type: image/jpeg\r\n\r\n`,
+      photo, `\r\n--${boundary}--\r\n`,
+    ]);
+    const response = await drive(user, 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', {
+      method: 'POST', headers: {'Content-Type': 'multipart/related; boundary=' + boundary}, body,
+    });
+    let verified = response.ok && (await response.json()).id === spec.id;
+    if (response.status === 409) {
+      const existing = await drive(user, '/files/' + spec.id + '?fields=size,mimeType,trashed');
+      if (existing.ok) {
+        const item = await existing.json();
+        verified = !item.trashed && Number(item.size) === photo.length && item.mimeType === 'image/jpeg';
+      }
+    }
+    check(verified, 'Drive no confirmó la imagen.', 503);
+    return {saved: true};
+  }
+
+  async function confirm(user, uid, opId) {
+    const first = await repairOperation(user, opId);
+    check(first && first.kind === 'repair_report', 'El informe ya no está disponible.', 404);
+    if (first.state === 'committed') return {committed: true};
+    for (const photo of first.payload.photos || []) {
+      const result = await drive(user, '/files/' + photo.id + '?fields=id,trashed');
+      check(result.ok && !(await result.json()).trashed, 'Falta confirmar una fotografía.', 503);
+    }
+    return db.begin(async tx => {
+      const op = await repairOperation(user, opId, tx);
+      if (op.state === 'committed') return {committed: true};
+      const payload = op.payload;
+      const [task] = await tx.unsafe(`SELECT * FROM ${model(user, 'defectrepair')}
+        WHERE id=$1::uuid AND assignee_id=$2 FOR UPDATE`, [payload.repair_id, uid]);
+      check(task, 'La solicitud de arreglo no existe.', 404);
+      check(task.status === 'open' && task.attempt === payload.attempt,
+        'Esta solicitud cambió. Revisa la versión actual en tu buzón.', 409);
+      check(task.assigned_by_id, 'La cuenta del administrador que asignó el arreglo ya no está disponible.', 409);
+
+      const maintenanceResult = payload.full_maintenance ? 'pending' : task.maintenance_result;
+      const mTitle = payload.full_maintenance ? payload.maintenance_title : task.maintenance_title;
+      const mDesc = payload.full_maintenance ? payload.maintenance_description : task.maintenance_description;
+      await tx.unsafe(`UPDATE ${model(user, 'defectrepair')}
+        SET title=$2, description=$3, maintenance_title=$4, maintenance_description=$5, maintenance_result=$6,
+            attempt=attempt+1, performed_on=$7::date, status='review'
+        WHERE id=$1::uuid`,
+        [task.id, payload.title, payload.description, mTitle, mDesc, maintenanceResult, payload.performed_on]);
+
+      for (const photo of payload.photos || []) {
+        await tx.unsafe(`INSERT INTO ${model(user, 'repairevidence')}(repair_id, maintenance, drive_id, cleanup_after)
+          VALUES($1::uuid, $2, $3, now() + interval '30 days')
+          ON CONFLICT (drive_id) DO UPDATE SET repair_id=EXCLUDED.repair_id`,
+          [task.id, !!photo.maintenance, photo.id]);
+      }
+
+      const today = await todaySantiago(tx);
+      await tx.unsafe(`INSERT INTO ${model(user, 'maintenancenotification')}
+        (kind, repair_id, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
+         plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state)
+        VALUES ('inspect', $1::uuid, $2, NULL, '', NULL, NULL, NULL, $3::date, $4, $5, '', '', $6, '', '', false, 'pending')`,
+        [task.id, task.assigned_by_id, today, task.plan_name, task.button_name,
+         `${task.assignee_name} solicita validar el arreglo de ${task.piece}.`]);
+
+      const updated = await tx.unsafe(`UPDATE ${model(user, 'maintenancenotification')}
+        SET day=$2::date, message=$3, push_state='pending'
+        WHERE repair_id=$1::uuid AND kind='repair'`,
+        [task.id, today, `Arreglo de ${task.piece} enviado a revisión.`]);
+      void updated;
+
+      await inbox.touch(user, [task.assignee_id, task.assigned_by_id].filter(Boolean), tx);
+      await tx.unsafe("UPDATE app_mobile.operations SET state='committed' WHERE id=$1::uuid", [op.id]);
+      return {committed: true};
+    });
+  }
+
+  async function detachDefect(user, tx, task, resolved) {
+    const cols = await markerColumns(user, tx);
+    if (cols.has('maintenance_defects')) {
+      for (const tbl of ['pdfmarker', 'motor']) {
+        const exists = await hasTable(user, 'mobileApp_' + tbl, tx);
+        if (!exists) continue;
+        const rows = await tx.unsafe(`SELECT id, maintenance_defects FROM ${model(user, tbl)}
+          WHERE maintenance_key=$1::uuid FOR UPDATE`, [task.maintenance_key]);
+        for (const row of rows) {
+          const filtered = [];
+          let changed = false;
+          for (const entry of row.maintenance_defects || []) {
+            if (entry?.repair_id !== String(task.id)) filtered.push(entry);
+            else {
+              changed = true;
+              if (!resolved) {
+                const {repair_id: _drop, ...rest} = entry;
+                filtered.push(rest);
+              }
+            }
+          }
+          if (changed) {
+            await tx.unsafe(`UPDATE ${model(user, tbl)} SET maintenance_defects=$2::jsonb WHERE id=$1`,
+              [row.id, db.json(filtered)]);
+          }
+        }
+      }
+    }
+
+    const [proj] = await tx.unsafe(`SELECT manifest FROM app_mobile.projects
+      WHERE company_id=$1::uuid AND project_key=$2 AND deleted_at IS NULL FOR UPDATE`,
+      [user.company_id, task.plan_key]);
+    if (proj && Array.isArray(proj.manifest?.markers)) {
+      let changed = false;
+      for (const marker of proj.manifest.markers) {
+        if (!Array.isArray(marker.maintenance_defects)) continue;
+        const filtered = [];
+        for (const entry of marker.maintenance_defects) {
+          if (entry?.repair_id !== String(task.id)) filtered.push(entry);
+          else {
+            changed = true;
+            if (!resolved) {
+              const {repair_id: _drop, ...rest} = entry;
+              filtered.push(rest);
+            }
+          }
+        }
+        marker.maintenance_defects = filtered;
+      }
+      if (changed) {
+        await tx.unsafe(`UPDATE app_mobile.projects SET manifest=$3::jsonb
+          WHERE company_id=$1::uuid AND project_key=$2`, [user.company_id, task.plan_key, db.json(proj.manifest)]);
+      }
+    }
+
+    if (resolved) {
+      await tx.unsafe(`INSERT INTO ${model(user, 'resolveddefect')}(id) VALUES($1::uuid) ON CONFLICT DO NOTHING`, [task.id]);
+    }
+  }
+
+  async function releaseEvidence(user, tx, repairId) {
+    const photos = await tx.unsafe(`UPDATE ${model(user, 'repairevidence')}
+      SET repair_id=NULL, cleanup_after=now() WHERE repair_id=$1::uuid RETURNING id, drive_id`, [repairId]);
+    return photos;
+  }
+
+  async function cleanupEvidenceDrive(user, photos) {
+    for (const photo of photos) {
+      if (!driveId.test(photo.drive_id)) continue;
+      try {
+        const res = await drive(user, '/files/' + photo.drive_id, {method: 'DELETE'});
+        if (res.ok || res.status === 404) {
+          await q(`DELETE FROM ${model(user, 'repairevidence')} WHERE id=$1 AND repair_id IS NULL`, [photo.id]);
+        }
+      } catch (_) {
+        // Keep the expired row so scheduled cleanup can retry later.
+      }
+    }
+  }
+
+  async function review(user, uid, repairId, value) {
+    check(user.role === 'administrator', 'No tienes permiso para revisar este arreglo.', 403);
+    check(uuid.test(repairId), 'La solicitud de arreglo no es válida.');
+    check(await hasTables(user), 'Esta empresa aún no tiene habilitados los arreglos.', 503);
+
+    const repairDecision = value.repair_decision;
+    check(['accept', 'reject'].includes(repairDecision), 'Elige aprobar o rechazar cada trabajo informado.');
+    const fixed = repairDecision === 'accept';
+    let repairFeedback = '';
+    if (!fixed) {
+      const raw = typeof value.repair_feedback === 'string' ? value.repair_feedback.trim() : '';
+      check(raw.length <= 2000, 'El campo supera el máximo de 2000 caracteres.');
+      repairFeedback = raw;
+    }
+
+    const photos = await db.begin(async tx => {
+      const [task] = await tx.unsafe(`SELECT *, performed_on::text AS performed_day FROM ${model(user, 'defectrepair')}
+        WHERE id=$1::uuid AND assigned_by_id=$2 FOR UPDATE`, [repairId, uid]);
+      check(task, 'La solicitud de arreglo no existe.', 404);
+      check(task.status === 'review' && String(task.attempt) === String(value.attempt),
+        'Esta solicitud cambió. Revisa la versión actual en tu buzón.', 409);
+
+      let maintenanceResult = task.maintenance_result;
+      let maintenanceFeedback = task.maintenance_feedback;
+      if (task.maintenance_result === 'pending') {
+        const mDecision = value.maintenance_decision;
+        check(['accept', 'reject'].includes(mDecision), 'Elige aprobar o rechazar cada trabajo informado.');
+        const maintained = mDecision === 'accept';
+        maintenanceFeedback = '';
+        if (!maintained) {
+          const raw = typeof value.maintenance_feedback === 'string' ? value.maintenance_feedback.trim() : '';
+          check(raw.length <= 2000, 'El campo supera el máximo de 2000 caracteres.');
+          maintenanceFeedback = raw;
+        } else {
+          const current = await inbox.button(user, task.maintenance_key, tx);
+          check(current, 'El botón ya no está disponible para confirmar su mantención.', 400);
+          const [newerRow] = await tx.unsafe(`SELECT 1 FROM ${model(user, 'latestmaintenance')}
+            WHERE maintenance_key=$1::uuid AND performed_on > $2::date`, [task.maintenance_key, task.performed_day]);
+          const newer = (current.last_day && current.last_day > task.performed_day) || Boolean(newerRow);
+          if (!newer) {
+            const assigned = await inbox.roles(user, current, tx);
+            const affected = new Set([
+              ...assigned.responsible.map(m => String(m.id)),
+              ...assigned.supervisors.map(m => String(m.id)),
+              ...[task.assignee_id, task.assigned_by_id].filter(Boolean).map(String),
+            ]);
+            const nextDue = current.maintenance_interval
+              ? nextDate(task.performed_day, current.maintenance_interval, current.maintenance_unit)
+              : null;
+            await tx.unsafe(`INSERT INTO ${model(user, 'latestmaintenance')}(maintenance_key, title, description, performed_on)
+              VALUES ($1::uuid, $2, $3, $4::date)
+              ON CONFLICT (maintenance_key) DO UPDATE
+              SET title=EXCLUDED.title, description=EXCLUDED.description, performed_on=EXCLUDED.performed_on`,
+              [task.maintenance_key, task.maintenance_title, task.maintenance_description, task.performed_day]);
+            if (nextDue) {
+              await tx.unsafe(`UPDATE ${model(user, current.marker)} SET last_maintenance=$2::date, next_maintenance=$3::date WHERE id=$1`,
+                [current.id, task.performed_day, nextDue]);
+            }
+            const notices = model(user, 'maintenancenotification');
+            await tx.unsafe(`DELETE FROM ${notices} WHERE maintenance_key=$1::uuid AND NOT button_deleted
+              AND kind IN ('alert','reminder','retry')`, [task.maintenance_key]);
+            const today = await todaySantiago(tx);
+            for (const recipient of [...affected].sort()) {
+              const msg = String(recipient) === String(task.assignee_id)
+                ? `Tu mantención fue aceptada con éxito. ${task.button_name} · Plano ${current.plan_name}.`
+                : '';
+              const updated = await tx.unsafe(`UPDATE ${notices}
+                SET responsible_id=$3, responsible_name=$4, last_maintenance=$5::date, due_date=$6::date,
+                    day=$7::date, plan_name=$8, button_name=$9, button_deleted=false, message=$10, push_state='pending'
+                WHERE kind='confirmed' AND maintenance_key=$1::uuid AND recipient_id=$2 RETURNING id`,
+                [task.maintenance_key, recipient, task.assignee_id, task.assignee_name, task.performed_day, nextDue,
+                 today, current.plan_name, task.button_name, msg]);
+              if (!updated.length) {
+                await tx.unsafe(`INSERT INTO ${notices}
+                  (kind, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
+                   plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state)
+                  VALUES ('confirmed', $1, $2, $3, $4::uuid, $5::date, $6::date, $7::date, $8, $9, '', '', $10, '', '', false, 'pending')
+                  ON CONFLICT DO NOTHING`,
+                  [recipient, task.assignee_id, task.assignee_name, task.maintenance_key, task.performed_day, nextDue,
+                   today, current.plan_name, task.button_name, msg]);
+              }
+            }
+            await inbox.touch(user, [...affected], tx);
+          }
+        }
+        maintenanceResult = maintained ? 'accepted' : 'rejected';
+      }
+
+      const nextStatus = fixed ? 'done' : 'open';
+      if (fixed) {
+        await detachDefect(user, tx, task, true);
+      }
+      await tx.unsafe(`UPDATE ${model(user, 'defectrepair')}
+        SET status=$2, repair_feedback=$3, maintenance_feedback=$4, maintenance_result=$5 WHERE id=$1::uuid`,
+        [task.id, nextStatus, repairFeedback, maintenanceFeedback, maintenanceResult]);
+
+      const released = await releaseEvidence(user, tx, task.id);
+      const notices = model(user, 'maintenancenotification');
+      await tx.unsafe(`DELETE FROM ${notices} WHERE repair_id=$1::uuid AND kind='inspect'`, [task.id]);
+      const today = await todaySantiago(tx);
+      const outcome = fixed ? 'confirmado' : 'rechazado';
+      await tx.unsafe(`UPDATE ${notices} SET day=$2::date, message=$3, push_state='pending'
+        WHERE repair_id=$1::uuid AND kind='repair'`,
+        [task.id, today, `Arreglo de ${task.piece} ${outcome} por ${task.assigner_name}.`]);
+      await inbox.touch(user, [task.assignee_id, task.assigned_by_id].filter(Boolean), tx);
+      return released;
+    });
+
+    await cleanupEvidenceDrive(user, photos);
+    return {saved: true};
+  }
+
+  async function decline(user, uid, repairId) {
+    check(user.role === 'administrator', 'No tienes permiso para declinar este arreglo.', 403);
+    check(uuid.test(repairId), 'La solicitud de arreglo no es válida.');
+    check(await hasTables(user), 'Esta empresa aún no tiene habilitados los arreglos.', 503);
+
+    const photos = await db.begin(async tx => {
+      const [task] = await tx.unsafe(`SELECT * FROM ${model(user, 'defectrepair')}
+        WHERE id=$1::uuid AND assignee_id=$2 AND assigned_by_id IS DISTINCT FROM $2 AND status <> 'done' FOR UPDATE`,
+        [repairId, uid]);
+      check(task, 'La solicitud de arreglo no existe.', 404);
+      await detachDefect(user, tx, task, false);
+      const released = await releaseEvidence(user, tx, task.id);
+      const notices = model(user, 'maintenancenotification');
+      await tx.unsafe(`DELETE FROM ${notices} WHERE repair_id=$1::uuid`, [task.id]);
+      if (task.assigned_by_id) {
+        const today = await todaySantiago(tx);
+        await tx.unsafe(`INSERT INTO ${notices}
+          (kind, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
+           plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state)
+          VALUES ('general', $1, NULL, '', NULL, NULL, NULL, $2::date, '', '', '', $3, $4, 'Solicitud de arreglo eliminada', '', false, 'pending')`,
+          [task.assigned_by_id, today, task.assignee_name,
+           `${task.assignee_name} declinó el arreglo de ${task.piece} en ${task.button_name} del plano ${task.plan_name}.`]);
+      }
+      await inbox.touch(user, [task.assignee_id, task.assigned_by_id].filter(Boolean), tx);
+      await tx.unsafe(`DELETE FROM ${model(user, 'defectrepair')} WHERE id=$1::uuid`, [task.id]);
+      return released;
+    });
+    await cleanupEvidenceDrive(user, photos);
+    return {saved: true};
+  }
+
+  async function evidence(user, uid, photoId) {
+    check(/^\d+$/.test(String(photoId)) && await hasTables(user), 'La evidencia ya no está disponible.', 404);
+    const [photo] = await q(`SELECT e.drive_id, r.assignee_id, r.assigned_by_id
+      FROM ${model(user, 'repairevidence')} e JOIN ${model(user, 'defectrepair')} r ON r.id=e.repair_id
+      WHERE e.id=$1 AND r.status='review'`, [Number(photoId)]);
+    check(photo && (String(photo.assignee_id) === String(uid) ||
+      (user.role === 'administrator' && String(photo.assigned_by_id) === String(uid))),
+      'La evidencia ya no está disponible.', 404);
+    check(driveId.test(photo.drive_id), 'La evidencia ya no está disponible.', 404);
+    const response = await drive(user, '/files/' + photo.drive_id + '?alt=media');
+    check(response.ok && response.headers.get('content-type')?.startsWith('image/jpeg'),
+      'No se pudo recuperar la fotografía.', 503);
+    return new Response(response.body, {
+      headers: {'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'},
+    });
+  }
+
+  async function history(user, uid) {
+    if (!await hasTables(user)) return {items: []};
+    const rows = await q(`SELECT id::text AS pk, maintenance_key::text AS maintenance_key, plan_key, plan_name, button_name,
+        piece, defect, assigner_name, assignee_name, assignee_id, title, description, performed_on::text AS performed_on
+      FROM ${model(user, 'defectrepair')} WHERE status='done' ORDER BY performed_on DESC NULLS LAST, id ASC LIMIT 300`);
+    if (user.role === 'administrator') {
+      return {items: rows.map(({assignee_id: _a, ...rest}) => rest)};
+    }
+    const visibleKeys = new Set();
+    const roles = await q(`SELECT r.id, r.all_plans, r.can_view FROM ${model(user, 'planrole')} r
+      WHERE r.id IN (
+        SELECT planrole_id FROM ${model(user, 'planrole_users')} WHERE user_id=$1
+        UNION SELECT g.planrole_id FROM ${model(user, 'planrolegroup_roles')} g
+        JOIN ${model(user, 'planrolegroup_users')} u ON u.planrolegroup_id=g.planrolegroup_id WHERE u.user_id=$1
+      )`, [uid]);
+    const restricted = roles.length > 0 && !roles.some(r => r.can_view && r.all_plans);
+    if (!restricted) {
+      return {items: rows.map(({assignee_id: _a, ...rest}) => rest)};
+    }
+    for (const role of roles.filter(r => r.can_view)) {
+      const pdfRows = await q(`SELECT p.cloud_key FROM ${model(user, 'pdfplan')} p
+        JOIN ${model(user, 'planrole_pdf_plans')} l ON l.pdfplan_id=p.id WHERE l.planrole_id=$1 AND p.draft_of_id IS NULL`, [role.id]);
+      for (const r of pdfRows) visibleKeys.add(r.cloud_key);
+      const cadRows = await q(`SELECT p.cloud_key FROM ${model(user, 'plan')} p
+        JOIN ${model(user, 'planrole_cad_plans')} l ON l.plan_id=p.id WHERE l.planrole_id=$1 AND p.draft_of_id IS NULL`, [role.id]);
+      for (const r of cadRows) visibleKeys.add(r.cloud_key);
+    }
+    const ownRows = await q(`SELECT cloud_key FROM ${model(user, 'pdfplan')} WHERE draft_of_id IS NULL AND (owner_username=$1 OR (imported_by_id=$2 AND owner_username=''))
+      UNION SELECT cloud_key FROM ${model(user, 'plan')} WHERE draft_of_id IS NULL AND (owner_username=$1 OR (imported_by_id=$2 AND owner_username=''))`,
+      [user.username, uid]);
+    for (const r of ownRows) visibleKeys.add(r.cloud_key);
+
+    return {
+      items: rows
+        .filter(row => String(row.assignee_id) === String(uid) || visibleKeys.has(row.plan_key))
+        .map(({assignee_id: _a, ...rest}) => rest),
+    };
+  }
+
+  async function deleteHistory(user, _uid, repairId, value) {
+    check(user.role === 'administrator', 'No tienes permiso para eliminar del historial.', 403);
+    check(uuid.test(repairId), 'El registro no es válido.');
+    check(value?.confirm === 'yes', 'Confirma la eliminación permanente.', 400);
+    check(await hasTables(user), 'Esta empresa aún no tiene historial de desperfectos.', 503);
+
+    const photos = await db.begin(async tx => {
+      const [task] = await tx.unsafe(`SELECT * FROM ${model(user, 'defectrepair')}
+        WHERE id=$1::uuid AND status='done' FOR UPDATE`, [repairId]);
+      check(task, 'El registro de historial no existe.', 404);
+      const released = await releaseEvidence(user, tx, task.id);
+      await tx.unsafe(`DELETE FROM ${model(user, 'maintenancenotification')} WHERE repair_id=$1::uuid`, [task.id]);
+      await inbox.touch(user, [task.assignee_id, task.assigned_by_id].filter(Boolean), tx);
+      await tx.unsafe(`DELETE FROM ${model(user, 'defectrepair')} WHERE id=$1::uuid AND status='done'`, [task.id]);
+      return released;
+    });
+    await cleanupEvidenceDrive(user, photos);
+    return {deleted: true};
+  }
+
+  return {
+    hasTables, projectState, syncPublishedProject,
+    reserve, upload, confirm, review, decline, evidence, history, deleteHistory,
+  };
+}

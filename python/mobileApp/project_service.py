@@ -15,6 +15,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import transaction
 from pypdf import PdfReader
 
+from .authorization import plan_owner_username
 from .models import ButtonCategory, PdfMarker, PdfPlan, Plan, WorkbookDocument, PlanWorkbookSheet, SavedProject
 
 MAX_PLAN_BUTTONS = 5_000
@@ -96,7 +97,7 @@ def export_project(kind, plan, *, source=None):
         'format': 'motor-plan-project', 'version': 3, 'kind': kind, 'name': plan.name,
         'display_settings': clean_display(plan.display_settings),
         'sectors': plan.sectors,
-        'owner_username': plan.owner_username or (plan.imported_by.get_username() if plan.imported_by_id else ''),
+        'owner_username': plan_owner_username(plan),
         'source': f'plan/source.{kind}', 'markers': markers, 'workbook': 'w1',
         'workbook_mode': document.plan_mode,
         'listing': 'w1' if any(row.is_listing for row in rows) else None,
@@ -301,7 +302,7 @@ def import_project(upload, user, *, restore_maintenance=False):
     except (BadZipFile, KeyError, ValueError, TypeError, OSError, RuntimeError, UnicodeError, EOFError, ZlibError) as exc:
         raise ValidationError('El proyecto está dañado o incompleto.') from exc
 
-    plan = PdfPlan(name=name, size=len(source), imported_by=user, pages=pages)
+    plan = PdfPlan(name=name, size=len(source), imported_by=user, owner_username=user.get_username(), pages=pages)
     if manifest['version'] == 3:
         try:
             return import_shared_project(plan, source, markers, books, manifest, user, restore_maintenance=restore_maintenance)

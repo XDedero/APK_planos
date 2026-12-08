@@ -75,20 +75,30 @@ def _synchronize(work,only_ids):
             state='uploading',attempts=F('attempts')+1,error='')
         if not claimed:continue
         operation.refresh_from_db(using=alias)
-        target=SavedProject.objects.using(alias).filter(pk=operation.payload.get('saved_id'),saved_at=operation.payload.get('saved_at'))
+        target=(SavedProject.objects.using(alias).filter(pk=operation.payload.get('saved_id'),saved_at=operation.payload.get('saved_at'))
+                if operation.kind=='project' else SavedProject.objects.using(alias).none())
         def progress(stage,percent):
             target.update(cloud_status='pending',cloud_stage=stage,cloud_progress=percent,cloud_error='')
         try:
-            if operation.kind=='maintenance':
-                from .inbox import send_report
-                send_report(operation,work,client)
-                operation.state='done';operation.error=''
-                operation.save(using=alias,update_fields=['state','error'])
-                for reference in operation.payload['images']:
-                    path=(work['media']/reference).resolve()
-                    if path.is_relative_to(work['media'].resolve()/'reports'):
-                        try: path.unlink(missing_ok=True)
-                        except OSError: pass
+            if operation.kind in ('maintenance', 'repair'):
+                if operation.kind == 'maintenance':
+                    from .inbox import send_report
+                    send_report(operation, work, client)
+                    references = operation.payload['images']
+                else:
+                    from .inbox import send_repair_report
+                    send_repair_report(operation, work, client)
+                    references = [photo['path'] for photo in operation.payload['photos']]
+                operation.state = 'done'
+                operation.error = ''
+                operation.save(using=alias, update_fields=['state', 'error'])
+                for reference in references:
+                    path = (work['media'] / reference).resolve()
+                    if path.is_relative_to(work['media'].resolve() / 'reports'):
+                        try:
+                            path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                 continue
             if operation.kind!='project':raise CloudError('Esta sincronización no es un guardado de plano. Se conserva pendiente para revisar su adaptación.',409)
             receipt=publish_project(operation,work,client,progress)
@@ -104,7 +114,7 @@ def _synchronize(work,only_ids):
             operation.state='done';operation.error=''
             operation.save(using=alias,update_fields=['state','error'])
         except CloudError as exc:
-            operation.state='conflict' if exc.status in (400,403,409) else 'pending'
+            operation.state='conflict' if exc.status in (400,403,404,409) else 'pending'
             operation.error=str(exc)[:240]
             operation.save(using=alias,update_fields=['state','error'])
             target.update(cloud_status='error',cloud_error=str(exc)[:500],cloud_stage='error')

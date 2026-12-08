@@ -1,0 +1,75 @@
+<p class="mb-1"><strong>{{ task.piece }}</strong> · {{ task.button_name }} · Plano {{ task.plan_name }}</p>
+<p class="mb-2" style="white-space: pre-wrap">{{ task.defect }}</p>
+<p class="small mb-1">Asignado por <strong>{{ task.assigner_name }}</strong> a <strong>{{ task.assignee_name }}</strong></p>
+<p class="small mb-2" role="status">{{ item.message }}</p>
+{% if task.repair_feedback %}<p><strong>Motivo del rechazo del arreglo</strong><br>{{ task.repair_feedback|linebreaksbr }}</p>{% endif %}
+{% if task.maintenance_result == 'accepted' %}<p>Mantención general aprobada.</p>{% endif %}
+{% if task.maintenance_result == 'rejected' %}
+  <p><strong>Mantención general rechazada</strong>{% if task.maintenance_feedback %}<br>{{ task.maintenance_feedback|linebreaksbr }}{% endif %}</p>
+{% endif %}
+{% if item.kind == 'repair' %}
+  {% if task.status == 'open' %}
+    <button type="button" class="btn btn-primary btn-sm" data-open-dialog="report-{{ item.pk }}">Informar arreglo</button>
+    <dialog id="report-{{ item.pk }}" class="repair-dialog" aria-labelledby="report-heading-{{ item.pk }}">
+      <h3 id="report-heading-{{ item.pk }}" class="h5">Informar arreglo de {{ task.piece }}</h3>
+      <form method="post" enctype="multipart/form-data" action="{% url 'submit_repair' task.pk %}">
+        {% csrf_token %}<input type="hidden" name="attempt" value="{{ task.attempt }}">
+        <label class="d-block mb-2">Título del arreglo<input class="form-control" name="title" maxlength="120" required></label>
+        {% now 'Y-m-d' as today %}
+        <label class="d-block mb-2">Fecha del arreglo<input type="date" class="form-control" name="performed_on" value="{{ today }}" max="{{ today }}"></label>
+        <label class="d-block mb-2">Descripción del arreglo<textarea class="form-control" rows="3" name="description" maxlength="2000" required></textarea></label>
+        <label class="d-block mb-3">Imagen del arreglo (opcional)<input class="form-control" type="file" name="images" accept="image/jpeg,image/png,image/webp"></label>
+        {% if task.maintenance_result != 'accepted' %}
+          <label class="d-block mb-2"><input class="form-check-input" type="checkbox" name="full_maintenance"> También realicé la mantención general del aparato</label>
+          <fieldset data-maintenance-fields disabled hidden>
+            <label class="d-block mb-2">Título de la mantención<input class="form-control" name="maintenance_title" maxlength="120" required></label>
+            <label class="d-block mb-2">Descripción de la mantención<textarea class="form-control" name="maintenance_description" rows="3" maxlength="2000" required></textarea></label>
+            <label class="d-block mb-3">Imágenes de la mantención (opcional, hasta 3)<input class="form-control" type="file" name="maintenance_images" accept="image/jpeg,image/png,image/webp" multiple></label>
+          </fieldset>
+        {% endif %}
+        <button type="submit" class="btn btn-primary">Enviar a revisión</button>
+        <button type="button" class="btn btn-light" data-close-dialog>Cancelar</button>
+      </form>
+    </dialog>
+  {% endif %}
+  {% if can_reply and task.assigned_by_id != request.user.pk and task.status != 'done' %}
+    <form class="d-inline" method="post" action="{% url 'decline_repair' task.pk %}">
+      {% csrf_token %}<button type="submit" class="btn btn-outline-danger btn-sm">Eliminar solicitud de arreglo</button>
+    </form>
+  {% endif %}
+{% elif item.kind == 'inspect' and can_reply and task.assigned_by_id == request.user.pk %}
+  <button type="button" class="btn btn-primary btn-sm" data-open-dialog="review-{{ item.pk }}">Revisar reporte</button>
+  <dialog id="review-{{ item.pk }}" class="repair-dialog" aria-labelledby="review-heading-{{ item.pk }}">
+    <h3 id="review-heading-{{ item.pk }}" class="h5">Revisar arreglo de {{ task.piece }}</h3>
+    <p class="small">{{ task.assignee_name }} · {{ task.performed_on|date:'d-m-Y' }}</p>
+    <form method="post" action="{% url 'review_repair' task.pk %}">
+      {% csrf_token %}<input type="hidden" name="attempt" value="{{ task.attempt }}">
+      <fieldset class="mb-3">
+        <legend class="h6">Arreglo · {{ task.title }}</legend>
+        <p>{{ task.description|linebreaksbr }}</p>
+        {% for photo in task.evidence %}{% if not photo.maintenance %}
+          <a href="{% url 'repair_image' photo.pk %}" target="_blank" rel="noopener">Ver imagen del arreglo</a>
+        {% endif %}{% endfor %}
+        <label class="d-block">Decisión del arreglo
+          <select class="form-select" name="repair_decision" required><option value="">Elegir</option><option value="accept">Aprobar arreglo</option><option value="reject">Rechazar arreglo</option></select>
+        </label>
+        <label class="d-block mt-2" data-feedback hidden>Motivo del rechazo del arreglo (opcional)<textarea class="form-control" name="repair_feedback" maxlength="2000"></textarea></label>
+      </fieldset>
+      {% if task.maintenance_result == 'pending' %}
+        <fieldset class="mb-3">
+          <legend class="h6">Mantención general · {{ task.maintenance_title }}</legend>
+          <p>{{ task.maintenance_description|linebreaksbr }}</p>
+          {% for photo in task.evidence %}{% if photo.maintenance %}
+            <a class="d-block" href="{% url 'repair_image' photo.pk %}" target="_blank" rel="noopener">Ver foto de mantención {{ forloop.counter }}</a>
+          {% endif %}{% endfor %}
+          <label class="d-block">Decisión de la mantención
+            <select class="form-select" name="maintenance_decision" required><option value="">Elegir</option><option value="accept">Aprobar mantención</option><option value="reject">Rechazar mantención</option></select>
+          </label>
+          <label class="d-block mt-2" data-feedback hidden>Motivo del rechazo de la mantención (opcional)<textarea class="form-control" name="maintenance_feedback" maxlength="2000"></textarea></label>
+        </fieldset>
+      {% endif %}
+      <button type="submit" class="btn btn-primary">Confirmar revisión</button>
+      <button type="button" class="btn btn-light" data-close-dialog>Cancelar</button>
+    </form>
+  </dialog>
+{% endif %}

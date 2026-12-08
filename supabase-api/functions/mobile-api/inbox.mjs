@@ -4,10 +4,21 @@ const operationId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const driveId = /^[A-Za-z0-9_-]{8,128}$/;
 const photoLimit = 5 * 1024 * 1024;
 
+const repairSchemaCache = new Set();
+
 export function createInbox({db, q, table, tenant, userId, drive, credentials, requireValue: check}) {
   const model = (user, name) => table(tenant(user), 'mobileApp_' + name);
   const query = (tx, text, args = []) => tx ? tx.unsafe(text, args) : q(text, args);
   const displayName = user => [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username;
+
+  async function hasRepairTables(user, tx) {
+    const schema = tenant(user);
+    if (repairSchemaCache.has(schema)) return true;
+    const rows = await query(tx, `SELECT 1 FROM information_schema.tables
+      WHERE table_schema=$1 AND table_name='mobileApp_defectrepair'`, [schema]);
+    if (rows.length) repairSchemaCache.add(schema);
+    return rows.length > 0;
+  }
 
   async function button(user, key, tx) {
     for (const [kind, marker, plan] of [['pdf', 'pdfmarker', 'pdfplan'], ['dxf', 'motor', 'plan']]) {
@@ -80,9 +91,37 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
       LEFT JOIN ${model(user,'latestmaintenance')} l ON l.maintenance_key=n.maintenance_key
       WHERE n.recipient_id=$1 AND (n.button_deleted OR n.kind NOT IN ('alert','reminder','retry') OR n.responsible_id=$1)
       ORDER BY n.day DESC,n.id DESC LIMIT 250`, [uid]);
+    const repairIds = [...new Set(rows.map(row => row.repair_id).filter(Boolean))];
+    const repairMap = new Map();
+    if (repairIds.length && await hasRepairTables(user)) {
+      const [repairs, photos] = await Promise.all([
+        q(`SELECT id::text AS pk, id::text AS id, maintenance_key::text AS maintenance_key, plan_key, plan_name,
+             button_name, piece, defect, assigner_name, assignee_name, status, attempt,
+             performed_on::text AS performed_on, title, description, maintenance_title, maintenance_description,
+             maintenance_result, repair_feedback, maintenance_feedback, assigned_by_id
+           FROM ${model(user,'defectrepair')} WHERE id = ANY($1::uuid[])`, [repairIds]),
+        q(`SELECT id AS pk, repair_id::text AS repair_id, maintenance FROM ${model(user,'repairevidence')}
+           WHERE repair_id = ANY($1::uuid[]) ORDER BY id`, [repairIds]),
+      ]);
+      const evidenceByRepair = new Map();
+      for (const photo of photos) {
+        const list = evidenceByRepair.get(photo.repair_id) || [];
+        list.push({pk: photo.pk, maintenance: photo.maintenance});
+        evidenceByRepair.set(photo.repair_id, list);
+      }
+      for (const repair of repairs) {
+        const {assigned_by_id, ...fields} = repair;
+        repairMap.set(repair.id, {
+          ...fields,
+          assigned_by_me: String(assigned_by_id) === String(uid),
+          evidence: evidenceByRepair.get(repair.id) || [],
+        });
+      }
+    }
     const items = [], reviews = [], events = [];
     for (const row of rows) {
       const {latest_date, latest_title, latest_description, push_state: _push, ...item} = row;
+      let repairTask = null;
       if (row.kind === 'review') {
         if (user.role !== 'administrator') continue;
         const [report] = await q(`SELECT id AS pk, maintenance_key, title,description,plan_name,button_name,responsible_name,
@@ -91,23 +130,31 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
         if (!report || !(await accessToReview(user, uid, report))) continue;
         reviews.push({...report, drive_images: Array.from({length: report.photos}, () => true)});
       } else {
-        item.can_dismiss = row.button_deleted || !actions.includes(row.kind);
-        if (row.kind === 'confirmed' && latest_date) item.latest = {title: latest_title, description: latest_description, performed_on: latest_date};
-        if (!row.button_deleted && actions.includes(row.kind) && String(row.responsible_id) === String(uid)) {
-          const current = await button(user, row.maintenance_key);
-          if (matches(current, {last_day: row.last_maintenance, due_day: row.due_date})) {
-            const assigned = await roles(user, current);
-            if (assigned.responsible.some(member => String(member.id) === String(uid))) {
-              item.can_submit = assigned.supervisors.length > 0;
-              item.needs_supervisor = !item.can_submit;
-              item.awaiting_review = (await q(`SELECT 1 FROM ${model(user,'maintenancesubmission')}
-                WHERE maintenance_key=$1 AND status IN ('uploading','pending')`, [row.maintenance_key])).length > 0;
+        if (row.repair_id) {
+          repairTask = repairMap.get(String(row.repair_id)) || null;
+          item.repair = repairTask;
+          item.can_dismiss = repairTask ? repairTask.status === 'done' : (row.button_deleted || !actions.includes(row.kind));
+        } else {
+          item.can_dismiss = row.button_deleted || !actions.includes(row.kind);
+          if (row.kind === 'confirmed' && latest_date) item.latest = {title: latest_title, description: latest_description, performed_on: latest_date};
+          if (!row.button_deleted && actions.includes(row.kind) && String(row.responsible_id) === String(uid)) {
+            const current = await button(user, row.maintenance_key);
+            if (matches(current, {last_day: row.last_maintenance, due_day: row.due_date})) {
+              const assigned = await roles(user, current);
+              if (assigned.responsible.some(member => String(member.id) === String(uid))) {
+                item.can_submit = assigned.supervisors.length > 0;
+                item.needs_supervisor = !item.can_submit;
+                item.awaiting_review = (await q(`SELECT 1 FROM ${model(user,'maintenancesubmission')}
+                  WHERE maintenance_key=$1 AND status IN ('uploading','pending')`, [row.maintenance_key])).length > 0;
+              }
             }
           }
         }
         items.push(item);
       }
-      events.push({id: [row.id,row.kind,row.day,row.last_maintenance,row.due_date].join(':'), kind: row.kind});
+      const eventParts = [row.id, row.kind, row.day, row.last_maintenance, row.due_date];
+      if (repairTask) eventParts.push(repairTask.status, repairTask.attempt);
+      events.push({id: eventParts.join(':'), kind: row.kind});
     }
     return {revision: initial, items, reviews, events};
   }
@@ -355,9 +402,14 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
   }
 
   async function dismiss(user, uid, id) {
+    const repairTables = await hasRepairTables(user);
     await db.begin(async tx=>{
-      const removed=await tx.unsafe(`DELETE FROM ${model(user,'maintenancenotification')}
-        WHERE id=$1 AND recipient_id=$2 AND (button_deleted OR kind NOT IN ('alert','reminder','retry','review')) RETURNING id`,[id,uid]);
+      const condition = repairTables
+        ? `(n.repair_id IS NULL OR EXISTS (SELECT 1 FROM ${model(user,'defectrepair')} r WHERE r.id=n.repair_id AND r.status='done'))`
+        : 'true';
+      const removed=await tx.unsafe(`DELETE FROM ${model(user,'maintenancenotification')} n
+        WHERE n.id=$1 AND n.recipient_id=$2 AND ${condition}
+          AND (n.button_deleted OR n.kind NOT IN ('alert','reminder','retry','review')) RETURNING n.id`,[id,uid]);
       check(removed.length,'Esta notificación no se puede quitar.',404);
       await touch(user,[uid],tx);
     });
@@ -404,5 +456,5 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     });
     return {count: ids.length};
   }
-  return {snapshot, revision, reserve, upload, confirm, decide, evidence, dismiss, reply, announce, cleanup};
+  return {snapshot, revision, reserve, upload, confirm, decide, evidence, dismiss, reply, announce, cleanup, button, roles, mayView, touch};
 }

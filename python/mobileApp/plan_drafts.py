@@ -67,6 +67,7 @@ def copy_document(document, memo):
 def copy_markers(source, destination, documents, previous=None):
     from .maintenance import keep_approved_date
     from .maintenance_assignments import eligible_users
+    from .maintenance_defects import notify_defects
     from .maintenance_reports import archive_deleted_button, refresh_button_inboxes
 
     model, related = (Motor, 'motors') if isinstance(source, Plan) else (PdfMarker, 'markers')
@@ -76,7 +77,7 @@ def copy_markers(source, destination, documents, previous=None):
     if publishing:
         targets = targets.select_for_update()
     existing = {marker.pk: marker for marker in targets}
-    maintenance_changes = []
+    maintenance_changes, defect_changes = [], []
     latest = LatestMaintenance.objects.in_bulk({marker.maintenance_key for marker in existing.values()
                                                if marker.maintenance_key}) if publishing else {}
     for marker in getattr(source, related).select_related('workbook', 'source_workbook'):
@@ -95,12 +96,16 @@ def copy_markers(source, destination, documents, previous=None):
                 'maintenance_responsibles', 'maintenance_supervisors',
             )):
                 maintenance_changes.append((target, copy(target)))
+            if publishing and target.maintenance_defects != values['maintenance_defects']:
+                defect_changes.append((target, target.maintenance_defects))
             for key, value in values.items():
                 setattr(target, key, value)
             updated.append(target)
         else:
             target = model(plan=destination, **values)
             created.append(target)
+            if publishing and target.maintenance_defects:
+                defect_changes.append((target, []))
         pairs.append((marker.pk, target))
     model.objects.bulk_create(created, batch_size=200)
     if updated:
@@ -116,6 +121,8 @@ def copy_markers(source, destination, documents, previous=None):
             users = eligible_users()
             for button, before in maintenance_changes:
                 refresh_button_inboxes(button, before, users=users)
+        if defect_changes:
+            notify_defects(defect_changes, source.draft_user)
     getattr(destination, related).exclude(pk__in=retained).delete()
     return result
 

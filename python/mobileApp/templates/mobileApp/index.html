@@ -207,6 +207,7 @@
                         </div>
                         <button type="button" id="btnSavedPlans" class="btn btn-outline-primary w-100 mt-3">Ver planos guardados</button>
                         <button type="button" id="btnMyPlans" class="btn btn-outline-primary w-100 mt-2" hidden><i class="bi bi-clock-history me-1" aria-hidden="true"></i> Historial de mis planos</button>
+                        <a class="btn btn-outline-primary w-100 mt-2" href="{% url 'repair_history' %}"><i class="bi bi-tools me-1" aria-hidden="true"></i> Historial de desperfectos</a>
                         <button type="button" id="btnSavedMotors" class="btn btn-outline-success w-100 mt-2">Piezas guardadas</button>
                     </div>
 
@@ -279,6 +280,7 @@
                                 <div class="text-muted" style="font-size: 0.74rem;">
                                     Tamaño: <span id="planFileSize">0 KB</span> | Fecha: <span id="planFileDate">Hoy</span>
                                 </div>
+                                <p class="small text-break mb-0 mt-1"><strong>Dueño del plano</strong> · <span id="cadPlanOwner"></span></p>
                             </div>
                         </div>
 
@@ -379,6 +381,7 @@
                             <h6 id="pdfPlanName" class="fw-bold mb-0"></h6>
                             <button type="button" id="btnPdfClosePlan" class="btn pdf-close-action"><i class="bi bi-x-lg" aria-hidden="true"></i><span>Cerrar</span></button>
                         </div>
+                        <p class="small text-break mb-3"><strong>Dueño del plano</strong> · <span id="pdfPlanOwner"></span></p>
                         <div class="project-actions mb-2">
                             <div class="plan-primary-actions">
                                 <button type="button" id="btnPdfSavePlan" class="btn btn-primary" hidden><i class="bi bi-floppy" aria-hidden="true"></i> Guardar plano</button>

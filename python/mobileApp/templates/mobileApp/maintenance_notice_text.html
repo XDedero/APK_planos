@@ -6,6 +6,21 @@
   {% elif item.kind == 'general' %}
     {% if item.sender_name and not notification %}<p class="small mb-2">De <strong>{{ item.sender_name }}</strong></p>{% endif %}
     <p class="mb-0" style="white-space: pre-wrap">{{ item.message }}</p>
+  {% elif item.repair_id %}
+    {% if notification %}
+      <p>{{ item.repair.piece }} · {{ item.button_name }} · Plano {{ item.plan_name }}</p>
+      <p>{{ item.message }}</p>
+    {% else %}
+      {% include 'mobileApp/repair_notice.html' with task=item.repair %}
+    {% endif %}
+  {% elif item.kind == 'defect' %}
+    {% if item.sender_name and not notification %}
+      <p class="small mb-2">De <strong>{{ item.sender_name }}</strong> · Plano <strong>{{ item.plan_name }}</strong></p>
+    {% elif notification %}
+      <p>Plano {{ item.plan_name }}</p>
+    {% endif %}
+    <p class="fw-semibold mb-1">{{ item.message }}</p>
+    <p class="mb-0" style="white-space: pre-wrap">{{ item.description }}</p>
   {% elif item.button_deleted or item.kind == 'confirmed' %}
     <p class="small mb-2"><strong>{{ item.button_name }}</strong> · Plano {{ item.plan_name }}</p>
     {% if item.button_deleted %}

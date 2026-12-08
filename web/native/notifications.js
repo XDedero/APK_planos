@@ -40,7 +40,7 @@
   }
   const forms = document.querySelectorAll('form[method="post"]');
   for (const form of forms) {
-    if (form.id === 'loginForm' || !/\/notificaciones\/|\/mi-cuenta\/contrasena\//.test(new URL(form.action).pathname)) continue;
+    if (form.id === 'loginForm' || !/\/notificaciones\/|\/desperfectos\/historial\/|\/mi-cuenta\/contrasena\//.test(new URL(form.action).pathname)) continue;
     form.addEventListener('submit', async event => {
       event.preventDefault();
       if (form.dataset.sending) return;

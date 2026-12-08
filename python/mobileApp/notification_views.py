@@ -2,9 +2,7 @@
 import json
 
 from django import forms
-from django.conf import settings
 from django.contrib import messages
-from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.http import HttpResponse, JsonResponse
@@ -18,9 +16,10 @@ from .cloud_projects import CloudUnavailable
 from .company_brand import brand_context
 from .device_push import public_key, push_worker_wakeup, validate_subscription
 from .maintenance_alerts import account_name, touch_inboxes
-from .models import CompanyAccount, CompanyAdminSetup, DevicePushSubscription, MaintenanceNotification
+from .models import DevicePushSubscription, MaintenanceNotification
+from .notification_recipients import recipient_catalog
 from .pwa import asset_version
-from .tenant_runtime import using_schema, workspace, workspace_user
+from .tenant_runtime import workspace, workspace_user
 
 
 class AnnouncementForm(forms.Form):
@@ -42,26 +41,6 @@ class AnnouncementForm(forms.Form):
         return values
 
 
-def _recipient_catalog(company):
-    if company:
-        with using_schema(settings.PLANOS_DATABASE_SCHEMA):
-            owners = list(CompanyAdminSetup.objects.filter(company_id=company.company_id).order_by('pk'))
-            members = list(CompanyAccount.objects.filter(company_id=company.company_id)
-                           .order_by('first_name', 'last_name', 'pk'))
-        return {f'{prefix}:{account.pk}': (account, f'{account.first_name} {account.last_name} · {account.rut}')
-                for prefix, accounts in (('admin', owners), ('user', members)) for account in accounts}
-
-    from . import shared_accounts
-
-    if shared_accounts.enabled():
-        shared_accounts.sync_accounts()
-    users = get_user_model().objects.filter(is_active=True).select_related('app_profile').order_by(
-        'first_name', 'last_name', 'username')
-    return {str(user.pk): (user, f'{account_name(user)} · {user.app_profile.rut}'
-                           if getattr(user, 'app_profile', None) and user.app_profile.rut else account_name(user))
-            for user in users}
-
-
 @require_http_methods(['GET', 'POST'])
 @never_cache
 def compose_announcement(request):
@@ -69,7 +48,7 @@ def compose_announcement(request):
         return HttpResponse('Solo los administradores pueden crear notificaciones.', status=403)
     company = workspace.get()
     try:
-        catalog = _recipient_catalog(company)
+        catalog = recipient_catalog(company, include_rut=True, refresh_shared=True)
     except (CloudUnavailable, ValidationError):
         return HttpResponse('No se pudo consultar la lista de usuarios. Intenta de nuevo.', status=503)
     form = AnnouncementForm(catalog, request.POST if request.method == 'POST' else None)

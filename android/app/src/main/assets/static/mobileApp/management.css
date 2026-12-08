@@ -53,6 +53,16 @@ h3 { font-size: 1.05rem; font-weight: 700; margin-bottom: 1.25rem; }
 .company-color-swatch:focus-visible { outline: 2px solid var(--bs-body-color); outline-offset: 4px; }
 .company-color-palette .form-control-color { min-height: 2.75rem; }
 [hidden] { display: none !important; }
+.repair-dialog {
+  width: min(32rem, calc(100% - 2rem));
+  max-height: 85dvh;
+  overflow: auto;
+  padding: 1.25rem;
+  border: 1px solid var(--company-border, #d5dce5);
+  border-radius: 1rem;
+}
+.repair-dialog::backdrop { background: rgb(12 24 38 / 55%); }
+.repair-dialog [hidden] { display: none !important; }
 @media (max-width: 760px) {
   .management-grid { grid-template-columns: 1fr; }
   .management-summary { gap: .5rem; }

@@ -1,0 +1,41 @@
+{% load static %}
+<!doctype html>
+<html lang="es-CL"><head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Historial de desperfectos</title>
+  <link rel="stylesheet" href="{% static 'mobileApp/vendor/bootstrap.min.css' %}">
+  <link rel="stylesheet" href="{% static 'mobileApp/management.css' %}?v={{ asset_version }}">
+  {% include 'mobileApp/company_theme.html' %}
+</head><body><main class="container management-shell py-4">
+  <a class="back-link" href="{% url 'index' %}">← Volver al menú principal</a>
+  <h1 class="my-4">Historial de desperfectos</h1>
+  <div class="d-grid gap-3">
+    {% for task in page %}
+      <article class="management-card text-break">
+        <h2 class="h5">{{ task.piece }} · {{ task.button_name }}</h2>
+        <p>Plano <strong>{{ task.plan_name }}</strong></p>
+        <p>{{ task.defect|linebreaksbr }}</p>
+        <p><strong>{{ task.title }}</strong><br>{{ task.description|linebreaksbr }}</p>
+        <p class="small">Arreglado el {{ task.performed_on|date:'d-m-Y' }} por <strong>{{ task.assignee_name }}</strong> · Asignado y confirmado por <strong>{{ task.assigner_name }}</strong></p>
+        {% if admin %}
+          <button type="button" data-open-dialog="delete-{{ task.pk }}" class="btn btn-outline-danger btn-sm">Eliminar desperfecto</button>
+          <dialog id="delete-{{ task.pk }}" class="repair-dialog" aria-labelledby="delete-title-{{ task.pk }}">
+            <h3 class="h5" id="delete-title-{{ task.pk }}">¿Seguro que quieres borrar permanentemente este desperfecto?</h3>
+            <p>{{ task.piece }} · {{ task.button_name }} · {{ task.plan_name }}</p>
+            <form method="post" action="{% url 'delete_repair_history' task.pk %}">{% csrf_token %}
+              <button type="button" data-close-dialog autofocus class="btn btn-light">Cancelar</button>
+              <button type="submit" name="confirm" value="yes" class="btn btn-danger">Borrar permanentemente</button>
+            </form>
+          </dialog>
+        {% endif %}
+      </article>
+    {% empty %}<p class="management-card">Aún no hay desperfectos con arreglo confirmado.</p>{% endfor %}
+  </div>
+  {% if page.has_other_pages %}
+    <nav class="my-3" aria-label="Páginas del historial">
+      {% if page.has_previous %}<a href="?page={{ page.previous_page_number }}">Anterior</a>{% endif %}
+      Página {{ page.number }} de {{ page.paginator.num_pages }}
+      {% if page.has_next %}<a href="?page={{ page.next_page_number }}">Siguiente</a>{% endif %}
+    </nav>
+  {% endif %}
+</main><script src="{% static 'mobileApp/repair-dialogs.js' %}?v={{ asset_version }}" defer></script></body></html>

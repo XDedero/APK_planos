@@ -34,19 +34,25 @@ def auth_session(request):
             request.user = engine.current_user()
         except CloudError:
             pass
+    if request.user.is_authenticated and engine.active_directory and not (engine.active_directory / 'directory.json').is_file():
+        from .hooks import refresh_directory
+        refresh_directory()
     return JsonResponse(session_data(request))
 
 @require_POST
 def auth_login(request):
     from . import cloud,engine
+    from .hooks import directory_expiry, refresh_directory
     try:
         data=json.loads(request.body)
         session=cloud.request('/auth/login',{'identifier':data.get('rut') or data.get('username',''),'password':data.get('password','')})
         engine.secret_store(session)
         engine.activate(session)
+        directory_expiry.pop(engine.active_directory, None)
         from django.middleware.csrf import rotate_token
         rotate_token(request)
         request.user=engine.current_user()
+        refresh_directory()
         return JsonResponse(session_data(request))
     except (ValueError,CloudError) as exc:
         return error(exc)
@@ -274,6 +280,99 @@ def cloud_projects(request):
     except CloudError as exc:
         return error(exc)
 
+def sync_project_repair_state(item, plan=None):
+    from datetime import date
+    from django.db import transaction
+    from mobileApp.maintenance import next_date
+    from mobileApp.maintenance_defects import restore_defects
+    from mobileApp.models import DefectRepair, LatestMaintenance, ResolvedDefect
+    from .models import PendingOperation
+
+    with transaction.atomic():
+        for row in item.get('latest_maintenances') or []:
+            LatestMaintenance.objects.update_or_create(
+                maintenance_key=row['maintenance_key'],
+                defaults={
+                    'title': row['title'],
+                    'description': row.get('description', ''),
+                    'performed_on': date.fromisoformat(row['performed_on']),
+                },
+            )
+        resolved_ids = item.get('resolved_defects') or []
+        if resolved_ids:
+            ResolvedDefect.objects.bulk_create([ResolvedDefect(pk=pk) for pk in resolved_ids], ignore_conflicts=True)
+        has_pending = PendingOperation.objects.filter(entity=item['projectKey']).exclude(state='done').exists()
+        if 'active_repairs' in item and not has_pending:
+            active_repairs = item['active_repairs'] or []
+            active_ids = {str(row['id']) for row in active_repairs}
+            DefectRepair.objects.filter(plan_key=item['projectKey']).exclude(
+                status=DefectRepair.Status.DONE,
+            ).exclude(pk__in=active_ids).delete()
+            for row in active_repairs:
+                DefectRepair.objects.update_or_create(
+                    pk=row['id'],
+                    defaults={
+                        'maintenance_key': row['maintenance_key'],
+                        'plan_key': row['plan_key'],
+                        'plan_name': row['plan_name'],
+                        'button_name': row['button_name'],
+                        'piece': row['piece'],
+                        'defect': row['defect'],
+                        'assigner_name': row.get('assigner_name', ''),
+                        'assignee_name': row.get('assignee_name', ''),
+                        'status': row['status'],
+                        'attempt': row.get('attempt', 0),
+                        'performed_on': date.fromisoformat(row['performed_on']) if row.get('performed_on') else None,
+                        'title': row.get('title', ''),
+                        'description': row.get('description', ''),
+                        'maintenance_title': row.get('maintenance_title', ''),
+                        'maintenance_description': row.get('maintenance_description', ''),
+                        'maintenance_result': row.get('maintenance_result', ''),
+                        'repair_feedback': row.get('repair_feedback', ''),
+                        'maintenance_feedback': row.get('maintenance_feedback', ''),
+                    },
+                )
+        owner_username = (item.get('owner_username') or '').strip()
+        owner_name = (item.get('owner_name') or '').strip()
+        if owner_username and owner_username != 'remote-owner-unknown' and owner_name and owner_name != owner_username:
+            from django.contrib.auth import get_user_model
+            member, created = get_user_model().objects.get_or_create(username=owner_username)
+            if created:
+                member.set_unusable_password()
+            if not member.get_full_name():
+                parts = owner_name.split(None, 1)
+                member.first_name = parts[0]
+                member.last_name = parts[1] if len(parts) > 1 else ''
+                member.save()
+            elif created:
+                member.save()
+        if plan is not None and not has_pending:
+            owner_username = item.get('owner_username') or ''
+            if owner_username and plan.owner_username in ('', 'remote-owner-unknown') and owner_username != plan.owner_username:
+                plan.owner_username = owner_username
+                plan.save(update_fields=['owner_username'])
+            latest_map = {
+                row.maintenance_key: row.performed_on
+                for row in LatestMaintenance.objects.all()
+            }
+            for marker in plan.markers.all():
+                changed_fields = []
+                if marker.maintenance_defects:
+                    updated_defects = restore_defects(
+                        marker.maintenance_defects, restore=True, maintenance_key=marker.maintenance_key,
+                    )
+                    if updated_defects != marker.maintenance_defects:
+                        marker.maintenance_defects = updated_defects
+                        changed_fields.append('maintenance_defects')
+                approved = latest_map.get(marker.maintenance_key) if marker.maintenance_key else None
+                if approved and marker.last_maintenance and marker.maintenance_interval and approved > marker.last_maintenance:
+                    marker.last_maintenance = approved
+                    marker.next_maintenance = next_date(approved, marker.maintenance_interval, marker.maintenance_unit)
+                    changed_fields.extend(['last_maintenance', 'next_maintenance'])
+                if changed_fields:
+                    marker.save(update_fields=changed_fields)
+
+
 @require_POST
 def open_project(request,pdf_id):
     from tempfile import TemporaryDirectory
@@ -294,6 +393,8 @@ def open_project(request,pdf_id):
         def result(kind,plan,warning=''):
             cache_project_grant(item, user, plan)
             data=pdf_data(plan) if kind=='pdf' else plan_data(plan,detail=True)
+            if item.get('owner_name') and (not data.get('owner_name') or data.get('owner_name') == item.get('owner_username')):
+                data['owner_name'] = item['owner_name']
             data['permissions']=capabilities(user,plan)
             full_edit = data['permissions']['can_change_plan']
             for button in data.get('markers', data.get('motors', [])):
@@ -304,6 +405,7 @@ def open_project(request,pdf_id):
         previous=model.objects.filter(cloud_key=item['projectKey'],draft_of__isnull=True).first()
         reference=RemoteReference.objects.filter(pk=item['projectKey']).first()
         if previous and reference and reference.revision==item['revision']:
+            sync_project_repair_state(item, previous)
             return result(item['kind'],previous)
         from .models import PendingOperation
         if previous and (model.objects.filter(draft_of=previous,draft_dirty=True).exists()
@@ -344,6 +446,7 @@ def open_project(request,pdf_id):
                             raise ValidationError('El nombre de la categoría no es válido.')
                         if not ButtonCategory.objects.filter(pk=identifier).exists() and not ButtonCategory.objects.filter(name__iexact=name).exists():
                             ButtonCategory.objects.create(pk=identifier,name=name)
+                sync_project_repair_state(item)
                 with archive.open('rb') as stream:
                     kind,plan=import_project(File(stream,name='proyecto.planproj'),user,restore_maintenance=True)
                 if kind!=item['kind']:

@@ -2,6 +2,7 @@
 import postgres from "postgres";
 import { createPublications } from "./publications.mjs";
 import { createInbox } from "./inbox.mjs";
+import { createRepairs } from "./repairs.mjs";
 import { createAccountAdministration } from "./accounts.mjs";
 
 const db = postgres(Deno.env.get("MOBILE_DATABASE_URL") || Deno.env.get("SUPABASE_DB_URL") || "", {
@@ -125,11 +126,20 @@ async function userId(user:any) {
   return rows[0]?.id||null;
 }
 
-async function directory(user:any) {
-  return q(`SELECT u.id, u.username,u.first_name,u.last_name,u.is_active,p.rut,p.role,p.rut_is_test,
+function recipientKeyFor(companyId: string, row: any) {
+  if (companyId === LEGACY) return String(row.id);
+  if (row.username === 'company_owner' || row.primary_administrator) return 'admin:' + companyId;
+  if (String(row.username || '').startsWith('company_member_')) return 'user:' + String(row.username).slice('company_member_'.length);
+  return String(row.id);
+}
+
+async function directory(user:any, tx?: any) {
+  const queryFn = (text: string, values: any[] = []) => tx ? tx.unsafe(text, values) : q(text, values);
+  const rows = await queryFn(`SELECT u.id, u.username,u.first_name,u.last_name,u.is_active,p.rut,p.role,p.rut_is_test,
     coalesce(p.is_primary_administrator,false) AS primary_administrator
     FROM ${table(tenant(user),'auth_user')} u JOIN ${table(tenant(user),'mobileApp_userprofile')} p ON u.id=p.user_id
     WHERE u.is_active ORDER BY u.first_name,u.last_name,u.id`);
+  return rows.map((row: any) => ({...row, recipient_key: recipientKeyFor(user.company_id, row)}));
 }
 
 async function createUser(user:any,value:any) {
@@ -242,14 +252,17 @@ async function projects(user:any) {
   const schema=mirror(user);
   const rows=await q(`SELECT p.*,w.drive_file_id AS excel_id,w.name AS excel_name,w.updated_at AS excel_date FROM ${table(schema,'pdf_plans')} p LEFT JOIN ${table(schema,'workbook_documents')} w ON w.id=COALESCE(p.workbook_id,p.listing_id) ORDER BY p.imported_at DESC LIMIT 300`);
   const mobile=await q('SELECT project_key,owner_username FROM app_mobile.projects WHERE company_id=$1::uuid',[user.company_id]);
+  const userRows=await q(`SELECT username,first_name,last_name FROM ${table(tenant(user),'auth_user')} WHERE is_active`);
+  const ownerNames=new Map(userRows.map((u:any)=>[u.username,[u.first_name,u.last_name].filter(Boolean).join(' ')||u.username]));
   const result:any[]=[];
   for(const row of rows) {
     if(!row.excel_id)continue;
     const original=await q(`SELECT p.owner_username,u.username FROM ${table(tenant(user),'mobileApp_pdfplan')} p LEFT JOIN ${table(tenant(user),'auth_user')} u ON u.id=p.imported_by_id WHERE p.cloud_origin=$1 OR p.cloud_key=$2 LIMIT 1`,[row.drive_file_id,row.association_key]);
     const owner=original[0]?.owner_username||original[0]?.username||mobile.find((r:any)=>r.project_key===row.association_key)?.owner_username||'';
+    const ownerName=!owner||owner==='remote-owner-unknown'?'':(ownerNames.get(owner)||owner);
     const editLevel=await projectEditLevel(user,row.association_key,owner);
     result.push({id:row.drive_file_id,projectKey:row.association_key,name:row.name,kind:'pdf',date:row.excel_date||row.imported_at,
-      source:row.drive_file_id,workbook:row.excel_id,owner_username:owner,
+      source:row.drive_file_id,workbook:row.excel_id,owner_username:owner,owner_name:ownerName,
       revision:String(row.excel_date||row.imported_at),can_edit:editLevel!==null,edit_level:editLevel,size:Number(row.size_bytes)});
   }
   return result;
@@ -257,10 +270,14 @@ async function projects(user:any) {
 async function project(user:any,id:string) {
   const row=(await projects(user)).find((p:any)=>p.id===id||p.projectKey===id);
   requireValue(row,"El proyecto no existe o no pertenece a esta empresa.",404);
-  const [source,workbook]=await Promise.all([publications.metadata(user,row.source),publications.metadata(user,row.workbook)]);
+  const [source,workbook,state]=await Promise.all([
+    publications.metadata(user,row.source),
+    publications.metadata(user,row.workbook),
+    repairs.projectState(user,row.projectKey),
+  ]);
   requireValue(!source.trashed&&!workbook.trashed,"El proyecto fue eliminado de la nube.",404);
   requireValue(source.appProperties?.associationKey===row.projectKey&&workbook.appProperties?.associationKey===row.projectKey,"El PDF y el Excel no pertenecen al mismo proyecto.",409);
-  return {...row,legacy_revision:row.revision,revision:await publications.pairRevision(row.projectKey,source,workbook),sourceMetadata:source,workbookMetadata:workbook};
+  return {...row,...state,legacy_revision:row.revision,revision:await publications.pairRevision(row.projectKey,source,workbook),sourceMetadata:source,workbookMetadata:workbook};
 }
 
 async function editGrants(user:any,id:string,req:Request) {
@@ -353,8 +370,9 @@ async function pieceCatalog(user:any) {
   const deletedIds=deleted.map((row:any)=>row.id);
   return {file:id,index,deleted:deletedIds,revision:await digest(JSON.stringify([id,index,deletedIds]))};
 }
-const publications=createPublications({q,db,table,mirror,project,projects,canEdit,drive,credentials,requireValue,PublicError,digest});
 const inbox=createInbox({q,db,table,tenant,userId,drive,credentials,requireValue});
+const repairs=createRepairs({db,q,table,tenant,drive,credentials,requireValue,PublicError,inbox,directory,recipientKeyFor});
+const publications=createPublications({q,db,table,mirror,project,projects,canEdit,drive,credentials,requireValue,PublicError,digest,repairs});
 
 async function administration(user:any,action:string,req:Request) {
   admin(user);
@@ -430,7 +448,7 @@ Deno.serve(async(req:Request)=>{
   try {
     const url = new URL(req.url);
     const pathname=url.pathname.replace(/^.*\/mobile-api(?:-v2)?(?=\/|$)/,'').replace(/\/$/,'')||'/';
-    if(pathname==='/health') return response({status:'ok',protocol:2,features:['inbox','maintenance-reports','account-administration','plan-edit-levels']});
+    if(pathname==='/health') return response({status:'ok',protocol:2,features:['inbox','maintenance-reports','account-administration','plan-edit-levels','maintenance-defects','defect-repairs']});
     if(pathname==='/auth/login'&&req.method==='POST') {
       const data=await body(req);
       requireValue(typeof data.identifier==='string'&&typeof data.password==='string'&&data.password.length<=256,'Ingresa usuario y contraseña.');
@@ -463,14 +481,26 @@ Deno.serve(async(req:Request)=>{
       if(req.method==='GET') {
         if(pathname==='/inbox') return response(await inbox.snapshot(user,uid));
         if(pathname==='/inbox/changes') return response({changed:url.searchParams.get('revision')!==await inbox.revision(user,uid)});
+        const repairPhoto=/^\/inbox\/repairs\/evidence\/(\d+)$/.exec(pathname);
+        if(repairPhoto) return await repairs.evidence(user,uid,repairPhoto[1]);
         const photo=/^\/inbox\/evidence\/(\d+)\/([1-3])$/.exec(pathname);
         if(photo) return await inbox.evidence(user,uid,photo[1],Number(photo[2]));
       }
       if(req.method==='PUT') {
+        const repairUpload=/^\/inbox\/repairs\/upload\/([0-9a-f-]+)\/([1-4])$/.exec(pathname);
+        if(repairUpload) return response(await repairs.upload(user,repairUpload[1],Number(repairUpload[2]),req));
         const photo=/^\/inbox\/upload\/([0-9a-f-]+)\/([1-3])$/.exec(pathname);
         if(photo) return response(await inbox.upload(user,photo[1],Number(photo[2]),req));
       }
       if(req.method==='POST') {
+        const repairSubmit=/^\/inbox\/repairs\/submit\/([0-9a-f-]+)$/.exec(pathname);
+        if(repairSubmit) return response(await repairs.reserve(user,uid,repairSubmit[1],await body(req)));
+        const repairConfirm=/^\/inbox\/repairs\/confirm\/([0-9a-f-]+)$/.exec(pathname);
+        if(repairConfirm) return response(await repairs.confirm(user,uid,repairConfirm[1]));
+        const repairReview=/^\/inbox\/repairs\/review\/([0-9a-f-]+)$/.exec(pathname);
+        if(repairReview) return response(await repairs.review(user,uid,repairReview[1],await body(req)));
+        const repairDecline=/^\/inbox\/repairs\/decline\/([0-9a-f-]+)$/.exec(pathname);
+        if(repairDecline) return response(await repairs.decline(user,uid,repairDecline[1]));
         if(pathname==='/inbox/announce') {
           admin(user);
           return response(await inbox.announce(user,await body(req),await directory(user)));
@@ -488,12 +518,24 @@ Deno.serve(async(req:Request)=>{
       }
       throw new PublicError('Operación de notificaciones no disponible.',404);
     }
+    if(pathname==='/repairs/history'&&req.method==='GET') {
+      const uid=await userId(user);
+      requireValue(uid,'La cuenta todavía no está disponible en el espacio de la empresa.',403);
+      return response(await repairs.history(user,uid));
+    }
+    const repairHistoryDelete=/^\/repairs\/history\/([0-9a-f-]+)\/delete$/.exec(pathname);
+    if(repairHistoryDelete&&req.method==='POST') {
+      const uid=await userId(user);
+      requireValue(uid,'La cuenta todavía no está disponible en el espacio de la empresa.',403);
+      return response(await repairs.deleteHistory(user,uid,repairHistoryDelete[1],await body(req)));
+    }
     if(pathname==='/auth/session') return response({user:publicUser(user),offline_until:Math.floor(Date.now()/1000)+86400});
     if(pathname==='/auth/password'&&req.method==='POST') return response(await changePassword(user,await body(req)));
     if(pathname==='/directory'&&req.method==='GET') {
-      admin(user);
+      const members=await directory(user);
+      const users=user.role==='administrator'?members:members.map(({rut:_r,rut_is_test:_t,...safe}:any)=>safe);
       const categories=await q(`SELECT id::text,name,maintenance_required FROM ${table(tenant(user),'mobileApp_buttoncategory')} ORDER BY name`);
-      return response({users:await directory(user),categories});
+      return response({users,categories});
     }
     if(pathname==='/auth/logout'&&req.method==='POST') {await q('DELETE FROM app_mobile.sessions WHERE id=$1::uuid',[session.id]);return response({logged_out:true});}
     if(pathname==='/projects'&&req.method==='GET') return response({projects:await projects(user)});

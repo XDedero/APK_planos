@@ -6,6 +6,7 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from time import perf_counter
 
+from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.http import FileResponse, JsonResponse
@@ -15,6 +16,7 @@ from django.views.decorators.http import require_GET, require_POST
 from openpyxl import load_workbook
 
 from .access import api_permissions, capabilities, can_access_plan, can_delete_plan, is_administrator
+from .authorization import plan_owner_username
 from .models import Motor, PdfPlan, Plan, SavedProject, WorkbookDocument
 from .pdf_views import error_response, json_body, pdf_data, unavailable_workbook, uploaded_document, workbook_data
 from .project_service import export_project, import_project, plan_model
@@ -30,7 +32,7 @@ def get_plan(kind, plan_id):
 
 
 def plan_listing(queryset):
-    return queryset.select_related('workbook', 'saved_project').defer(
+    return queryset.select_related('workbook', 'saved_project', 'imported_by').defer(
         'saved_project__content', 'saved_project__cloud_receipt', 'workbook__content',
     ).prefetch_related('workbook__plan_sheets')
 
@@ -39,11 +41,23 @@ def project_plan_data(kind, plan, document, *, detail=True):
     from .display_settings import clean_display
     from .plan_workbook import workspace_data
     original = plan.draft_of if plan.draft_of_id else plan
+    username = plan_owner_username(original)
+    if username == 'remote-owner-unknown':
+        owner_name = ''
+    else:
+        owner_name = username
+        if username:
+            owner = original.imported_by
+            if not owner or owner.get_username() != username:
+                owner = get_user_model().objects.filter(username=username).first()
+            if owner:
+                owner_name = owner.get_full_name() or username
     try:
         saved = original.saved_project
     except SavedProject.DoesNotExist:
         saved = None
     return {
+        'owner_name': owner_name,
         'sectors': plan.sectors,
         'sectors_url': reverse('plan_sectors', args=[kind, plan.pk]),
         'display_settings': clean_display(plan.display_settings),

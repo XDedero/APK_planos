@@ -1,0 +1,67 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {webcrypto,createHash} from 'node:crypto';
+import {createPublications} from '../supabase-api/functions/mobile-api/publications.mjs';
+globalThis.crypto??=webcrypto;
+class PublicError extends Error{constructor(message,status=400){super(message);this.status=status;}}
+const id='83d6342c-c1e3-48a5-861c-df5fe9efbd27';
+const user={company_id:'company-a',principal_id:'principal-a',username:'owner',role:'administrator'};
+const value={protocol:2,operation_id:id,project_key:'project_test',base_revision:'',kind:'pdf',name:'Test',pages:[{width:600,height:800}],
+ manifest:{format:'motor-plan-project',version:3,kind:'pdf',name:'Test',owner_username:'owner',workbook_mode:'template',sectors:[],
+  sheets:[{name:'Motor',is_listing:false,is_primary:false,listing_order:0}],markers:[]},
+ files:{source:{size:4,md5:'a'.repeat(32),sha256:'b'.repeat(64)},workbook:{size:4,md5:'c'.repeat(32),sha256:'d'.repeat(64)}}};
+function fixture(overrides={}) {
+ const rows=[];const changes=[];
+ const base={PublicError,requireValue:(v,m,s)=>{if(!v)throw new PublicError(m,s);},
+ digest:async s=>createHash('sha256').update(s).digest('hex'),table:(s,t)=>`"${s}"."${t}"`,mirror:()=> 'tenant_a',canEdit:async()=>true,
+ projects:async()=>[],project:async()=>null,credentials:async()=>({folders:{pdf:'pdf',excel:'excel'}}),
+ q:async(sql,args)=>{
+  if(sql.startsWith('INSERT INTO app_mobile.operations')){rows.push({id:args[0],company_id:args[1],principal_id:args[2],entity:args[3],kind:args[4],payload:structuredClone(args[6]),uploads:{},state:'reserved'});return [];}
+  if(sql.startsWith('SELECT * FROM app_mobile.operations'))return rows.filter(r=>r.id===args[0]&&(!sql.includes('company_id=$2')||(r.company_id===args[1]&&r.principal_id===args[2])));
+  return [];
+ },db:{json:value=>value,begin:async()=>{throw new Error('simulated database failure');}},
+ drive:async(_u,path,opts)=>{changes.push([path,opts]);return new Response('{}',{status:200});}};
+ return {api:createPublications({...base,...overrides}),rows,changes};
+}
+test('viewers cannot reserve an upload',async()=>{
+ const {api}=fixture();await assert.rejects(api.begin({...user,role:'viewer'},value),e=>e.status===403);
+});
+test('another company cannot reuse an operation',async()=>{
+ const {api}=fixture();await api.begin(user,value);
+ await assert.rejects(api.begin({...user,company_id:'company-b'},value),e=>e.status===404);
+});
+test('a changed cloud revision is rejected before upload',async()=>{
+ const {api}=fixture({projects:async()=>[{id:'pdf',projectKey:value.project_key}],project:async()=>({id:'pdf',revision:'new',legacy_revision:'legacy',sourceMetadata:{md5Checksum:'a'.repeat(32)}})});
+ await assert.rejects(api.begin(user,{...value,base_revision:'stale'}),e=>e.status===409);
+});
+test('an existing project reuses its PDF even with no recorded upload state',async()=>{
+ const sourceMetadata={id:'pdf',size:'4',md5Checksum:value.files.source.md5,appProperties:{associationKey:value.project_key}};
+ const existing={id:'pdf',source:'pdf',workbook:'book',revision:'v1',owner_username:'owner',sourceMetadata};
+ const {api,rows,changes}=fixture({projects:async()=>[{id:'pdf',projectKey:value.project_key}],project:async()=>existing});
+ const edit={...value,base_revision:'v1'};
+ await assert.rejects(api.begin(user,{...edit,files:{...edit.files,source:{...value.files.source,size:5}}}),e=>e.status===409);
+ await api.begin(user,edit);
+ await api.begin(user,edit);
+ assert.deepEqual(rows[0].uploads,{});
+ assert.deepEqual(await api.uploadStatus(user,id,'source'),{offset:4});
+ assert.deepEqual(await api.upload(user,id,'source',{}),{offset:4});
+ assert.deepEqual(await api.uploadStatus(user,id,'workbook'),{offset:0});
+ assert.deepEqual(changes,[]);
+});
+test('delete restores Drive files if database registration fails',async()=>{
+ const item={id:'pdf',projectKey:'project_test',source:'pdf',workbook:'book',revision:'v1',owner_username:'owner'};
+ const {api,changes}=fixture({project:async()=>item});
+ await assert.rejects(api.remove(user,'pdf',{operation_id:id,base_revision:'v1'}),/simulated database failure/);
+ assert.deepEqual(changes.map(([,opts])=>JSON.parse(opts.body).trashed),[true,true,false,false]);
+});
+test('unassigned workers cannot delete another owner project',async()=>{
+ const {api,changes}=fixture({project:async()=>({owner_username:'other'})});
+ await assert.rejects(api.remove({...user,role:'worker'},'pdf',{operation_id:id}),e=>e.status===403);
+ assert.equal(changes.length,0);
+});
+test('Drive metadata-only revisions do not invalidate identical project content',async()=>{
+ const {api}=fixture();const source={id:'pdf',version:'1',md5Checksum:'a'.repeat(32)},book={id:'book',version:'1',md5Checksum:'b'.repeat(32)};
+ const first=await api.pairRevision('project_test',source,book);
+ assert.equal(await api.pairRevision('project_test',{...source,version:'9'},{...book,version:'8'}),first);
+ assert.notEqual(await api.pairRevision('project_test',source,{...book,md5Checksum:'c'.repeat(32)}),first);
+});

@@ -1,0 +1,60 @@
+{% load static %}
+<!doctype html>
+<html lang="es-CL"{% if company_theme %} data-company-themed{% endif %}>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Configuración de la empresa</title>
+  <link rel="stylesheet" href="{% static 'mobileApp/vendor/bootstrap.min.css' %}">
+  <link rel="stylesheet" href="{% static 'mobileApp/management.css' %}?v={{ asset_version }}">
+  {% include 'mobileApp/company_theme.html' %}
+  <script defer src="{% static 'mobileApp/company-profile.js' %}?v={{ asset_version }}"></script>
+</head>
+<body>
+  <main class="container py-4" style="max-width: 38rem">
+    <a href="{% url 'management_panel' %}">← Administración</a>
+    <h1 class="h3 my-3">Configuración de la empresa</h1>
+    <form method="post" enctype="multipart/form-data" class="card card-body gap-2">
+      {% csrf_token %}
+      <input type="hidden" name="revision" value="{{ revision }}">
+      {% if error %}<p role="alert" class="alert alert-danger">{{ error }}</p>{% endif %}
+      <label for="companyName">Nombre</label>
+      <input class="form-control" id="companyName" name="name" required maxlength="200" value="{{ values.name }}">
+      <label for="companyRut">RUT de la empresa</label>
+      <input class="form-control" id="companyRut" name="tax_id" maxlength="16" value="{{ values.tax_id }}">
+      <label for="companyColor">Color base</label>
+      <div class="company-color-controls d-flex flex-wrap gap-2">
+        <input class="form-control" id="companyColor" name="color" maxlength="7" pattern="#[0-9a-fA-F]{6}"
+               placeholder="Predeterminado" value="{{ values.color }}" aria-describedby="companyColorHelp"
+               autocapitalize="none" spellcheck="false">
+        <button class="btn btn-outline-primary" type="button" id="companyPaletteButton" hidden
+                aria-expanded="false" aria-controls="companyPalette">
+          <span class="company-color-preview" aria-hidden="true"></span>
+          <span id="companyPaletteLabel">Mostrar paleta de colores</span>
+        </button>
+      </div>
+      <div id="companyPalette" class="company-color-palette rounded-3 border p-3" hidden>
+        <fieldset>
+          <legend class="fs-6 fw-semibold">Colores predefinidos</legend>
+          <div class="d-flex flex-wrap gap-2">
+            {% for label, color in color_options %}
+            <button class="company-color-swatch rounded-circle" type="button" data-color="{{ color }}"
+                    style="--swatch:{{ color }}" aria-label="{{ label }}" title="{{ label }}" aria-pressed="false"></button>
+            {% endfor %}
+          </div>
+        </fieldset>
+        <div class="d-flex flex-wrap align-items-center gap-2 mt-3">
+          <label for="companyCustomColor">Color personalizado</label>
+          <input class="form-control form-control-color" id="companyCustomColor" type="color" value="#2368a7">
+          <button class="btn btn-link btn-sm" type="button" id="companyResetColor">Usar color predeterminado</button>
+        </div>
+      </div>
+      <p id="companyColorHelp" class="text-secondary small mb-0">El color se aplica a la interfaz al guardar los cambios.</p>
+      <label for="companyLogo">Logo</label>
+      <input class="form-control" id="companyLogo" name="logo" type="file" accept="image/png,image/jpeg,image/webp">
+      <p class="text-secondary small mb-0">PNG, JPEG o WebP, hasta 5 MB. Deje el archivo vacío para conservar el logo actual.</p>
+      <button class="btn btn-primary align-self-start mt-2" type="submit">Guardar cambios</button>
+    </form>
+  </main>
+</body>
+</html>

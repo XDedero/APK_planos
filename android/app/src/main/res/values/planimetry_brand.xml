@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="planimetry_app_name">planimetry cl</string>
+    <string name="planimetry_preparing">Cargando la aplicación…</string>
+    <color name="planimetry_icon_background">#f7f7f7</color>
+    <color name="planimetry_loading_background">#e1ecf6</color>
+    <color name="planimetry_loading_ink">#022f56</color>
+</resources>

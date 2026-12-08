@@ -1,0 +1,342 @@
+"""Serialized in-process WSGI dispatch. No TCP port or desktop subprocess."""
+import base64, hashlib, io, json, mimetypes, os, secrets, shutil, threading, time
+from pathlib import Path
+from tempfile import TemporaryFile
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+lock = threading.RLock()
+principal = None
+user_id = None
+data_root = None
+application = None
+cookies = {}
+config = {}
+active_directory = None
+thread_state = threading.local()
+
+def bind_database():
+    from django.db import connections
+    expected=str(active_directory/'db.sqlite3')
+    if getattr(thread_state,'database',None)!=expected:
+        connections.close_all()
+        connections['default'].settings_dict['NAME']=expected
+        thread_state.database=expected
+
+def response_root():
+    directory=active_directory/'responses';directory.mkdir(exist_ok=True)
+    return directory
+
+def upload_root():
+    directory=active_directory/'uploads';directory.mkdir(exist_ok=True)
+    return directory
+
+
+def prune_transfer_cache(directory):
+    cutoff = time.time() - 24 * 60 * 60
+    for name in ('uploads', 'responses'):
+        cache = directory / name
+        if not cache.is_dir():
+            continue
+        for file in cache.iterdir():
+            try:
+                if file.is_file() and file.stat().st_mtime < cutoff:
+                    file.unlink()
+            except OSError:
+                continue
+
+def secret_store(value=None, clear=False):
+    try:
+        from java import jclass
+        store = jclass('cl.planos.local.SessionStore')
+        if clear:
+            store.clear()
+            return None
+        if value is not None:
+            store.save(json.dumps(value))
+        raw = store.load()
+        return json.loads(str(raw)) if raw else None
+    except ImportError:
+        # Desktop test harness; never package real account sessions into assets.
+        path = data_root/'desktop-session.dpapi'
+        from .desktop_crypto import protect
+        if clear:
+            path.unlink(missing_ok=True)
+            return None
+        if value is not None:
+            path.write_bytes(protect(json.dumps(value).encode()))
+        return json.loads(protect(path.read_bytes(),decrypt=True)) if path.exists() else None
+
+def initialize(directory, configuration):
+    global data_root, config, application
+    with lock:
+        if application is not None:
+            return 'ready'
+        data_root = Path(directory).resolve()
+        data_root.mkdir(parents=True, exist_ok=True)
+        (data_root/'responses').mkdir(exist_ok=True)
+        (data_root/'uploads').mkdir(exist_ok=True)
+        config = json.loads(configuration)
+        key = data_root/'local-secret'
+        if not key.exists():
+            key.write_text(secrets.token_urlsafe(48))
+        os.environ.update(DJANGO_SETTINGS_MODULE='android_runtime.settings', PLANOS_ANDROID_DATA=str(data_root),
+                          PLANOS_ANDROID_SECRET=key.read_text(), APP_SHARED_ACCOUNTS='0', APP_TERMINAL_DEBUG='0')
+        (data_root/'guest').mkdir(exist_ok=True)
+        import django
+        django.setup()
+        activate(secret_store())
+        from django.core.wsgi import get_wsgi_application
+        application = get_wsgi_application()
+        from .publication import schedule
+        schedule()
+        return 'ready'
+
+def activate(session):
+    global principal, user_id,active_directory
+    from django.conf import settings
+    from django.db import connections
+    from django.core.files.storage import storages, default_storage
+    from django.utils.functional import empty
+    from django.core.management import call_command
+    from django.contrib.auth import get_user_model
+    from mobileApp.models import UserProfile, Company, CompanyBrand
+    identity = session.get('user') if session else None
+    namespace = hashlib.sha256((str(identity['company_id']) + '/' + str(identity['principal_id'])).encode()).hexdigest() if identity else 'guest'
+    directory = data_root/namespace
+    directory.mkdir(exist_ok=True)
+    active_directory=directory
+    prune_transfer_cache(directory)
+    settings.DATABASES['default']['NAME'] = directory/'db.sqlite3'
+    connections.close_all()
+    connections['default'].settings_dict['NAME'] = directory/'db.sqlite3'
+    thread_state.database=str(directory/'db.sqlite3')
+    settings.MEDIA_ROOT = directory/'media'
+    settings.MEDIA_ROOT.mkdir(exist_ok=True)
+    storages._storages.clear()
+    default_storage._wrapped = empty
+    call_command('migrate', interactive=False, verbosity=0)
+    principal, user_id = session, None
+    cookies.clear()
+    if identity:
+        user, _ = get_user_model().objects.get_or_create(username=identity['username'])
+        user.first_name, user.last_name = identity.get('first_name',''), identity.get('last_name','')
+        user.is_staff = identity['role'] == 'administrator'
+        user.is_superuser = False
+        user.set_unusable_password()
+        user.save()
+        UserProfile.objects.filter(rut=identity['rut']).exclude(user=user).delete()
+        UserProfile.objects.update_or_create(user=user, defaults={'rut':identity['rut'],'role':identity['role'],
+                    'is_primary_administrator':bool(identity.get('primary_administrator',False))})
+        user_id = user.pk
+        if user.is_staff:
+            from django.contrib.auth.models import Permission
+            user.user_permissions.add(Permission.objects.get(content_type__app_label='mobileApp',codename='administer_application'))
+        else:
+            user.user_permissions.clear()
+        company, _ = Company.objects.update_or_create(pk=identity['company_id'], defaults={'name':identity['company_name'],
+                    'slug':'current-company','status':'pending_storage','drive_ready':True})
+        CompanyBrand.objects.update_or_create(company=company,defaults={'base_color':identity.get('base_color',''),
+                    'revision':identity.get('brand_revision',1),'logo_png':base64.b64decode(identity.get('logo_base64',''))})
+    return identity
+
+def current_user():
+    if user_id is None:
+        return None
+    from django.contrib.auth import get_user_model
+    return get_user_model().objects.select_related('app_profile').filter(pk=user_id,is_active=True).first()
+
+def renew_session(session):
+    """Refresh authority without changing the active device database or cookies."""
+    from django.db import transaction
+
+    global principal
+    with lock:
+        identity=session['user']
+        if (not principal or identity['company_id']!=principal['user']['company_id']
+                or identity['principal_id']!=principal['user']['principal_id']):
+            raise ValueError('La sesión pertenece a otra cuenta.')
+        user=current_user()
+        if user:
+            from mobileApp.models import UserProfile
+            with transaction.atomic():
+                user.first_name=identity.get('first_name','')
+                user.last_name=identity.get('last_name','')
+                user.is_staff=identity['role']=='administrator'
+                user.save(update_fields=['first_name','last_name','is_staff'])
+                UserProfile.objects.filter(rut=identity['rut']).exclude(user=user).delete()
+                UserProfile.objects.filter(user=user).update(rut=identity['rut'], role=identity['role'],
+                    is_primary_administrator=bool(identity.get('primary_administrator')))
+                from django.contrib.auth.models import Permission
+                if user.is_staff:
+                    user.user_permissions.add(Permission.objects.get(content_type__app_label='mobileApp', codename='administer_application'))
+                else:
+                    user.user_permissions.clear()
+        secret_store(session)
+        principal=session
+
+def online_session():
+    if not principal:
+        raise ValueError('Inicia sesión para sincronizar.')
+    return principal
+
+
+def notice_events(previous_owner='', revision=''):
+    import copy
+    from urllib.parse import urlencode
+    from .cloud import SessionClient
+    from .inbox import delivery_events
+
+    with lock:
+        value = copy.deepcopy(principal)
+    if not value:
+        return json.dumps({'owner': ''})
+    identity = value['user']
+    owner = str(identity['company_id']) + ':' + str(identity['principal_id'])
+    client = SessionClient(value)
+    if previous_owner == owner and revision:
+        result = client.request('/inbox/changes?' + urlencode({'revision': revision}), timeout=8)
+        if not result['changed']:
+            return json.dumps({'owner': owner, 'revision': revision})
+    result = client.request('/inbox', timeout=15)
+    with lock:
+        current = principal['user'] if principal else {}
+        if identity['principal_id'] != current.get('principal_id') or identity['company_id'] != current.get('company_id'):
+            return json.dumps({'owner': ''})
+    return json.dumps({'owner': owner, 'revision': result['revision'], 'events': list(delivery_events(result))},
+                      ensure_ascii=False)
+
+def dispatch(message):
+    with lock:
+        try:
+            return json.dumps(_dispatch(json.loads(message)), ensure_ascii=False)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('Local request failed')
+            return json.dumps({'status':500,'headers':{'Content-Type':'application/json'},'text':json.dumps({'error':'No se pudo completar la operación local. Los documentos guardados se conservan.'})})
+
+def multipart_body(parts, boundary):
+    directory = upload_root()
+    body = TemporaryFile(dir=directory)
+    used_uploads = set()
+    try:
+        for item in parts:
+            name = item['name'].replace('"','').replace('\r','').replace('\n','')
+            body.write(('--'+boundary+'\r\nContent-Disposition: form-data; name="'+name+'"').encode())
+            if 'file' in item:
+                file = (directory/item['file']).resolve()
+                if file.parent != directory or not file.name or any(c not in '0123456789abcdef' for c in file.name):
+                    raise ValueError('Invalid upload')
+                filename = Path(item.get('filename','file')).name.replace('"','').replace('\r','').replace('\n','')
+                body.write(('; filename="'+filename+'"\r\nContent-Type: '+item.get('type','application/octet-stream')+'\r\n\r\n').encode())
+                with file.open('rb') as original:
+                    shutil.copyfileobj(original,body)
+                used_uploads.add(file)
+            else:
+                body.write(('\r\n\r\n'+str(item.get('value',''))).encode())
+            body.write(b'\r\n')
+        body.write(('--'+boundary+'--\r\n').encode())
+        size = body.tell()
+        body.seek(0)
+        for file in used_uploads:
+            file.unlink(missing_ok=True)
+        return body, size
+    except Exception:
+        body.close()
+        raise
+
+
+def _dispatch(request):
+    bind_database()
+    from django.core.handlers.wsgi import WSGIRequest
+    from django.core.wsgi import get_wsgi_application
+    path = urlsplit(request['url'])
+    if path.scheme and (path.scheme != 'https' or path.netloc != 'appassets.androidplatform.net'):
+        raise ValueError('Origin not allowed')
+    if path.path.startswith('/__local_file/'):
+        identifier = path.path.rsplit('/',1)[1]
+        if not identifier or any(c not in '0123456789abcdef' for c in identifier):
+            raise ValueError('Invalid file')
+        file = response_root()/identifier
+        return {'status':200,'headers':{'Content-Type':'application/octet-stream'},'file':str(file)}
+    content_type = request.get('headers',{}).get('Content-Type', request.get('headers',{}).get('content-type',''))
+    if request.get('multipart') is not None:
+        boundary = 'planos-' + uuid4().hex
+        body_stream, size = multipart_body(request['multipart'], boundary)
+        content_type = 'multipart/form-data; boundary='+boundary
+    else:
+        body = request.get('body','').encode()
+        size = len(body)
+        body_stream = io.BytesIO(body)
+    environ = {'REQUEST_METHOD':request.get('method','GET'),'PATH_INFO':path.path or '/',
+               'QUERY_STRING':path.query,'SERVER_NAME':'appassets.androidplatform.net','SERVER_PORT':'443',
+               'SERVER_PROTOCOL':'HTTP/1.1','wsgi.version':(1,0),'wsgi.url_scheme':'https',
+               'wsgi.input':body_stream,'wsgi.errors':io.StringIO(),'wsgi.multithread':False,
+               'wsgi.multiprocess':False,'wsgi.run_once':False,'CONTENT_TYPE':content_type,
+               'CONTENT_LENGTH':str(size),'HTTP_HOST':'appassets.androidplatform.net',
+               'HTTP_COOKIE':'; '.join(f'{k}={v}' for k,v in cookies.items())}
+    for key,value in request.get('headers',{}).items():
+        if key.lower() not in ('host','cookie','content-length','content-type','authorization'):
+            environ['HTTP_'+key.upper().replace('-','_')] = value
+    # The native caller is restricted to the packaged main-frame origin. Keep
+    # Django's normal CSRF checks as a second layer, including multipart POSTs.
+    environ['HTTP_ORIGIN']='https://appassets.androidplatform.net'
+    environ['HTTP_REFERER']='https://appassets.androidplatform.net/'
+    if cookies.get('csrftoken'):
+        environ['HTTP_X_CSRFTOKEN']=cookies['csrftoken']
+    captured = {}
+    def start_response(status, headers, exc_info=None):
+        captured['status'] = int(status.split()[0])
+        captured['headers'] = dict(headers)
+        from http.cookies import SimpleCookie
+        for key,value in headers:
+            if key.lower() == 'set-cookie':
+                cookie = SimpleCookie(); cookie.load(value)
+                for name,morsel in cookie.items():
+                    cookies[name] = morsel.value
+    identifier = uuid4().hex
+    file = response_root()/identifier
+    try:
+        result = application(environ,start_response)
+        try:
+            with file.open('wb') as stream:
+                for chunk in result:
+                    stream.write(chunk)
+        finally:
+            result.close()
+    finally:
+        body_stream.close()
+    media = captured.get('headers',{}).get('Content-Type','')
+    if any(x in media for x in ('json','text/','javascript','xml','svg')) and file.stat().st_size <= 8*1024*1024:
+        captured['text'] = file.read_text(encoding='utf-8')
+        file.unlink()
+    else:
+        captured['file'] = str(file)
+        captured['fileUrl'] = '/__local_file/'+identifier
+    return captured
+
+def resource(url):
+    return dispatch(json.dumps({'url':url,'method':'GET'}))
+
+def upload_chunk(identifier, encoded, last=False, expected_user=''):
+    with lock:
+        if not identifier or any(c not in '0123456789abcdef' for c in identifier):
+            raise ValueError('Invalid upload identifier')
+        actual=(str(principal['user']['company_id'])+':'+str(principal['user']['principal_id'])) if principal else ''
+        if expected_user and expected_user != actual:
+            raise ValueError('La sesión cambió durante la importación.')
+        path = upload_root()/identifier
+        if path.exists() and path.stat().st_size > 100*1024*1024:
+            raise ValueError('El documento supera 100 MB.')
+        with path.open('ab') as stream:
+            stream.write(base64.b64decode(encoded,validate=True))
+        return identifier
+
+def sync():
+    from .publication import schedule
+    schedule(force=True)
+    return json.dumps({'syncing':True,'message':'Sincronización iniciada. Puedes seguir utilizando tus planos.'})
+
+def sync_now():
+    from .publication import synchronize
+    return json.dumps(synchronize())

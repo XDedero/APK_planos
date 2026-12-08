@@ -1,0 +1,27 @@
+{% load static %}
+<!doctype html>
+<html lang="es-CL"{% if company_theme %} data-company-themed{% endif %}>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ account.company.name }}</title>
+    {% if preparing %}<meta http-equiv="refresh" content="5">{% endif %}
+    <link rel="stylesheet" href="{% static 'mobileApp/vendor/bootstrap.min.css' %}">
+    {% include 'mobileApp/company_theme.html' %}
+</head>
+<body style="background:var(--company-background, #edf5ff)">
+    <main class="container py-4" style="max-width:880px">
+        <header class="card shadow-sm mb-4">
+            <div class="card-body d-flex align-items-center gap-3 flex-wrap" style="border-top:4px solid var(--company-primary, #2368a7)">
+                {% if company_logo %}<img src="{{ company_logo }}" width="64" height="64" style="object-fit:contain" alt="">{% endif %}
+                <div class="me-auto">
+                    <h1 class="h4 mb-1">{{ account.company.name }}</h1>
+                    <p class="mb-0">{{ account.first_name }} {{ account.last_name }} · {% if administrator %}Administrador general{% else %}{{ account.get_role_display }}{% endif %}</p>
+                </div>
+                <form method="post" action="{% url 'company_logout' %}">{% csrf_token %}<button class="btn btn-outline-secondary" type="submit">Cerrar sesión</button></form>
+            </div>
+        </header>
+        {% if preparing %}<p class="alert alert-info" role="status">Estamos preparando el espacio de planos de {{ account.company.name }}. La aplicación se abrirá automáticamente.</p>{% else %}<p class="mt-3 text-secondary">Para habilitar los planos, verifica el almacenamiento desde el panel de empresas.</p>{% endif %}
+    </main>
+</body>
+</html>

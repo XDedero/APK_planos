@@ -1,0 +1,6 @@
+{% extends "admin/index.html" %}
+
+{% block content %}
+  <p><a href="{% url 'management_panel' %}">Administrar usuarios en el panel de la aplicación</a></p>
+  {{ block.super }}
+{% endblock %}

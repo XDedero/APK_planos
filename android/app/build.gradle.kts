@@ -1,0 +1,54 @@
+import java.util.Properties
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("com.chaquo.python")
+}
+val machine = Properties().apply { rootProject.file("local.properties").inputStream().use { load(it) } }
+android {
+    namespace = "cl.planos.local"
+    buildFeatures { buildConfig = true }
+    compileSdk = 36
+    defaultConfig {
+        applicationId = "cl.planos.local"
+        minSdk = 26
+        targetSdk = 36
+        versionCode = 8
+        versionName = "0.2.5"
+        ndk { abiFilters += if (project.hasProperty("emulator")) listOf("x86_64") else listOf("arm64-v8a") }
+    }
+    signingConfigs {
+        create("owner") {
+            val signingFile = System.getenv("PLANOS_SIGNING_FILE")
+            if (signingFile != null) {
+                storeFile = file(signingFile)
+                storePassword = System.getenv("PLANOS_SIGNING_PASSWORD")
+                keyAlias = "planos"
+                keyPassword = System.getenv("PLANOS_SIGNING_PASSWORD")
+            }
+        }
+    }
+    buildTypes {
+        debug { applicationIdSuffix = ".debug"; versionNameSuffix = "-debug" }
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("owner")
+        }
+    }
+    sourceSets.getByName("main").assets.srcDir("../../web")
+    compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+    kotlinOptions { jvmTarget = "17" }
+}
+chaquopy {
+    defaultConfig {
+        version = "3.13"
+        buildPython(machine.getProperty("buildPython"))
+        pip { install("-r", "../../python/requirements-android.txt") }
+    }
+    sourceSets.getByName("main") { srcDir("../../python") }
+}
+dependencies {
+    implementation("androidx.activity:activity:1.8.2")
+    implementation("androidx.webkit:webkit:1.14.0")
+    implementation("androidx.work:work-runtime-ktx:2.10.1")
+}

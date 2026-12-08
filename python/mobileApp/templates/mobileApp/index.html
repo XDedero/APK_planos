@@ -1,0 +1,556 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="es" data-company-id="{{ company_identity }}" data-brand-version="{{ company_brand_version|default:'0' }}"{% if is_product_brand %} data-product-brand{% endif %}{% if company_theme %} data-company-themed data-plan-button-color="{{ company_theme.primary }}"{% endif %}>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
+    <meta name="theme-color" content="{{ company_theme.header|default:'#eaf4ff' }}">
+    <meta name="color-scheme" content="light">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-title" content="{{ product_appearance.company_name }}">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <script>
+        window.appStartupSession = (() => {
+            const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('planos-auth-session') : null;
+            let request = fetch("{% url 'auth_session' %}", { credentials: 'same-origin', cache: 'no-store' });
+            request.catch(() => {});
+            // Discard the early response if the account changes before auth.js takes over.
+            const invalidate = () => { request = null; };
+            const onStorage = event => { if (event.key === 'planos.auth.change') invalidate(); };
+            channel?.addEventListener('message', invalidate);
+            window.addEventListener('storage', onStorage);
+            return {
+                channel,
+                take() {
+                    channel?.removeEventListener('message', invalidate);
+                    window.removeEventListener('storage', onStorage);
+                    const firstRequest = request;
+                    request = null;
+                    return firstRequest;
+                },
+            };
+        })();
+    </script>
+    <link rel="manifest" href="{% url 'pwa_manifest' %}">
+    <link rel="apple-touch-icon" sizes="180x180" href="{% static 'mobileApp/img/pwa/apple-touch-icon.png' %}?v={{ asset_version }}">
+    <link rel="icon" type="image/png" sizes="192x192" href="{% static 'mobileApp/img/pwa/icon-192.png' %}?v={{ asset_version }}">
+    <link rel="stylesheet" href="{% static 'mobileApp/pwa.css' %}?v={{ asset_version }}">
+    <title>{{ company_name }}</title>
+    <!-- Bootstrap 5.3 CSS -->
+    <link href="{% static 'mobileApp/vendor/bootstrap.min.css' %}?v={{ asset_version }}" rel="stylesheet">
+    <!-- Bootstrap Icons -->
+    <link rel="stylesheet" href="{% static 'mobileApp/vendor/bootstrap-icons.css' %}?v={{ asset_version }}">
+
+    <link rel="stylesheet" href="{% static 'mobileApp/app.css' %}?v={{ asset_version }}">
+    <link rel="stylesheet" href="{% static 'mobileApp/dxf.css' %}?v={{ asset_version }}">
+    <link rel="stylesheet" href="{% static 'mobileApp/pdf-viewer.css' %}?v={{ asset_version }}">
+    <link rel="stylesheet" href="{% static 'mobileApp/pdf-workflow.css' %}?v={{ asset_version }}">
+    <link rel="stylesheet" href="{% static 'mobileApp/button-details.css' %}?v={{ asset_version }}">
+    <link rel="stylesheet" href="{% static 'mobileApp/plan-sectors.css' %}?v={{ asset_version }}">
+    <link rel="stylesheet" href="{% static 'mobileApp/workbook-editor.css' %}?v={{ asset_version }}">
+    <link rel="stylesheet" href="{% static 'mobileApp/project-workflow.css' %}?v={{ asset_version }}">
+    <link rel="stylesheet" href="{% static 'mobileApp/motor-library.css' %}?v={{ asset_version }}">
+    <link rel="stylesheet" href="{% static 'mobileApp/mobile-layout.css' %}?v={{ asset_version }}">
+    {% include 'mobileApp/company_theme.html' %}
+    <style>
+        :root {
+            --product-loading-ink: {{ product_appearance.company_theme.ink }};
+            --product-loading-background: {{ product_appearance.company_theme.background }};
+        }
+    </style>
+</head>
+<body>
+
+    <main class="app-shell">
+        <div class="app-loading" id="sessionLoading" role="status">
+            <img src="{{ product_appearance.company_logo }}" width="64" height="64" alt="">
+            <strong>{{ product_appearance.company_name }}</strong>
+            <span class="spinner-border" aria-hidden="true"></span>
+            <span>Cargando la aplicación…</span>
+        </div>
+
+        <div class="app-screen" id="appScreen" hidden>
+
+            <!-- ==============================================
+                 1. PANTALLA: INICIO DE SESIÓN
+                 ============================================== -->
+            <div class="app-view" id="viewLogin">
+                <div class="login-hero">
+                    <div class="brand-badge company-brand-badge">
+                        <span class="company-logo-window company-logo-login"><img src="{{ product_appearance.company_logo }}" alt=""></span>
+                    </div>
+                    <h4 class="fw-bold mb-1">{{ product_appearance.company_name }}</h4>
+                </div>
+
+                <div class="card border-0 shadow-sm rounded-4 p-3 mb-3">
+                    <form id="loginForm" method="post">
+                        <p class="text-muted small">Ingrese con su RUT y contraseña.</p>
+                        <div class="mb-3">
+                            <label for="usernameInput" class="form-label small fw-semibold">RUT</label>
+                            <input type="text" class="form-control" id="usernameInput" name="rut" autocomplete="username" maxlength="12" placeholder="12.345.678-5" required>
+                        </div>
+                        <div class="mb-3">
+                            <label for="passwordInput" class="form-label small fw-semibold">Contraseña</label>
+                            <div class="input-group">
+                                <input type="password" class="form-control" id="passwordInput" name="password" autocomplete="current-password" required>
+                                <button class="btn btn-outline-secondary rounded-end-3" type="button" id="togglePasswordBtn" aria-label="Mostrar u ocultar contraseña">
+                                    <i class="bi bi-eye" id="togglePasswordIcon"></i>
+                                </button>
+                            </div>
+                        </div>
+                        <div class="alert alert-danger small rounded-3 d-none" id="loginAlert" role="alert">
+                            <span id="loginAlertText"></span>
+                        </div>
+                        <button type="submit" class="btn btn-modern-primary w-100" id="btnLogin" disabled>Iniciar sesión</button>
+                    </form>
+                </div>
+
+                <div class="text-center mt-auto py-2">
+                    <span class="badge bg-secondary-subtle text-secondary py-1 px-3 rounded-pill" style="font-size: 0.72rem;">
+                        <i class="bi bi-shield-check me-1 text-primary"></i> Acceso a sus planos y motores
+                    </span>
+                </div>
+            </div>
+
+            <!-- ==============================================
+                 2. PANTALLA: MENÚ PRINCIPAL
+                 ============================================== -->
+            <div class="app-view p-0" id="viewMainMenu">
+                
+                <!-- Barra superior con botón de menú en la esquina -->
+                <div class="app-header">
+                    <div class="d-flex align-items-center gap-2">
+                        <div class="company-logo-window company-logo-header">
+                            <img data-company-logo src="{% if company_logo %}{{ company_logo }}{% elif company_identity or is_product_brand %}{{ product_appearance.company_logo }}{% else %}{% static 'mobileApp/img/reloncavi-logo.png' %}{% endif %}"{% if company_logo or company_identity or is_product_brand %} class="brand-logo-full"{% endif %} alt="">
+                        </div>
+                        <div>
+                            <h6 class="mb-0 fw-bold text-dark" style="font-size: 0.95rem;" data-company-title>{{ company_name }}</h6>
+                        </div>
+                    </div>
+
+                    <!-- Botón en la esquina con listado desplegable -->
+                    <div class="dropdown user-menu-dropdown">
+                        <button class="icon-btn" type="button" data-bs-toggle="dropdown" aria-expanded="false" id="userMenuBtn" title="Menú de usuario">
+                            <i class="bi bi-three-dots-vertical fs-5"></i>
+                        </button>
+                        <ul class="dropdown-menu dropdown-menu-end">
+                            <!-- Ítem 1: Usuario -->
+                            <li class="px-3 py-2 border-bottom">
+                                <div class="d-flex align-items-center gap-2">
+                                    <div class="bg-primary-subtle text-primary rounded-circle d-flex align-items-center justify-content-center" style="width: 36px; height: 36px;">
+                                        <i class="bi bi-person-fill fs-5"></i>
+                                    </div>
+                                    <div class="overflow-hidden">
+                                        <div class="fw-bold text-dark text-truncate" style="font-size: 0.85rem;" id="dropdownUserName">Usuario</div>
+                                        <div class="text-muted small text-truncate" style="font-size: 0.74rem;" id="dropdownUserRole"></div>
+                                    </div>
+                                </div>
+                            </li>
+                            <!-- Ítem 2: Planos guardados -->
+                            <li>
+                                <a class="dropdown-item mt-1" href="#" id="menuItemPlanos">
+                                    <i class="bi bi-folder2-open text-primary"></i>
+                                    <span>Planos guardados</span>
+                                    <span class="badge bg-primary-subtle text-primary ms-auto" id="savedCountBadge"></span>
+                                </a>
+                            </li>
+                            <li id="menuItemAdminister" hidden>
+                                <a class="dropdown-item" href="/administracion/"><i class="bi bi-gear"></i> Administrar</a>
+                            </li>
+                            <li id="menuItemMyPlans" hidden><a class="dropdown-item" href="#"><i class="bi bi-clock-history text-primary"></i><span>Historial de mis planos</span></a></li>
+                            <li><a class="dropdown-item" href="{% url 'change_password' %}"><i class="bi bi-key" aria-hidden="true"></i> Cambiar contraseña</a></li>
+                            <li><hr class="dropdown-divider my-1"></li>
+                            <!-- Ítem 3: Cerrar sesión -->
+                            <li>
+                                <a class="dropdown-item text-danger" href="#" id="menuItemLogout">
+                                    <i class="bi bi-box-arrow-right text-danger"></i>
+                                    <span>Cerrar sesión</span>
+                                </a>
+                            </li>
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Contenido Menú Principal -->
+                <div class="p-3">
+                    
+                    <div class="welcome-card mb-3">
+                        <div class="welcome-copy">
+                            <span class="welcome-session">Sesión iniciada</span>
+                            <h5 id="welcomeUserText">Bienvenido</h5>
+                            <p id="permissionSummary"></p>
+                        </div>
+                        <div class="company-logo-window company-logo-welcome"><img data-company-logo src="{% if company_logo %}{{ company_logo }}{% elif company_identity or is_product_brand %}{{ product_appearance.company_logo }}{% else %}{% static 'mobileApp/img/reloncavi-logo.png' %}{% endif %}"{% if company_logo or company_identity or is_product_brand %} class="brand-logo-full"{% endif %} alt=""></div>
+                    </div>
+
+                    <p id="appAuthError" class="small text-danger" role="alert"></p>
+                    <a class="btn btn-outline-primary w-100 mb-3 rounded-3" href="{% url 'notifications' %}">
+                        <i class="bi bi-bell me-1" aria-hidden="true"></i> Buzón de notificaciones
+                    </a>
+                    <a id="btnAdminister" class="btn btn-outline-primary w-100 mb-3 rounded-3" href="/administracion/" hidden>
+                        <i class="bi bi-gear me-1"></i> Administrar
+                    </a>
+                    <div class="card border-0 shadow-sm rounded-4 p-4 text-center">
+                        <div class="mb-3">
+                            <span class="main-module-heading">
+                                <span class="main-module-logo"><img src="{% static 'mobileApp/img/motor-logo-160.png' %}?v={{ asset_version }}" alt=""></span>
+                                <span>planimetría de motores</span>
+                            </span>
+                        </div>
+
+                        <div class="main-import-actions">
+                            <button type="button" class="btn import-action import-action-pdf" id="btnGoToPdfSection" hidden>
+                                <i class="bi bi-file-earmark-pdf" aria-hidden="true"></i>
+                                <span>Importar PDF configurable</span>
+                            </button>
+                        </div>
+                        <button type="button" id="btnSavedPlans" class="btn btn-outline-primary w-100 mt-3">Ver planos guardados</button>
+                        <button type="button" id="btnMyPlans" class="btn btn-outline-primary w-100 mt-2" hidden><i class="bi bi-clock-history me-1" aria-hidden="true"></i> Historial de mis planos</button>
+                        <button type="button" id="btnSavedMotors" class="btn btn-outline-success w-100 mt-2">Piezas guardadas</button>
+                    </div>
+
+                </div>
+            </div>
+
+            <div class="app-view p-0" id="viewSavedMotors">
+                <div class="app-header"><button type="button" id="btnSavedMotorsBack" class="btn btn-light btn-sm">← Volver</button><h6 class="mb-0 fw-bold">Piezas guardadas</h6></div>
+                <div class="p-3">
+                    <p class="small text-muted">Guarde piezas con nombre y categoría. Se incorporan como hojas al Excel del plano.</p>
+                    <button type="button" id="btnImportMotorRecord" class="btn btn-success w-100 mb-3">Añadir pieza</button>
+                    <input type="file" id="motorRecordFileInput" accept=".xlsx,.csv" hidden>
+                    <label for="savedMotorsSearch" class="small">Buscar por nombre</label>
+                    <input id="savedMotorsSearch" class="form-control mb-2" placeholder="Nombre de la pieza" type="search">
+                    <p id="savedMotorsStatus" class="small text-secondary" role="status"></p>
+                    <div id="savedMotorsList" class="saved-motors-list"></div>
+                    <button type="button" id="btnMoreSavedMotors" class="btn btn-outline-secondary w-100 mt-2" hidden>Ver más piezas</button>
+                </div>
+            </div>
+
+            <!-- ==============================================
+                 3. PANTALLA: SECCIÓN IMPORTAR PLANO AUTOCAD
+                 ============================================== -->
+            <div class="app-view p-0" id="viewImportAutoCAD">
+                
+                <!-- Barra superior con botón volver y botón asignar Excel en la esquina -->
+                <div class="app-header">
+                    <!-- Botón Volver Atrás -->
+                    <button class="btn btn-light rounded-pill px-2 py-1 d-flex align-items-center gap-1 text-secondary border" id="btnBackToMainMenu">
+                        <i class="bi bi-chevron-left fs-6"></i>
+                        <span style="font-size: 0.8rem; font-weight: 600;">Volver</span>
+                    </button>
+
+                    <h6 class="mb-0 fw-bold text-dark text-truncate px-2" style="font-size: 0.88rem;">Plano DXF</h6>
+
+                </div>
+
+                <!-- Contenido de la Sección -->
+                <div class="p-3">
+
+                    <div class="alert alert-danger align-items-start gap-2 rounded-4 shadow-sm border-danger border-opacity-25 custom-alert" role="alert"
+                         id="errorNoPlanAlert" 
+                         style="display: none; cursor: pointer;" 
+                         title="Haga clic en este mensaje para cerrarlo">
+                        <i class="bi bi-exclamation-octagon-fill fs-5 flex-shrink-0 text-danger"></i>
+                        <div class="flex-grow-1">
+                            <div class="fw-bold" style="font-size: 0.85rem;">Atención</div>
+                            <div id="errorNoPlanText" style="font-size: 0.82rem;"></div>
+                        </div>
+                        <button type="button" class="btn-close btn-sm flex-shrink-0" id="btnCloseErrorAlert" aria-label="Cerrar"></button>
+                    </div>
+
+                    <!-- Tarjeta de Estado del Plano Importado -->
+                    <div class="card border-0 shadow-sm rounded-4 p-3 mb-3" id="loadedPlanCard" style="display: none;">
+                        <div class="d-flex justify-content-between align-items-center mb-2">
+                            <span class="badge bg-danger-subtle text-danger fw-semibold px-2 py-1" style="font-size: 0.72rem;">
+                                <i class="bi bi-file-code-fill me-1"></i> Plano Activo
+                            </span>
+                            <button class="btn btn-sm btn-link text-muted p-0 text-decoration-none" id="btnRemovePlan" title="Cerrar vista del plano">
+                                <i class="bi bi-x-lg"></i> Cerrar
+                            </button>
+                        </div>
+
+                        <div class="d-flex align-items-center gap-3">
+                            <div class="bg-light p-2 rounded-3 text-danger fs-3">
+                                <i class="bi bi-file-earmark-code"></i>
+                            </div>
+                            <div class="overflow-hidden">
+                                <h6 class="fw-bold mb-0 text-truncate text-dark" id="planFileName" style="font-size: 0.88rem;">archivo.dxf</h6>
+                                <div class="text-muted" style="font-size: 0.74rem;">
+                                    Tamaño: <span id="planFileSize">0 KB</span> | Fecha: <span id="planFileDate">Hoy</span>
+                                </div>
+                            </div>
+                        </div>
+
+                    </div>
+
+                    <div class="d-flex gap-2 mb-2">
+                        <button type="button" id="btnRenameCadPlan" class="btn btn-sm btn-outline-secondary" hidden>Cambiar nombre</button>
+                    </div>
+                    <div id="cadProjectActions" class="project-actions mb-2" hidden>
+                        <div class="plan-primary-actions">
+                            <button type="button" id="btnCadSavePlan" class="btn btn-primary" hidden><i class="bi bi-floppy" aria-hidden="true"></i> Guardar plano</button>
+                            <span id="cadSaveBadge" class="plan-save-badge" role="status"></span>
+                            <button type="button" id="btnDeleteCadPlan" class="btn btn-outline-danger" hidden><i class="bi bi-trash" aria-hidden="true"></i> Eliminar plano</button>
+                        </div>
+                        <button type="button" id="btnCadExportProject" class="btn btn-outline-primary btn-sm">Exportar proyecto</button>
+                        <button type="button" id="btnCadAssignListing" class="btn btn-outline-success btn-sm">Añadir listado</button>
+                        <button type="button" id="btnCadOpenListing" class="btn btn-outline-success btn-sm" hidden>Ver listado</button>
+                    </div>
+                    <p id="cadProjectSaveStatus" class="small text-secondary" role="status"></p>
+                    <p id="planStatus" class="small text-secondary" role="status" aria-live="polite"></p>
+
+                    <section id="dxfViewerSection" class="card border-0 shadow-sm rounded-4 p-3 mb-3" hidden>
+                        <div class="viewer-toolbar mb-2">
+                            <span id="motorCount" class="small fw-semibold"></span>
+                            <div class="d-flex gap-1">
+                                <button type="button" id="btnZoomOut" class="btn btn-light border btn-sm" aria-label="Alejar plano">−</button>
+                                <button type="button" id="btnZoomIn" class="btn btn-light border btn-sm" aria-label="Acercar plano">+</button>
+                                <button type="button" id="btnFitPlan" class="btn btn-light border btn-sm" title="Ajustar plano a la pantalla">Ajustar</button>
+                            </div>
+                        </div>
+                        <div id="cadSectorActions" class="plan-sector-actions" role="group" aria-label="Acciones de sectores"></div>
+                        <div id="dxfViewport" class="dxf-viewport" tabindex="0" aria-label="Visor del plano DXF. Arrastre para desplazarse; use dos dedos o los botones para ampliar."></div>
+                        <button type="button" id="btnCadFullscreen" class="btn btn-sm btn-dark mt-2">Pantalla completa</button>
+                        <button type="button" id="btnAddCadMarker" class="btn btn-sm btn-outline-primary mt-2" aria-pressed="false">Añadir botón</button>
+                        <button type="button" id="btnMoveCadMarker" class="btn btn-sm btn-outline-primary mt-2" aria-pressed="false" hidden>Mover botón</button>
+                        <button type="button" id="btnCadCopyButton" class="btn btn-sm btn-outline-primary mt-2" hidden disabled>Copiar botón</button>
+                        <p class="text-muted mt-2 mb-2" style="font-size: 0.73rem;">Arrastre para explorar · Pellizque para ampliar · Pulse un motor para seleccionarlo y otra vez para abrir su ficha</p>
+                        <p id="noMotorsMessage" class="small text-secondary mb-0" hidden>No se encontró la palabra MOTOR en el plano. Puede añadir botones manualmente.</p>
+                        <div id="motorList" class="motor-list" aria-label="Motores del plano"></div>
+                    </section>
+
+                    <section id="selectedMotorCard" class="card border-0 shadow-sm rounded-4 p-3 mb-3" hidden>
+                        <div class="marker-selection-heading">
+                            <span class="text-primary small fw-semibold">Botón seleccionado</span>
+                        </div>
+                        <h6 id="selectedMotorName" class="fw-bold mb-2"></h6>
+                        <p id="selectedMotorCoordinates" class="motor-coordinates small text-secondary mb-2"></p>
+                        <p id="selectedMotorHint" class="small text-muted">Asigne un archivo .xlsx a este motor.</p>
+                        <div class="mt-3 pt-2 border-top" id="excelLinkedSection" style="display: none;">
+                            <div class="d-flex align-items-center justify-content-between">
+                                <div class="d-flex align-items-center gap-2">
+                                    <i class="bi bi-file-earmark-excel text-success fs-5"></i>
+                                    <div>
+                                        <span class="fw-semibold text-success" style="font-size: 0.82rem;" id="excelFileName"></span>
+                                        <div class="text-success small" style="font-size: 0.7rem;"><i class="bi bi-link-45deg"></i> Excel vinculado</div>
+                                        <div id="excelSheets" class="text-muted small"></div>
+                                    </div>
+                                </div>
+                                <span class="badge bg-success-subtle text-success" style="font-size: 0.7rem;">Listo</span>
+                            </div>
+                        </div>
+                    </section>
+
+                    <input type="file" id="excelFileInput" accept=".xlsx" style="display: none;">
+
+                </div>
+            </div>
+
+            <div class="app-view p-0" id="viewImportPDF">
+                <div class="app-header">
+                    <button type="button" id="btnPdfBack" class="btn pdf-back-action"><i class="bi bi-chevron-left" aria-hidden="true"></i> Volver</button>
+                    <h6 class="mb-0 fw-bold">PDF configurable</h6>
+                </div>
+                <div class="p-3">
+                    <div class="pdf-import-card mb-3">
+                        <div class="pdf-section-heading">
+                            <span class="pdf-format-icon"><i class="bi bi-file-earmark-pdf" aria-hidden="true"></i></span>
+                            <div>
+                                <span class="pdf-eyebrow">Plano interactivo</span>
+                                <h5 class="fw-bold mb-0">Importar PDF</h5>
+                            </div>
+                        </div>
+                        <p class="small text-muted mt-3 mb-3">Seleccione un plano para colocar botones y vincular sus archivos Excel.</p>
+                        <div class="pdf-import-actions">
+                            <button type="button" id="btnImportPdf" class="btn btn-pdf"><i class="bi bi-file-earmark-arrow-up" aria-hidden="true"></i><span>Importar PDF</span></button>
+                            <button type="button" id="btnPdfSaved" class="btn pdf-secondary-action"><i class="bi bi-folder2-open" aria-hidden="true"></i><span>Ver planos guardados</span></button>
+                            <button type="button" id="btnImportProject" class="btn pdf-secondary-action"><i class="bi bi-file-earmark-zip" aria-hidden="true"></i><span>Importar proyecto</span></button>
+                        </div>
+                        <input type="file" id="pdfFileInput" accept=".pdf" hidden>
+                        <input type="file" id="projectFileInput" accept=".planproj,application/zip" hidden>
+                        <div class="pdf-file-hint"><i class="bi bi-info-circle" aria-hidden="true"></i> PDF: hasta 20 MB · Proyecto .planproj: hasta 100 MB</div>
+                    </div>
+                    <div id="pdfSavedList" class="list-group gap-2 mb-3" hidden></div>
+                    <p id="pdfStatus" class="small text-secondary" role="status" aria-live="polite"></p>
+                    <div id="pdfError" class="alert alert-danger small rounded-3" role="alert" hidden></div>
+                    <section id="pdfPlanSection" class="card border-0 shadow-sm rounded-4 p-3 mb-3" hidden>
+                        <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
+                            <h6 id="pdfPlanName" class="fw-bold mb-0"></h6>
+                            <button type="button" id="btnPdfClosePlan" class="btn pdf-close-action"><i class="bi bi-x-lg" aria-hidden="true"></i><span>Cerrar</span></button>
+                        </div>
+                        <div class="project-actions mb-2">
+                            <div class="plan-primary-actions">
+                                <button type="button" id="btnPdfSavePlan" class="btn btn-primary" hidden><i class="bi bi-floppy" aria-hidden="true"></i> Guardar plano</button>
+                                <span id="pdfSaveBadge" class="plan-save-badge" role="status"></span>
+                                <button type="button" id="btnDeletePdfPlan" class="btn btn-outline-danger" hidden><i class="bi bi-trash" aria-hidden="true"></i> Eliminar plano</button>
+                            </div>
+                            <button type="button" id="btnPdfExportProject" class="btn btn-outline-primary btn-sm">Exportar proyecto</button>
+                            <button type="button" id="btnPdfAssignListing" class="btn btn-outline-success btn-sm">Asignar listado</button>
+                            <button type="button" id="btnPdfOpenListing" class="btn btn-outline-success btn-sm" hidden>Ver listado</button>
+                            <button type="button" id="btnPdfFullscreen" class="btn btn-dark btn-sm">Pantalla completa</button>
+                        </div>
+                        <p id="pdfProjectSaveStatus" class="small text-secondary" role="status"></p>
+                        <div class="d-flex gap-2 mb-2">
+                            <button type="button" id="btnRenamePdfPlan" class="btn btn-sm btn-outline-secondary" hidden>Cambiar nombre</button>
+                        </div>
+                        <div class="pdf-view-controls mb-3">
+                            <div>
+                                <label for="pdfPageSelect" class="pdf-control-label">Página del plano</label>
+                                <div class="pdf-page-controls">
+                                    <button type="button" id="btnPdfPreviousPage" class="btn pdf-tool-action" aria-label="Página anterior"><i class="bi bi-chevron-left" aria-hidden="true"></i></button>
+                                    <select id="pdfPageSelect" class="form-select" aria-label="Página del PDF"></select>
+                                    <button type="button" id="btnPdfNextPage" class="btn pdf-tool-action" aria-label="Página siguiente"><i class="bi bi-chevron-right" aria-hidden="true"></i></button>
+                                </div>
+                            </div>
+                            <div>
+                                <span class="pdf-control-label">Vista del plano</span>
+                                <div class="pdf-zoom-controls">
+                                    <button type="button" id="btnPdfZoomOut" class="btn pdf-tool-action" aria-label="Alejar PDF"><i class="bi bi-dash-lg" aria-hidden="true"></i></button>
+                                    <button type="button" id="btnPdfZoomIn" class="btn pdf-tool-action" aria-label="Acercar PDF"><i class="bi bi-plus-lg" aria-hidden="true"></i></button>
+                                    <button type="button" id="btnPdfFit" class="btn pdf-tool-action pdf-fit-action"><i class="bi bi-arrows-fullscreen" aria-hidden="true"></i><span>Ajustar</span></button>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="pdf-mode-toolbar mb-3" role="group" aria-label="Modo del plano">
+                            <button type="button" id="btnPdfAddMarker" class="btn pdf-mode-action" aria-pressed="false"><i class="bi bi-plus-circle" aria-hidden="true"></i><span>Añadir botón</span></button>
+                            <button type="button" id="btnPdfMoveMarker" class="btn pdf-mode-action" aria-pressed="false"><i class="bi bi-arrows-move" aria-hidden="true"></i><span>Mover botones</span></button>
+                            <button type="button" id="btnPdfCopyButton" class="btn pdf-mode-action" hidden disabled><i class="bi bi-copy" aria-hidden="true"></i><span>Copiar botón</span></button>
+                        </div>
+                        <div id="pdfSectorActions" class="plan-sector-actions" role="group" aria-label="Acciones de sectores"></div>
+                        <div class="mb-2"><button type="button" id="btnPdfAdjustArea" class="btn pdf-mode-action" aria-controls="pdfAreaPanel" aria-expanded="false" hidden>Ajustar radio</button></div>
+                        <p id="pdfModeHint" class="small text-muted mb-2">Deslice para recorrer el plano. Use + y − para ampliar.</p>
+                        <section id="pdfAreaPanel" class="pdf-area-panel" aria-label="Ajustar radio del botón" hidden>
+                            <div class="d-flex align-items-center flex-wrap gap-2">
+                                <strong id="pdfAreaMarkerName"></strong>
+                                <label class="d-inline-flex align-items-center gap-1"><input class="form-check-input mt-0" type="checkbox" id="pdfMarkerHasArea"> Mostrar área</label>
+                                <button type="button" id="btnPdfSaveMarkerArea" class="btn btn-primary btn-sm">Aplicar radio</button>
+                                <button type="button" id="btnPdfCancelMarkerArea" class="btn btn-outline-secondary btn-sm">Cancelar</button>
+                            </div>
+                            <div id="pdfMarkerAreaSection" class="pdf-area-ranges">
+                                <label for="pdfMarkerRadiusX">Radio horizontal <output id="pdfMarkerRadiusXVal">5%</output>
+                                    <input type="range" class="form-range" id="pdfMarkerRadiusX" min="0.5" max="50" step="0.5" value="5">
+                                </label>
+                                <label for="pdfMarkerRadiusY">Radio vertical <output id="pdfMarkerRadiusYVal">5%</output>
+                                    <input type="range" class="form-range" id="pdfMarkerRadiusY" min="0.5" max="50" step="0.5" value="5">
+                                </label>
+                                <label class="d-inline-flex align-items-center gap-1"><input class="form-check-input mt-0" type="checkbox" id="pdfMarkerLockRadius" checked> Mover ambos radios juntos</label>
+                            </div>
+                        </section>
+                        <div id="pdfViewport" data-pdfjs-url="{% static 'mobileApp/vendor/pdfjs/pdf-entry.mjs' %}?v={{ asset_version }}" data-worker-url="{% static 'mobileApp/vendor/pdfjs/pdf.worker-entry.mjs' %}?v={{ asset_version }}" tabindex="0" aria-label="Plano PDF con botones configurables"></div>
+                        <p class="small text-muted mt-2">Pulse un botón para seleccionarlo y vuelva a pulsarlo para abrir su ficha.</p>
+                        <div id="pdfMarkerList" class="pdf-marker-list" aria-label="Botones de esta página"></div>
+                    </section>
+                    <section id="pdfSelectedMarker" class="card border-0 shadow-sm rounded-4 p-3 mb-3" hidden>
+                        <div class="marker-selection-heading">
+                            <span class="small text-primary fw-semibold">Botón seleccionado</span>
+                        </div>
+                        <h6 id="pdfSelectedMarkerName" class="fw-bold mt-1 pdf-selection-name"></h6>
+                        <p id="pdfSelectedWorkbookName" class="small text-muted pdf-selection-name"></p>
+                    </section>
+                </div>
+            </div>
+
+        </div>
+
+    </main>
+
+    <!-- ==============================================
+         MODAL: PLANOS GUARDADOS
+         ============================================== -->
+    <div class="modal fade" id="modalSavedPlans" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content rounded-4 border-0 shadow">
+                <div class="modal-header border-0 pb-0">
+                    <h6 class="modal-title fw-bold text-dark">
+                        <i class="bi bi-folder2-open text-primary me-1"></i> Planos Guardados
+                    </h6>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="row g-2 mb-3">
+                        <div class="col-6">
+                            <label class="form-label small" for="savedDeviceFilter">Copia en este dispositivo</label>
+                            <select id="savedDeviceFilter" class="form-select form-select-sm">
+                                <option value="all">Todos</option><option value="local">Guardados en este dispositivo</option><option value="cloud">Sin copia en este dispositivo</option>
+                            </select>
+                        </div>
+                        <div class="col-6">
+                            <label class="form-label small" for="savedCloudOrder">Orden</label>
+                            <select id="savedCloudOrder" class="form-select form-select-sm">
+                                <option value="device">Guardados en el dispositivo primero</option><option value="newest">Fecha de nube reciente</option><option value="oldest">Fecha de nube antigua</option>
+                            </select>
+                        </div>
+                        <div class="col-6">
+                            <label class="form-label small" for="savedCloudDate">Fecha en la nube</label>
+                            <input type="date" id="savedCloudDate" class="form-control form-control-sm">
+                        </div>
+                        <div class="col-6 d-flex align-items-end">
+                            <button type="button" id="btnCloudProjects" class="btn btn-outline-primary btn-sm w-100">Actualizar lista</button>
+                        </div>
+                    </div>
+                    <p id="cloudProjectsStatus" class="small mb-2" role="status"></p>
+                    <div class="list-group gap-2 border-0" id="savedPlansContainer"></div>
+                    <p id="savedPlansFeedback" class="small text-danger mt-2 mb-0" role="alert"></p>
+                </div>
+                <div class="modal-footer border-0 pt-0">
+                    <button type="button" class="btn btn-secondary btn-sm w-100 rounded-3" data-bs-dismiss="modal">Cerrar</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="pdfMarkerDialog" class="pdf-dialog-overlay" role="dialog" aria-modal="true" aria-labelledby="pdfMarkerDialogTitle" hidden>
+        <div class="pdf-dialog">
+            <div class="d-flex justify-content-between align-items-center gap-2 mb-3">
+                <h5 id="pdfMarkerDialogTitle" class="fw-bold mb-0">Configurar botón</h5>
+                <button type="button" id="btnPdfCloseMarkerDialog" class="btn-close" aria-label="Cerrar configuración"></button>
+            </div>
+            <label for="pdfMarkerLabel" class="small fw-semibold mb-1">Nombre del botón</label>
+            <div class="input-group mb-3">
+                <input id="pdfMarkerLabel" class="form-control" maxlength="120" placeholder="Ej. Motor 01">
+                <button type="button" id="btnPdfSaveMarkerLabel" class="btn btn-outline-primary">Guardar nombre</button>
+            </div>
+            <div id="pdfMarkerCurrentWorkbook" class="small text-success mb-3"></div>
+            <label for="pdfWorkbookLibrary" class="small fw-semibold mb-1">Importar pieza guardada</label>
+            <select id="pdfWorkbookLibrary" class="form-select mb-2"><option value="">Cargando biblioteca…</option></select>
+            <button type="button" id="btnPdfAssignLibrary" class="btn btn-outline-success w-100 mb-2">Vincular pieza guardada</button>
+            <button type="button" id="btnPdfAssignDevice" class="btn btn-excel w-100 justify-content-center mb-2"><i class="bi bi-folder2-open"></i> Elegir Excel del dispositivo</button>
+            <input type="file" id="pdfExcelFileInput" accept=".xlsx" hidden>
+            <p class="small text-muted">Las fichas se incluyen al guardar el plano y pueden reutilizarse en otros botones.</p>
+            <p id="pdfMarkerDialogStatus" class="small" role="status" aria-live="polite"></p>
+            <div class="d-flex flex-wrap gap-2 border-top pt-3">
+                <button type="button" id="btnPdfUnlinkWorkbook" class="btn btn-outline-secondary btn-sm">Restablecer ficha vacía</button>
+                <button type="button" id="btnPdfDeleteMarker" class="btn btn-outline-danger btn-sm">Eliminar botón</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Bootstrap 5.3 Bundle JS con Popper -->
+    <script src="{% static 'mobileApp/vendor/bootstrap.bundle.min.js' %}?v={{ asset_version }}" defer></script>
+
+    <script src="{% static 'mobileApp/mobile-runtime.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/app-confirm.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/app-state.js' %}?v={{ asset_version }}" defer></script>
+    {{ product_appearance|json_script:"productAppearance" }}
+    <script src="{% static 'mobileApp/company-appearance.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/pwa-offline.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/auth.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/pwa.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/dxf-viewer.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/workbook-fields.js' %}?v={{ asset_version }}" defer data-zip-url="{% static 'mobileApp/vendor/jszip.min.js' %}?v={{ asset_version }}"></script>
+    <script src="{% static 'mobileApp/plan-workflow.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/pdf-viewer.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/workbook-editor.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/pdf-workflow.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/plan-display.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/project-workflow.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/button-maintenance.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/button-details.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/plan-excel.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/sector-geometry.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/plan-sectors.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/piece-library.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/plan-versions.js' %}?v={{ asset_version }}" defer></script>
+</body>
+</html>

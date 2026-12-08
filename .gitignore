@@ -1,0 +1,12 @@
+.tools/
+.signing/
+.gradle/
+android/.gradle/
+android/local.properties
+android/app/build/
+__pycache__/
+*.pyc
+*.sqlite3
+*.dpapi
+dist/
+.private/

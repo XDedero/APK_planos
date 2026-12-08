@@ -1,0 +1,76 @@
+/* Connect Bootstrap controls and surfaces to the active company palette. */
+:root[data-company-themed] {
+    --bs-primary: var(--company-primary);
+    --bs-primary-rgb: var(--company-primary-rgb);
+    --bs-primary-text-emphasis: var(--company-ink);
+    --bs-primary-bg-subtle: var(--company-soft);
+    --bs-primary-border-subtle: var(--company-border);
+    --bs-link-color: var(--company-primary);
+    --bs-link-color-rgb: var(--company-primary-rgb);
+    --bs-link-hover-color: var(--company-hover);
+    --bs-link-hover-color-rgb: var(--company-hover-rgb);
+    --bs-focus-ring-color: rgba(var(--company-primary-rgb), .25);
+    --bs-body-color: var(--company-ink);
+    --bs-body-color-rgb: var(--company-ink-rgb, var(--company-hover-rgb));
+    --bs-body-bg: var(--company-surface);
+    --bs-emphasis-color: var(--company-ink);
+    --bs-emphasis-color-rgb: var(--bs-body-color-rgb);
+    --bs-secondary: var(--company-hover);
+    --bs-secondary-rgb: var(--company-hover-rgb);
+    --bs-secondary-color: var(--company-muted, var(--company-hover));
+    --bs-secondary-bg: var(--company-soft);
+    --bs-tertiary-bg: var(--company-surface);
+    --bs-dark-rgb: var(--bs-body-color-rgb);
+    --bs-border-color: var(--company-border);
+    accent-color: var(--company-primary);
+}
+
+:where([data-company-themed]) body { background-color: var(--company-background); }
+:where([data-company-themed]) :is(.btn-primary, .btn-secondary) {
+    --bs-btn-bg: var(--company-primary);
+    --bs-btn-border-color: var(--company-primary);
+    --bs-btn-hover-bg: var(--company-hover);
+    --bs-btn-hover-border-color: var(--company-hover);
+    --bs-btn-active-bg: var(--company-pressed);
+    --bs-btn-active-border-color: var(--company-pressed);
+    --bs-btn-disabled-bg: var(--company-primary);
+    --bs-btn-disabled-border-color: var(--company-primary);
+    --bs-btn-focus-shadow-rgb: var(--company-primary-rgb);
+}
+
+:where([data-company-themed]) :is(.btn-outline-primary, .btn-outline-secondary) {
+    --bs-btn-color: var(--company-primary);
+    --bs-btn-border-color: var(--company-border);
+    --bs-btn-hover-bg: var(--company-primary);
+    --bs-btn-hover-border-color: var(--company-primary);
+    --bs-btn-active-bg: var(--company-pressed);
+    --bs-btn-active-border-color: var(--company-pressed);
+    --bs-btn-disabled-color: var(--company-primary);
+    --bs-btn-disabled-border-color: var(--company-border);
+    --bs-btn-focus-shadow-rgb: var(--company-primary-rgb);
+}
+
+:where([data-company-themed]) .btn-link { --bs-btn-focus-shadow-rgb: var(--company-primary-rgb); }
+:where([data-company-themed]) :is(.form-control, .form-select, .form-check-input):focus {
+    border-color: var(--company-primary);
+    box-shadow: 0 0 0 .2rem var(--bs-focus-ring-color);
+}
+:where([data-company-themed]) .form-check-input:is(:checked, :indeterminate) {
+    background-color: var(--company-primary);
+    border-color: var(--company-primary);
+}
+:where([data-company-themed]) .dropdown-menu {
+    --bs-dropdown-link-hover-bg: var(--company-soft);
+    --bs-dropdown-link-active-bg: var(--company-primary);
+}
+:where([data-company-themed]) .list-group {
+    --bs-list-group-active-bg: var(--company-primary);
+    --bs-list-group-active-border-color: var(--company-primary);
+}
+:where([data-company-themed]) .progress { --bs-progress-bar-bg: var(--company-primary); }
+:where([data-company-themed]) .form-range::-webkit-slider-thumb { background-color: var(--company-primary); }
+:where([data-company-themed]) .form-range::-moz-range-thumb { background-color: var(--company-primary); }
+:where([data-company-themed]) .form-range:focus::-webkit-slider-thumb { box-shadow: 0 0 0 1px white, 0 0 0 .2rem var(--bs-focus-ring-color); }
+:where([data-company-themed]) .form-range:focus::-moz-range-thumb { box-shadow: 0 0 0 1px white, 0 0 0 .2rem var(--bs-focus-ring-color); }
+:where([data-company-themed]) .form-range:disabled::-webkit-slider-thumb { background-color: var(--bs-secondary-color); }
+:where([data-company-themed]) .form-range:disabled::-moz-range-thumb { background-color: var(--bs-secondary-color); }

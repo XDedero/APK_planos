@@ -1,0 +1,324 @@
+:root {
+    --app-bg: var(--company-pressed, #153e70);
+    --primary-accent: var(--company-primary, #2368a7);
+    --primary-hover: var(--company-hover, #174e83);
+    --autocad-red: var(--company-primary, #2368a7);
+    --excel-green: #107c41;
+    --app-body-bg: var(--company-soft, #edf5ff);
+    --text-dark: var(--company-ink, #173451);
+    --text-muted: #58718a;
+    --bs-primary: var(--company-primary, #2368a7);
+    --bs-primary-rgb: 35, 104, 167;
+    --bs-link-color: var(--company-primary, #1d5f9c);
+    --bs-link-hover-color: var(--company-hover, #174e83);
+}
+.app-identity-updating #appScreen { visibility: hidden; pointer-events: none; }
+
+* {
+    box-sizing: border-box;
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-tap-highlight-color: transparent;
+}
+
+html, body {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+    background: var(--app-body-bg);
+    color: var(--company-ink, #18344f);
+}
+
+/* Real application viewport, shared by browser and embedded WebView. */
+.app-shell {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100vh;
+    height: 100dvh;
+    min-height: 0;
+    overflow: hidden;
+}
+.app-screen {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior-y: contain;
+    background: var(--app-body-bg);
+}
+
+/* Vistas de la aplicación */
+.app-view {
+    display: none;
+    flex-direction: column;
+    min-height: 100%;
+    padding: 20px;
+    animation: fadeIn 0.25s ease-in-out;
+}
+.app-view.active {
+    display: flex;
+}
+
+@keyframes fadeIn {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+/* Estilos Login */
+.login-hero {
+    text-align: center;
+    margin-top: 8px;
+    margin-bottom: 18px;
+}
+.registration-name-fields { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; }
+.registration-name-fields > div { min-width: 0; }
+#registrationPanel[hidden], #loginForm[hidden] { display: none !important; }
+#registrationStatus { padding: .75rem; border-radius: 10px; }
+#registrationStatus.text-success { background: #e2f4e9; }
+#registrationStatus.text-danger { background: #fce9ec; }
+@media (max-width: 360px) { .registration-name-fields { grid-template-columns: 1fr; gap: 0; } }
+.brand-badge {
+    width: 60px;
+    height: 60px;
+    border-radius: 18px;
+    background: linear-gradient(135deg, var(--company-hover, #1e40af), var(--company-primary, #3b82f6));
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    font-size: 26px;
+    box-shadow: 0 10px 20px rgba(var(--company-primary-rgb, 37, 99, 235), 0.3);
+    margin-bottom: 10px;
+}
+.company-brand-badge { overflow: hidden; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+.company-logo-window { position: relative; display: block; flex: none; overflow: hidden; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+.company-logo-window > img { position: absolute; top: -9px; left: 50%; display: block; width: 100px; max-width: none; height: 100px; object-fit: contain; transform: translateX(-50%); }
+.company-logo-login { width: 60px; height: 60px; border: 0; border-radius: 0; box-shadow: none; }
+.company-logo-header { width: 42px; height: 42px; }
+.company-logo-header > img { top: -12px; }
+.company-logo-login > img { top: 3px; }
+.company-logo-welcome > img { top: 4px; }
+.company-logo-welcome { width: 66px; height: 58px; }
+
+.form-control {
+    border-radius: 12px;
+    border: 1.5px solid #e2e8f0;
+    background: #ffffff;
+    font-size: 0.9rem;
+    padding: 10px 14px;
+}
+.form-control:focus {
+    border-color: var(--company-primary, #3d80bb);
+    box-shadow: 0 0 0 4px rgba(var(--company-primary-rgb, 35, 104, 167), 0.13);
+}
+
+
+/* Botones personalizados */
+.btn-modern-primary {
+    background: linear-gradient(135deg, var(--company-hover, #174e83), var(--company-primary, #2878b7));
+    color: white;
+    font-weight: 600;
+    padding: 12px;
+    border-radius: 14px;
+    border: none;
+    box-shadow: 0 6px 18px rgba(var(--company-primary-rgb, 35, 104, 167), 0.25);
+    transition: all 0.2s;
+}
+.btn-modern-primary:hover, .btn-modern-primary:active {
+    background: linear-gradient(135deg, var(--company-pressed, #123e6b), var(--company-hover, #1c619d));
+    transform: translateY(-1px);
+    box-shadow: 0 8px 22px rgba(var(--company-primary-rgb, 23, 78, 131), 0.3);
+    color: white;
+}
+
+/* Header de la App */
+.app-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 18px;
+    background: linear-gradient(110deg, var(--company-header, #dbeafe) 0%, var(--company-soft, #edf5ff) 68%, var(--company-header, #e4f0fd) 100%);
+    border-bottom: 1px solid var(--company-border, #c9ddf3);
+    position: sticky;
+    top: 0;
+    z-index: 100;
+}
+
+.icon-btn {
+    width: 40px;
+    height: 40px;
+    border-radius: 12px;
+    border: 1px solid #e2e8f0;
+    background: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #334155;
+    transition: all 0.2s;
+}
+.icon-btn:hover, .icon-btn:focus {
+    background: #f1f5f9;
+    color: #0f172a;
+}
+
+/* Tarjeta de Importar Plano */
+.cad-card {
+    border: 2px dashed #cbd5e1;
+    border-radius: 20px;
+    padding: 24px 18px;
+    text-align: center;
+    background: #ffffff;
+    transition: all 0.25s ease;
+}
+.cad-card:hover {
+    border-color: var(--company-primary, #3b82f6);
+    background: #f8fafc;
+}
+
+.btn-cad {
+    background: linear-gradient(135deg, var(--company-hover, #174e83), var(--company-primary, #2878b7));
+    color: white;
+    border: none;
+    font-weight: 600;
+    border-radius: 14px;
+    padding: 13px 20px;
+    box-shadow: 0 6px 16px rgba(var(--company-primary-rgb, 35, 104, 167), 0.23);
+    transition: all 0.2s;
+}
+.btn-cad:hover {
+    background: linear-gradient(135deg, var(--company-pressed, #123e6b), var(--company-hover, #1c619d));
+    color: white;
+    transform: scale(1.02);
+}
+
+.btn-excel {
+    background: linear-gradient(135deg, var(--company-hover, #174e83), var(--company-primary, #2878b7));
+    color: white;
+    border: none;
+    font-weight: 600;
+    border-radius: 12px;
+    padding: 8px 14px;
+    font-size: 0.85rem;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    box-shadow: 0 4px 12px rgba(var(--company-primary-rgb, 35, 104, 167), 0.23);
+    transition: all 0.2s;
+}
+.btn-excel:hover {
+    background: linear-gradient(135deg, var(--company-pressed, #123e6b), var(--company-hover, #1c619d));
+    color: white;
+}
+
+/* Notificación de Error personalizada (clickeable para cerrar) */
+.custom-alert {
+    display: none;
+    border-radius: 14px;
+    padding: 12px 14px;
+    font-size: 0.86rem;
+    margin-bottom: 14px;
+    cursor: pointer;
+    user-select: none;
+    animation: fadeIn 0.2s ease;
+    transition: opacity 0.2s ease;
+}
+.custom-alert:hover {
+    opacity: 0.92;
+}
+
+/* Dropdown de usuario en la esquina */
+.user-menu-dropdown .dropdown-menu {
+    border-radius: 16px;
+    box-shadow: 0 14px 30px rgba(0,0,0,0.15);
+    border: 1px solid #e2e8f0;
+    padding: 8px;
+    min-width: 220px;
+}
+.user-menu-dropdown .dropdown-item {
+    border-radius: 10px;
+    padding: 9px 12px;
+    font-weight: 500;
+    font-size: 0.88rem;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+}
+.user-menu-dropdown .dropdown-item:hover {
+    background-color: #f1f5f9;
+}
+
+/* Reloncabi blue interface palette. */
+.btn-primary, .btn-success {
+    --bs-btn-color: #fff;
+    --bs-btn-bg: var(--company-primary, #2368a7);
+    --bs-btn-border-color: var(--company-primary, #2368a7);
+    --bs-btn-hover-color: #fff;
+    --bs-btn-hover-bg: var(--company-hover, #174e83);
+    --bs-btn-hover-border-color: var(--company-hover, #174e83);
+    --bs-btn-active-color: #fff;
+    --bs-btn-active-bg: var(--company-pressed, #123e6b);
+    --bs-btn-active-border-color: var(--company-pressed, #123e6b);
+    --bs-btn-disabled-bg: var(--company-border, #7ea5c9);
+    --bs-btn-disabled-border-color: var(--company-border, #7ea5c9);
+    background-color: var(--company-primary, #2368a7);
+    border-color: var(--company-primary, #2368a7);
+}
+.btn-primary:hover, .btn-success:hover { background-color: var(--company-hover, #174e83); border-color: var(--company-hover, #174e83); }
+.btn-outline-primary, .btn-outline-success {
+    --bs-btn-color: var(--company-primary, #205f99);
+    --bs-btn-border-color: var(--company-border, #5790c2);
+    --bs-btn-hover-color: #fff;
+    --bs-btn-hover-bg: var(--company-primary, #2368a7);
+    --bs-btn-hover-border-color: var(--company-primary, #2368a7);
+    --bs-btn-active-color: #fff;
+    --bs-btn-active-bg: var(--company-hover, #174e83);
+    --bs-btn-active-border-color: var(--company-hover, #174e83);
+    color: var(--company-primary, #205f99);
+    border-color: var(--company-border, #5790c2);
+}
+.btn-outline-primary:hover, .btn-outline-success:hover { color: #fff; background: var(--company-primary, #2368a7); border-color: var(--company-primary, #2368a7); }
+
+.main-module-heading { display: inline-flex; align-items: center; justify-content: center; gap: 11px; color: var(--company-ink, #173c62); font-size: 1.05rem; font-weight: 750; letter-spacing: .005em; }
+.main-module-logo { display: inline-grid; width: 48px; height: 48px; flex: none; place-items: center; overflow: visible; border: 0; border-radius: 0; background: transparent; }
+.main-module-logo img { width: 40px; height: 40px; object-fit: contain; }
+
+.welcome-card {
+    position: relative;
+    display: flex;
+    min-height: 130px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px;
+    overflow: hidden;
+    padding: 19px 21px;
+    border: 1px solid rgba(255, 255, 255, .28);
+    border-radius: 21px;
+    background: linear-gradient(113deg, var(--company-hover, #183f79) 0%, var(--company-primary, #225ca0) 58%, var(--company-primary, #2879b8) 100%);
+    box-shadow: 0 9px 22px rgba(var(--company-primary-rgb, 27, 76, 130), .17);
+    color: #fff;
+    isolation: isolate;
+}
+.welcome-card::before, .welcome-card::after {
+    position: absolute;
+    z-index: -1;
+    right: -75px;
+    bottom: -112px;
+    width: 490px;
+    height: 168px;
+    border-radius: 52% 48% 0 0 / 70% 73% 0 0;
+    content: "";
+    pointer-events: none;
+}
+.welcome-card::before { background: rgba(173, 216, 255, .14); transform: rotate(-8deg); }
+.welcome-card::after { right: 16px; bottom: -137px; width: 530px; height: 176px; border: 1px solid rgba(231, 243, 255, .2); transform: rotate(7deg); }
+.welcome-copy { position: relative; z-index: 1; min-width: 0; max-width: 880px; }
+.welcome-session { display: inline-flex; margin-bottom: 7px; padding: 3px 9px; border: 1px solid rgba(255,255,255,.2); border-radius: 999px; background: rgba(255,255,255,.13); color: var(--company-surface, #e5f2ff); font-size: .68rem; font-weight: 700; letter-spacing: .035em; text-transform: uppercase; }
+.welcome-copy h5 { margin: 0 0 5px; color: #fff; font-size: clamp(1.06rem, 3.7vw, 1.4rem); font-weight: 750; line-height: 1.2; overflow-wrap: anywhere; }
+.welcome-copy p { margin: 0; color: var(--company-surface, #e1efff); font-size: .88rem; line-height: 1.45; }
+.welcome-card > .company-logo-window { position: relative; z-index: 1; }
+@media (max-width: 420px) {
+    .welcome-card { min-height: 118px; padding: 16px; gap: 12px; }
+    .company-logo-welcome { width: 58px; height: 54px; }
+    .welcome-copy p { font-size: .81rem; }
+}

@@ -1,0 +1,111 @@
+.pdf-plan-viewport {
+    position: relative;
+    width: 100%;
+    height: min(55vh, 480px);
+    min-height: 350px;
+    overflow: auto;
+    border-radius: 14px;
+    border: 1px solid #cbd5e1;
+    background: #334155;
+    touch-action: none;
+    overscroll-behavior: contain;
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: grab;
+    scrollbar-width: thin;
+}
+.pdf-plan-viewport:focus-visible { outline: 3px solid var(--company-primary, #2563eb); outline-offset: 2px; }
+.pdf-plan-viewport.dragging-pdf { cursor: grabbing; }
+.pdf-plan-viewport.placing-marker { cursor: crosshair; }
+.pdf-plan-content {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    width: max-content;
+    min-width: 100%;
+    min-height: 100%;
+    padding: 20px;
+    box-sizing: border-box;
+}
+.pdf-plan-page {
+    position: relative;
+    flex: none;
+    background: white;
+    box-shadow: 0 2px 18px #02061755;
+}
+.pdf-plan-canvas { display: block; position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 0; }
+.pdf-plan-detail { inset: auto; z-index: 1; }
+.pdf-plan-page[hidden], .pdf-plan-message[hidden] { display: none !important; }
+.pdf-plan-marker-layer { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+.pdf-plan-marker {
+    position: absolute;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: calc(var(--pin-diameter, 34px) * var(--button-scale, 1));
+    height: calc(var(--pin-diameter, 34px) * var(--button-scale, 1));
+    padding: 0;
+    border-radius: 50%;
+    border: 2px solid #ffffff;
+    box-shadow: 0 2px 8px #0f172a66;
+    background: #fbbf24;
+    color: #111827;
+    font-size: calc(var(--pin-font, 13px) * var(--button-scale, 1));
+    line-height: 1;
+    font-weight: 800;
+    transform: translate(-50%, -50%);
+    pointer-events: auto;
+    cursor: pointer;
+    touch-action: none;
+    z-index: 2;
+}
+.pdf-plan-marker.has-workbook { background: #4ade80; }
+.pdf-plan-marker.selected { background: var(--company-border, #60a5fa); outline: 3px solid var(--company-hover, #1d4ed8); z-index: 3; }
+.pdf-plan-marker:focus-visible { outline: 4px solid var(--company-hover, #1d4ed8); z-index: 4; }
+.moving-markers .pdf-plan-marker { cursor: move; border-style: dashed; }
+.pdf-marker-coverage-area {
+    position: absolute;
+    border-radius: 50%;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+    z-index: 1;
+    border: 2px dashed rgba(var(--company-primary-rgb, 37, 99, 235), 0.7);
+    background: rgba(var(--company-primary-rgb, 59, 130, 246), 0.22);
+    box-sizing: border-box;
+    transition: width 0.05s ease, height 0.05s ease, border-color 0.2s ease;
+}
+.pdf-marker-coverage-area.selected {
+    border: 2.5px solid var(--company-primary, #2563eb);
+    background: rgba(var(--company-primary-rgb, 37, 99, 235), 0.32);
+    box-shadow: 0 0 12px rgba(var(--company-primary-rgb, 37, 99, 235), 0.4);
+}
+.pdf-plan-message {
+    position: absolute;
+    inset: 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    color: white;
+    text-align: center;
+    font-size: 0.85rem;
+    pointer-events: none;
+    background: #334155dd;
+    border-radius: 12px;
+    z-index: 5;
+}
+.pdf-plan-marker.plan-pin-pending { border-style: dashed; }
+@media (max-width: 600px), (max-width: 950px) and (pointer: coarse) {
+    .pdf-plan-marker { --pin-diameter: 23px; --pin-font: 11px; }
+    .pdf-plan-marker:not(.plan-pin-pending)::before {
+        content: '';
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        width: max(100%, 26px);
+        height: max(100%, 26px);
+        border-radius: 50%;
+        transform: translate(-50%, -50%);
+    }
+}

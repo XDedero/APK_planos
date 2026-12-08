@@ -1,0 +1,192 @@
+.workbook-editor-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 2200;
+    background: rgba(15, 23, 42, .52);
+    backdrop-filter: blur(3px);
+}
+.workbook-editor-panel {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: min(1180px, calc(100vw - 32px));
+    height: min(820px, calc(100dvh - 40px));
+    max-width: 100vw;
+    max-height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--company-surface, #fff);
+    border: 1px solid var(--company-border, #d5e2db);
+    border-radius: 18px;
+    box-shadow: 0 28px 90px #0005;
+    color: var(--company-ink, #172b24);
+}
+.workbook-editor-panel button, .workbook-editor-panel input, .workbook-editor-panel select {
+    font: inherit;
+}
+.wbe-titlebar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 16px;
+    background: var(--company-hover, #126b44);
+    color: #fff;
+    cursor: move;
+    touch-action: none;
+    flex-shrink: 0;
+}
+.wbe-titlebar h2 { font-size: 1rem; font-weight: 750; margin: 0; }
+.wbe-titlebar .wbe-filename { font-size: .76rem; opacity: .85; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.wbe-title-copy { min-width: 0; flex: 1; }
+.wbe-close {
+    display: inline-grid;
+    place-items: center;
+    width: 38px;
+    height: 38px;
+    flex-shrink: 0;
+    border: 1px solid #ffffff50;
+    border-radius: 9px;
+    color: #fff;
+    background: #ffffff15;
+    font-size: 1.5rem !important;
+    line-height: 1;
+}
+.wbe-toolbar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding: 10px 12px; background: var(--company-soft, #f4f8f5); border-bottom: 1px solid var(--company-border, #dce6df); flex-shrink: 0; }
+.wbe-toolbar button, .wbe-address-form button {
+    border: 1px solid var(--company-border, #cbdacf);
+    border-radius: 8px;
+    min-height: 35px;
+    padding: 5px 10px;
+    background: #fff;
+    color: var(--company-ink, #204936);
+    font-size: .78rem;
+    font-weight: 600;
+}
+.wbe-toolbar .wbe-save { background: var(--company-primary, #137b4b); color: #fff; border-color: var(--company-primary, #137b4b); }
+.wbe-toolbar button:disabled, .wbe-formula-input:disabled { opacity: .5; cursor: wait; }
+.wbe-toolbar button:hover:not(:disabled), .wbe-address-form button:hover { filter: brightness(.96); }
+.wbe-sheet-select { min-width: 110px; max-width: 210px; margin-right: auto; font-size: .8rem !important; border: 1px solid var(--company-border, #cbdacf); border-radius: 8px; padding: 7px; color: var(--company-ink, #204936); background: var(--company-surface, white); }
+.wbe-formula-row { display: flex; align-items: stretch; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--company-border, #dce6df); flex-shrink: 0; }
+.wbe-address-form { display: flex; gap: 4px; flex-shrink: 0; }
+.wbe-address-input { width: 83px; border: 1px solid var(--company-border, #cbdacf); border-radius: 7px; padding: 6px 7px; font-size: .8rem !important; text-transform: uppercase; }
+.wbe-address-form button { padding: 4px 8px; }
+.wbe-formula-label { align-self: center; font-style: italic; font-family: Georgia, serif; color: var(--company-ink, #4c6e5c); font-size: 1rem; }
+.wbe-formula-input { flex: 1; min-width: 0; border: 1px solid var(--company-border, #cbdacf); border-radius: 7px; padding: 6px 8px; font-family: Consolas, monospace !important; font-size: .8rem !important; }
+.wbe-status {
+    min-height: 30px;
+    padding: 5px 12px;
+    font-size: .74rem;
+    background: var(--company-surface, #fbfdfb);
+    color: var(--company-ink, #4a6556);
+    border-bottom: 1px solid var(--company-border, #e1e9e3);
+    flex-shrink: 0;
+}
+.wbe-status.is-error { color: #a12626; background: #fff3f3; }
+.wbe-status.is-success { color: #116b3f; background: #f0fbf4; }
+.wbe-grid-viewport {
+    flex: 1;
+    min-height: 110px;
+    position: relative;
+    overflow: auto;
+    overscroll-behavior: contain;
+    touch-action: pan-x pan-y;
+    background: #fff;
+    scrollbar-gutter: stable;
+    outline: none;
+}
+.wbe-grid-viewport:focus-visible { box-shadow: inset 0 0 0 2px var(--company-primary, #2e9869); }
+.wbe-grid-canvas { position: relative; min-width: 0; min-height: 0; }
+.wbe-zoom-select { border: 1px solid var(--company-border, #cbdacf); border-radius: 8px; padding: 5px; color: var(--company-ink, #204936); background: var(--company-surface, #fff); font-size: .78rem !important; }
+.is-form-view .wbe-headers-layer { display: none; }
+.is-form-view .wbe-grid-viewport { background: var(--company-surface, #eef0f2); }
+.is-form-view .wbe-grid-canvas { margin-inline: auto; background: white; overflow: hidden; }
+.is-form-view .wbe-cell { cursor: cell; }
+.wbe-data-layer, .wbe-headers-layer, .wbe-images-layer { position: absolute; inset: 0; pointer-events: none; }
+.wbe-borders-layer { position: absolute; left: 0; top: 0; z-index: 1; pointer-events: none; overflow: visible; }
+.wbe-images-layer { z-index: 3; }
+.wbe-sheet-image { position: absolute; object-fit: fill; pointer-events: none; user-select: none; }
+.wbe-cell {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    padding: 0 2px;
+    overflow: hidden;
+    white-space: nowrap;
+    border: 0;
+    border-right: 1px solid #e4eae6;
+    border-bottom: 1px solid #e4eae6;
+    box-sizing: border-box;
+    font-family: Calibri, Carlito, Arial, sans-serif;
+    font-size: 14.667px;
+    line-height: normal;
+    background: #fff;
+    color: #000;
+    pointer-events: auto;
+    cursor: text;
+    user-select: none;
+}
+.wbe-cell-text { display: block; flex: 0 0 auto; max-width: 100%; min-width: 0; white-space: inherit; overflow-wrap: inherit; }
+.wbe-cell.has-overflow { overflow: visible; z-index: 1; }
+.wbe-cell.has-overflow .wbe-cell-text { overflow: hidden; pointer-events: none; }
+.without-gridlines .wbe-cell { border-right: 0; border-bottom: 0; }
+.wbe-cell.is-number { text-align: right; }
+.wbe-cell.is-edited { outline: 1px dashed var(--company-primary, #148454); outline-offset: -2px; }
+.wbe-cell.is-selected { box-shadow: inset 0 0 0 2px var(--company-primary, #148454); z-index: 2; }
+.is-readonly .wbe-cell { cursor: cell; }
+.wbe-column-header, .wbe-row-header, .wbe-corner {
+    position: absolute;
+    background: var(--company-surface, #edf3ef);
+    border-right: 1px solid var(--company-border, #d5e1d9);
+    border-bottom: 1px solid var(--company-border, #d5e1d9);
+    text-align: center;
+    display: grid;
+    place-items: center;
+    font-size: 11px;
+    line-height: 1;
+    color: var(--company-ink, #44614f);
+    user-select: none;
+    box-sizing: border-box;
+    pointer-events: auto;
+    z-index: 4;
+}
+.wbe-column-header.is-selected, .wbe-row-header.is-selected { background: var(--company-soft, #d7ecdf); color: var(--company-hover, #0c633d); font-weight: 700; }
+.wbe-corner { z-index: 6; }
+.wbe-headers-layer { z-index: 5; }
+.wbe-cell-editor {
+    position: absolute;
+    z-index: 8;
+    border: 2px solid var(--company-primary, #137b4b);
+    padding: 3px 5px;
+    border-radius: 0;
+    margin: 0;
+    background: #fff;
+    color: var(--company-ink, #102f20);
+    box-shadow: 0 1px 6px #174c2925;
+    font-size: 12px !important;
+    outline: none;
+    box-sizing: border-box;
+}
+textarea.wbe-cell-editor { resize: none; }
+.wbe-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; padding: 7px 12px; border-top: 1px solid var(--company-border, #dce6df); font-size: .69rem; color: var(--company-ink, #54705e); flex-shrink: 0; }
+.wbe-calculation-notice { flex-basis: 100%; margin: 0; padding-top: 3px; line-height: 1.35; color: #6b561d; }
+.wbe-footer-copy { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wbe-pending { font-weight: 650; white-space: nowrap; color: #146940; }
+.wbe-titlebar button:focus-visible, .workbook-editor-panel input:focus-visible, .workbook-editor-panel select:focus-visible, .wbe-toolbar button:focus-visible { outline: 3px solid var(--company-primary, #73c899); outline-offset: 1px; }
+@media (max-width: 600px) {
+    .workbook-editor-panel { width: calc(100vw - 8px); height: calc(100dvh - 12px); border-radius: 12px; }
+    .wbe-titlebar { padding: 9px 10px; cursor: default; }
+    .wbe-toolbar { padding: 7px 8px; gap: 5px; }
+    .wbe-toolbar button { padding: 5px 8px; font-size: .72rem; }
+    .wbe-sheet-select { max-width: 130px; min-width: 90px; }
+    .wbe-formula-row { padding: 6px 8px; gap: 4px; }
+    .wbe-address-input { width: 66px; }
+    .wbe-address-form button { padding: 4px 6px; }
+    .wbe-formula-label { display: none; }
+    .wbe-status { padding: 5px 8px; font-size: .69rem; }
+    .wbe-footer { padding: 6px 8px; }
+    .wbe-footer-copy { max-width: 65%; }
+    .wbe-cell-editor, .wbe-formula-input { font-size: 16px !important; }
+}

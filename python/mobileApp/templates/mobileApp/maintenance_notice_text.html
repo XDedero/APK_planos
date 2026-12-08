@@ -1,0 +1,29 @@
+{% if heading %}{% if report %}Mantención realizada{% elif item.kind == 'general' %}{{ item.title }}{% elif item.button_deleted %}Botón borrado{% else %}{{ item.get_kind_display }}{% endif %}{% else %}
+  {% if report %}
+    <p class="fw-semibold mb-1">{{ report.title }}</p>
+    <p class="small mb-2"><strong>{{ report.responsible_name }}</strong> · {{ report.button_name }} · Plano {{ report.plan_name }} · {{ report.created_at|date:'d-m-Y' }}</p>
+    {% if report.description %}<p style="white-space: pre-wrap">{{ report.description }}</p>{% endif %}
+  {% elif item.kind == 'general' %}
+    {% if item.sender_name and not notification %}<p class="small mb-2">De <strong>{{ item.sender_name }}</strong></p>{% endif %}
+    <p class="mb-0" style="white-space: pre-wrap">{{ item.message }}</p>
+  {% elif item.button_deleted or item.kind == 'confirmed' %}
+    <p class="small mb-2"><strong>{{ item.button_name }}</strong> · Plano {{ item.plan_name }}</p>
+    {% if item.button_deleted %}
+      {% if item.title %}<p class="fw-semibold mb-1">{{ item.title }}</p>{% endif %}
+      {% if item.description %}<p class="mb-2" style="white-space: pre-wrap">{{ item.description }}</p>{% endif %}
+      {% if item.message %}<p class="mb-0" style="white-space: pre-wrap">{{ item.message }}</p>{% endif %}
+    {% else %}
+      {% if item.message %}<p class="mb-2">{{ item.message }}</p>{% endif %}
+      {% if item.latest %}
+        <p class="fw-semibold mb-1">{{ item.latest.title }} · {{ item.latest.performed_on|date:'d-m-Y' }}</p>
+        {% if item.latest.description %}<p class="mb-0" style="white-space: pre-wrap">{{ item.latest.description }}</p>{% endif %}
+      {% endif %}
+    {% endif %}
+  {% elif item.kind == 'reply' %}
+    <p class="small mb-2">De <strong>{{ item.sender_name }}</strong> · <strong>{{ item.button_name }}</strong> · Plano <strong>{{ item.plan_name }}</strong> · Vencimiento <strong>{{ item.due_date|date:'d-m-Y' }}</strong></p>
+    <p class="mb-0" style="white-space: pre-wrap">{{ item.message }}</p>
+  {% else %}
+    <p class="mb-2">{% if item.kind == 'retry' %}El administrador rechazó el reporte de{% elif item.kind == 'reminder' %}Se acerca la fecha de mantención de{% else %}No se ha registrado la mantención de{% endif %} <strong>{{ item.button_name }}</strong>{% if item.category_name %} ({{ item.category_name }}){% endif %} en el plano <strong>{{ item.plan_name }}</strong>.</p>
+    <p class="small mb-2">Fecha de vencimiento <strong>{{ item.due_date|date:'d-m-Y' }}</strong> · Usuario responsable <strong>{{ item.responsible_name }}</strong></p>
+  {% endif %}
+{% endif %}

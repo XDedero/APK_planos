@@ -23,7 +23,12 @@
     let pending = null;
     const key = plan => `plan.version.${appState.user?.id}.${plan.kind}.${plan.cloud_key || plan.id}`;
     function remembered(plan) { try { return localStorage.getItem(key(plan)); } catch (_) { return null; } }
-    function remember(plan) { try { if (plan.project_version) localStorage.setItem(key(plan), plan.project_version); localStorage.removeItem(key(plan) + '.stale'); } catch (_) {} }
+    function remember(plan) {
+        try {
+            if (plan.project_version) localStorage.setItem(key(plan), plan.project_version);
+            localStorage.removeItem(key(plan) + '.stale');
+        } catch (_) {}
+    }
     async function request(url, post = false) {
         const response = await fetch(url, {credentials: 'same-origin', cache: 'no-store', ...(post ? {method: 'POST', headers: {'X-CSRFToken': csrfToken()}} : {})});
         const data = await response.json().catch(() => ({}));
@@ -40,13 +45,23 @@
         if(window.relOffline?.offline) return plan;
         if (!plan.version_url) return plan;
         const user = appState.user?.id;
-        const known = remembered(plan) || plan.project_version || '';
+        const current = plan.project_version || '';
+        const cached = remembered(plan) || '';
+        const known = current || cached;
         const url = new URL(plan.version_url, location.href); url.searchParams.set('version', known);
         const result = await request(url);
         if (appState.user?.id !== user) return null;
+        const staleKey = key(plan) + '.stale';
+        const staleClearedByNewVersion = Boolean(current && cached && current !== cached && current === result.latest_version);
+        if (!result.remote && current && result.latest_version && current === result.latest_version) {
+            let hadCachedStale = false;
+            try { hadCachedStale = Boolean(localStorage.getItem(staleKey)); } catch (_) {}
+            if (result.verified || staleClearedByNewVersion || !hadCachedStale) result.stale = false;
+        }
         try {
-            if (!result.verified && localStorage.getItem(key(plan) + '.stale')) result.stale = true;
-            if (result.stale) localStorage.setItem(key(plan) + '.stale', '1');
+            if (!result.verified && !staleClearedByNewVersion && localStorage.getItem(staleKey)) result.stale = true;
+            if (result.stale) localStorage.setItem(staleKey, '1');
+            else if (result.verified || staleClearedByNewVersion) localStorage.removeItem(staleKey);
         } catch (_) {}
         if (!result.stale) { remember(plan); return plan; }
         if (pending) finish(null);

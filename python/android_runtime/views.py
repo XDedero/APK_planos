@@ -591,7 +591,7 @@ def delete_local_plan(request,plan_id,kind='pdf'):
 def project_version(request,kind,plan_id):
     from mobileApp.project_views import get_plan
     from mobileApp.models import SavedProject
-    from .models import RemoteReference
+    from .models import PendingOperation,RemoteReference
     from .cloud import request as remote
     plan=get_plan(kind,plan_id)
     if plan.draft_of_id:plan=plan.draft_of
@@ -599,13 +599,15 @@ def project_version(request,kind,plan_id):
     current=saved.saved_at.isoformat() if saved else ''
     result={'stale':bool(request.GET.get('version') and current and request.GET['version']!=current),
             'remote':False,'latest_version':current,'refresh_url':reverse('refresh_project',args=[kind,plan.pk]),'verified':True}
+    has_pending=PendingOperation.objects.filter(entity=plan.cloud_key).exclude(state__in=['done','conflict']).exists()
     if kind=='pdf' and plan.cloud_origin:
         try:
             item=remote('/projects/'+plan.cloud_origin)
             cache_project_grant(item, request.user, plan)
-            previous=RemoteReference.objects.filter(pk=plan.cloud_key).first()
-            result['remote']=bool(previous and previous.revision not in (item['revision'],item.get('legacy_revision')))
-            result['stale']=result['stale'] or result['remote']
+            if not has_pending:
+                previous=RemoteReference.objects.filter(pk=plan.cloud_key).first()
+                result['remote']=bool(previous and previous.revision not in (item['revision'],item.get('legacy_revision')))
+                result['stale']=result['stale'] or result['remote']
         except CloudError as exc:
             result.update(verified=False,warning=str(exc))
     return JsonResponse(result)
@@ -614,9 +616,26 @@ def project_version(request,kind,plan_id):
 @api_permissions()
 def refresh_project(request,kind,plan_id):
     from mobileApp.project_views import get_plan
+    from .models import PendingOperation,RemoteReference
+    from .cloud import request as remote
     plan=get_plan(kind,plan_id)
     if plan.draft_of_id:plan=plan.draft_of
-    if kind=='pdf' and plan.cloud_origin:return open_project(request,plan.cloud_origin)
+    if kind=='pdf' and plan.cloud_origin:
+        if PendingOperation.objects.filter(entity=plan.cloud_key).exclude(state='done').exists():
+            plan_already_current=True
+        else:
+            previous=RemoteReference.objects.filter(pk=plan.cloud_key).first()
+            if previous:
+                try:
+                    item=remote('/projects/'+plan.cloud_origin)
+                    cache_project_grant(item, request.user, plan)
+                    plan_already_current=previous.revision in (item['revision'],item.get('legacy_revision'))
+                except CloudError as exc:
+                    return error(exc)
+            else:
+                plan_already_current=False
+        if not plan_already_current:
+            return open_project(request,plan.cloud_origin)
     from mobileApp.pdf_views import pdf_data
     from mobileApp.views import plan_data
     from mobileApp.authorization import capabilities

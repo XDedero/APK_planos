@@ -166,6 +166,36 @@ with disposable_device() as temporary:
             call(read['markers_url'],{'page':1,'x':.5,'y':.5},expected=403)
             call(read['sectors_url'],{'sectors':[]},expected=403)
             assert call(read['workbook']['metadata_url'])['sheets']
+        # Reopening after a local save never marks pending or matched revisions stale, while real remote updates refresh.
+        activate()
+        from urllib.parse import quote
+        from android_runtime.models import RemoteReference
+        PdfPlan.objects.filter(pk=opened['id']).update(cloud_origin='test-cloud-pdf', cloud_key=key)
+        saved_at = call(opened['save_project_url'], {})['saved_at']
+        PendingOperation.objects.filter(entity=key).update(state='pending')
+        transfers_before = len(transfers)
+        item['revision'] = 'r2-pending-upload'
+        pending_version = call(f"{opened['version_url']}?version={quote(saved_at, safe='')}")
+        assert not pending_version['remote'] and not pending_version['stale'], pending_version
+        refreshed_pending = call(opened['refresh_url'], {})
+        assert len(transfers) == transfers_before and refreshed_pending['plan']['id'] == opened['id']
+
+        PendingOperation.objects.filter(entity=key).update(state='done')
+        RemoteReference.objects.update_or_create(pk=key, defaults={'revision': 'r2-matched', 'metadata': item})
+        item['revision'] = 'r2-matched'
+        matched_version = call(f"{opened['version_url']}?version={quote(saved_at, safe='')}")
+        assert not matched_version['remote'] and not matched_version['stale'], matched_version
+        refreshed_matched = call(opened['refresh_url'], {})
+        assert len(transfers) == transfers_before and refreshed_matched['plan']['id'] == opened['id']
+
+        item['revision'] = 'r3-changed'
+        changed_version = call(f"{opened['version_url']}?version={quote(saved_at, safe='')}")
+        assert changed_version['remote'] and changed_version['stale'], changed_version
+        refreshed_changed = call(opened['refresh_url'], {})
+        assert len(transfers) > transfers_before and refreshed_changed['plan']['cloud_origin'] == 'test-cloud-pdf', (
+            len(transfers), transfers_before, refreshed_changed['plan']['id'], refreshed_changed['plan'].get('cloud_origin')
+        )
     print('PASS: PWA envelope and exact XLSX bytes; buttons, descriptions, categories, sectors and sheet links preserved.')
     print('PASS: mismatched PDF/project/XLSX rejected; legacy metadata restored; repeated opening reuses device cache.')
     print('PASS: viewer and unassigned worker can read, cannot change buttons or sectors; no cloud writes queued.')
+    print('PASS: project_version and refresh_project avoid false stale warnings and redundant cloud downloads.')

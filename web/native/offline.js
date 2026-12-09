@@ -21,7 +21,7 @@
     keepPlan:async()=>{},
     downloadedPlans:async()=>{const r=await fetch('/api/native/copies/');return (await r.json()).plans;},
     clearDownloadedPlan:async copy=>{const r=await fetch(copy.clear_url,{method:'POST'});if(!r.ok)throw new Error((await r.json()).error);},
-    sync:async()=>{busy=true;try{return await window.planosNative.bridge('sync');}finally{busy=false;refresh();}},
+    sync:async()=>{busy=true;try{return await window.planosNative.bridge('sync');}finally{busy=false;refresh();refreshMenuNotice();}},
     exportDrafts:async()=>JSON.stringify(await state(),null,2),
     discard:async()=>{throw new Error('Los documentos locales se conservan. Retira una copia desde el listado de planos.');},
     canLogout:async()=>{const s=await state();if(s.count){window.relPWA.open();window.relPWA.message('Hay cambios pendientes. Sincroniza antes de cerrar sesión.');return false;}return true;},
@@ -115,10 +115,82 @@
     return item;
   }
 
+  function ensureMenuNotice() {
+    let notice = document.getElementById('mainMenuCloudNotice');
+    if (notice) return notice;
+    const container = document.querySelector('#viewMainMenu > .p-3');
+    if (!container) return null;
+    notice = document.createElement('div');
+    notice.id = 'mainMenuCloudNotice';
+    notice.className = 'cloud-pending-notice mb-3';
+    notice.setAttribute('role', 'status');
+    notice.hidden = true;
+    const anchor = document.getElementById('appAuthError');
+    if (anchor) anchor.after(notice);
+    else container.prepend(notice);
+    return notice;
+  }
+
+  function renderMenuNotice(view) {
+    const notice = ensureMenuNotice();
+    if (!notice) return;
+    const rows = view?.rows || [];
+    const drafts = view?.drafts || [];
+    const conflicts = rows.filter(row => row.state === 'conflict');
+    const pendingUploads = rows.filter(row => row.kind === 'project' && row.state !== 'conflict');
+    const otherPending = rows.filter(row => row.kind !== 'project' && row.state !== 'conflict');
+    notice.classList.remove('is-conflict', 'is-pending');
+    notice.replaceChildren();
+    if (conflicts.length) {
+      notice.classList.add('is-conflict');
+      const name = conflicts[0].name || 'un plano';
+      const text = document.createElement('p');
+      text.className = 'mb-2 small fw-semibold';
+      text.textContent = `Conflicto con la nube: otro usuario guardó cambios en «${name}». Revisa los cambios pendientes para no perder el trabajo del otro usuario.`;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-danger btn-sm';
+      btn.textContent = 'Revisar cambios';
+      btn.onclick = () => open();
+      notice.append(text, btn);
+      notice.hidden = false;
+      return;
+    }
+    const total = pendingUploads.length + otherPending.length + drafts.length;
+    if (!total) {
+      notice.hidden = true;
+      return;
+    }
+    notice.classList.add('is-pending');
+    const text = document.createElement('p');
+    text.className = 'mb-2 small fw-semibold';
+    text.textContent = pendingUploads.length || otherPending.length
+      ? `Hay ${pendingUploads.length + otherPending.length} cambio(s) o plano(s) que no terminaron de subirse a la nube. Se subirán automáticamente cuando haya conexión.`
+      : `Tienes ${drafts.length} borrador(es) guardado(s) en este dispositivo sin subir a la nube.`;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-warning btn-sm';
+    btn.textContent = 'Ver pendientes';
+    btn.onclick = () => open();
+    notice.append(text, btn);
+    notice.hidden = false;
+  }
+
+  async function refreshMenuNotice() {
+    try {
+      const view = await state();
+      renderMenuNotice(view);
+    } catch (_) {
+      const notice = document.getElementById('mainMenuCloudNotice');
+      if (notice) notice.hidden = true;
+    }
+  }
+
   async function refresh() {
     if (!dialog.open) return;
     try {
       const view = await state();
+      renderMenuNotice(view);
       if (!dialog.open) return;
       const projects = new Map();
       for (const row of view.rows) {
@@ -129,8 +201,8 @@
         stateLabel = signature;
         const drafts = view.drafts.map(row => projectItem(row, 'Borrador guardado en este dispositivo'));
         const pending = [...projects.values()].map(row => projectItem(row, row.state === 'conflict' ?
-          row.error || 'La publicación requiere revisión' :
-          row.state === 'uploading' ? 'Publicación en curso' : 'Pendiente de publicar'));
+          `${row.error || 'Otro usuario aplicó cambios en la nube.'} Puedes exportar tu copia antes de descartar.` :
+          row.state === 'uploading' ? 'Publicación en curso' : 'Pendiente de subir a la nube'));
         $('nativeProjects').replaceChildren(...drafts, ...pending);
       }
       $('nativeConnection').textContent = navigator.onLine ?
@@ -142,16 +214,71 @@
     } catch (error) { message(error.message); }
   }
 
-  const updateBanners = ['#viewLogin', '#viewMainMenu > .p-3'].flatMap(selector => {
-    const section = document.querySelector(selector);
-    if (!section) return [];
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'btn btn-primary w-100 mb-3 d-none';
-    button.onclick = () => checkUpdate();
-    section.prepend(button);
-    return [button];
-  });
+  const versionCorners = (() => {
+    const createWidget = variant => {
+      const container = document.createElement('div');
+      container.className = `native-version-corner native-version-corner--${variant}`;
+      const versionTag = document.createElement('span');
+      versionTag.className = 'native-version-tag d-none';
+      versionTag.setAttribute('aria-label', 'Versión instalada');
+      const updateButton = document.createElement('button');
+      updateButton.type = 'button';
+      updateButton.className = 'btn btn-primary btn-sm native-version-update d-none';
+      updateButton.textContent = 'Actualizar';
+      updateButton.onclick = () => {
+        open();
+        installUpdate();
+      };
+      container.append(versionTag, updateButton);
+      return {container, versionTag, updateButton};
+    };
+
+    const widgets = [];
+    const loginView = document.querySelector('#viewLogin');
+    if (loginView) {
+      const widget = createWidget('login');
+      loginView.prepend(widget.container);
+      widgets.push(widget);
+    }
+    const menuHeader = document.querySelector('#viewMainMenu > .app-header');
+    if (menuHeader) {
+      const widget = createWidget('header');
+      const userMenu = menuHeader.querySelector('.user-menu-dropdown');
+      if (userMenu) menuHeader.insertBefore(widget.container, userMenu);
+      else menuHeader.append(widget.container);
+      widgets.push(widget);
+    }
+    return widgets;
+  })();
+
+  function renderVersion(version) {
+    if (!version) return;
+    const label = String(version).startsWith('v') ? String(version) : `v${version}`;
+    for (const {versionTag} of versionCorners) {
+      versionTag.textContent = label;
+      versionTag.classList.remove('d-none');
+    }
+  }
+
+  function renderUpdateAvailable(available, nextVersion) {
+    $('nativeUpdateInstall').classList.toggle('d-none', !available);
+    for (const {updateButton} of versionCorners) {
+      updateButton.classList.toggle('d-none', !available);
+      if (available) {
+        const hint = `Actualizar a Planos Local ${nextVersion}`;
+        updateButton.title = hint;
+        updateButton.setAttribute('aria-label', hint);
+      } else {
+        updateButton.removeAttribute('title');
+        updateButton.removeAttribute('aria-label');
+      }
+    }
+  }
+
+  function setInstalling(active) {
+    $('nativeUpdateInstall').disabled = active;
+    for (const {updateButton} of versionCorners) updateButton.disabled = active;
+  }
 
   async function checkRelease(report = false, force = false) {
     if (!checkFlight) {
@@ -164,11 +291,9 @@
     }
     try {
       const update = await checkFlight;
-      $('nativeUpdateInstall').classList.toggle('d-none', !update.available);
-      for (const button of updateBanners) {
-        button.classList.toggle('d-none', !update.available);
-        if (update.available) button.textContent = `Actualizar a Planos Local ${update.version}`;
-      }
+      if (update.currentVersion) renderVersion(update.currentVersion);
+      else if (!update.available && update.version) renderVersion(update.version);
+      renderUpdateAvailable(Boolean(update.available), update.version);
       if (report) message(update.available ? `Planos Local ${update.version} está disponible.` :
         `No hay un APK más reciente publicado. Versión instalada ${update.version}.`);
     } catch (error) {
@@ -193,7 +318,7 @@
       return;
     }
     installing = true;
-    $('nativeUpdateInstall').disabled = true;
+    setInstalling(true);
     message('Descargando la actualización. Mantén la app abierta.');
     try {
       const result = await window.planosNative.bridge('install-update');
@@ -202,7 +327,7 @@
     } catch (error) { message(error.message); }
     finally {
       installing = false;
-      $('nativeUpdateInstall').disabled = false;
+      setInstalling(false);
     }
   }
 
@@ -217,17 +342,21 @@
     menu.hidden = false;
     menu.querySelector('button').onclick = open;
   }
+  window.planosNative.bridge('app-version').then(info => {
+    if (info?.version) renderVersion(info.version);
+  }).catch(() => {});
   window.addEventListener('load', () => {
     const url = new URL(location.href);
     if (url.searchParams.get('actualizar') === '1') {
       url.searchParams.delete('actualizar');
       history.replaceState(null, '', url);
       checkUpdate();
-    } else if (updateBanners.length) checkRelease();
+    } else if (versionCorners.length) checkRelease();
+    refreshMenuNotice();
   }, {once: true});
-  window.addEventListener('planos-update-resume', () => { if (updateBanners.length) checkRelease(); });
-  if (updateBanners.length) setInterval(() => { if (!document.hidden) checkRelease(); }, 5 * 60 * 1000);
-  window.addEventListener('rel-offline-change', refresh);
-  window.addEventListener('offline', refresh);
+  window.addEventListener('planos-update-resume', () => { if (versionCorners.length) checkRelease(); refreshMenuNotice(); });
+  if (versionCorners.length) setInterval(() => { if (!document.hidden) checkRelease(); }, 5 * 60 * 1000);
+  window.addEventListener('rel-offline-change', () => { refresh(); refreshMenuNotice(); });
+  window.addEventListener('offline', () => { refresh(); refreshMenuNotice(); });
   window.addEventListener('online', () => window.relOffline.sync().catch(() => {}));
 })();

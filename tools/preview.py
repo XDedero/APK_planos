@@ -1,9 +1,12 @@
 """Loopback development harness. The APK itself does not run an HTTP server."""
-import json,sys,secrets,mimetypes,threading
+import json,re,sys,secrets,mimetypes,threading
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from urllib.parse import urlsplit
 ROOT=Path(__file__).resolve().parents[1]
+_gradle_text=(ROOT/'android/app/build.gradle.kts').read_text(encoding='utf-8')
+_version_match=re.search(r'planosVersionName"\)\.getOrElse\("([^"]+)"\)',_gradle_text)
+PREVIEW_VERSION=_version_match.group(1) if _version_match else '0.2.8'
 sys.path.insert(0,str(ROOT/'python'))
 from android_runtime import engine
 engine.initialize(str(ROOT/'.private/preview'),(ROOT/'web/app-config.json').read_text())
@@ -43,6 +46,8 @@ class Handler(BaseHTTPRequestHandler):
                 result['result']=json.loads(engine.dispatch(json.dumps(request)))
             elif data['type']=='upload':result['result']=engine.upload_chunk(data['file'],data['data'],data.get('last',False),data.get('expectedUser',''))
             elif data['type']=='sync':result['result']=json.loads(engine.sync())
+            elif data['type']=='app-version':result['result']={'version':PREVIEW_VERSION}
+            elif data['type']=='check-update':result['result']={'version':PREVIEW_VERSION,'currentVersion':PREVIEW_VERSION,'available':False}
             else:result['error']='La exportación nativa se prueba dentro de Android.'
         except Exception:result['error']='No se pudo completar la operación de prueba.'
         self.respond(200,json.dumps(result).encode(),{'Content-Type':'application/json'})

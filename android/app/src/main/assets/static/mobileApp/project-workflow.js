@@ -235,6 +235,27 @@
     }
     function dirty() { if (active) { active.plan._projectDirty = true; status('Cambios pendientes'); update(); } }
 
+    let offlineSaveDialog = null, offlineSaveTimer = null;
+    function showOfflineSaveNotice(planName) {
+        if (!offlineSaveDialog) {
+            offlineSaveDialog = document.createElement('dialog');
+            offlineSaveDialog.id = 'offlineSaveNotice';
+            offlineSaveDialog.className = 'offline-save-modal';
+            offlineSaveDialog.innerHTML = `
+              <h3 class="h6 mb-2">Guardado en este dispositivo</h3>
+              <p class="small mb-3" data-offline-save-text></p>
+              <button type="button" class="btn btn-primary btn-sm w-100" data-offline-save-close>Entendido</button>`;
+            offlineSaveDialog.querySelector('[data-offline-save-close]').onclick = () => offlineSaveDialog.close();
+            offlineSaveDialog.addEventListener('close', () => { clearTimeout(offlineSaveTimer); offlineSaveTimer = null; });
+            document.body.append(offlineSaveDialog);
+        }
+        offlineSaveDialog.querySelector('[data-offline-save-text]').textContent =
+            `Los cambios de «${planName || 'este plano'}» quedaron guardados localmente y se subirán automáticamente a la nube cuando haya conexión.`;
+        clearTimeout(offlineSaveTimer);
+        if (!offlineSaveDialog.open) offlineSaveDialog.showModal();
+        offlineSaveTimer = setTimeout(() => { if (offlineSaveDialog.open) offlineSaveDialog.close(); }, 5500);
+    }
+
     async function saveActive() {
         if (!active || isBusy() || !canSave()) return false;
         const current = active;
@@ -274,12 +295,21 @@
                 (data.published_plan ? Promise.resolve(data.published_plan) : request(current.plan.published_detail_url || current.plan.detail_url))
                     .then(plan => { if (appState.user?.id === user) keepOnDevice(plan); }).catch(() => {});
             }
+            window.dispatchEvent(new CustomEvent('rel-offline-change'));
+            if (!navigator.onLine) showOfflineSaveNotice(current.plan.name);
             if (active === current) status(data.saved.cloud_error || cloudMessages[data.saved.cloud_status] || cloudMessages.local, data.saved.cloud_status === 'error');
             return true;
         } catch (error) {
             current.plan._saveRequestError = error.message;
             status(error.message, true);
             if (window.workbookEditor?.visible) window.workbookEditor.setStatus(error.message, 'error');
+            if (error.status === 409) {
+                window.confirmAppAction?.(
+                    'Cambios en la nube',
+                    `${error.message} Tu copia local se conserva para no sobrescribir el trabajo del otro usuario.`,
+                    'Entendido'
+                ).catch(() => {});
+            }
             return false;
         } finally { saving = false; update(); }
     }
@@ -891,6 +921,12 @@
     window.addEventListener('focus', () => synchronize(true));
     window.addEventListener('pageshow', () => synchronize(true));
     window.addEventListener('online', () => synchronize(true));
+    window.addEventListener('beforeunload', event => {
+        if (saving || active?.plan._projectDirty) {
+            event.preventDefault();
+            event.returnValue = '';
+        }
+    });
     document.addEventListener('visibilitychange', () => { if (!document.hidden) synchronize(true); });
     setInterval(() => {
         const pending = ['pending', 'uploaded', 'partial'].includes(active?.plan.cloud_status);

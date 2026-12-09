@@ -114,12 +114,20 @@ class MainActivity: ComponentActivity() {
             val value = try { JSONObject(message.data ?: "") } catch (_: Exception) { return@addWebMessageListener }
             if (message.data!!.length > 2 * 1024 * 1024) return@addWebMessageListener
             val id = value.optString("id")
+            if (value.optString("type") == "app-version") {
+                val result = JSONObject().put("id", id)
+                    .put("result", JSONObject().put("version", BuildConfig.VERSION_NAME))
+                main.post { if (!isDestroyed) reply.postMessage(result.toString()) }
+                return@addWebMessageListener
+            }
             if (value.optString("type") == "check-update") {
                 updatesExecutor.execute {
                     val result = JSONObject().put("id", id)
                     try {
                         val release = AppUpdates.latest(value.optBoolean("force"))
-                        result.put("result", JSONObject().put("version", release?.version ?: BuildConfig.VERSION_NAME)
+                        result.put("result", JSONObject()
+                            .put("version", release?.version ?: BuildConfig.VERSION_NAME)
+                            .put("currentVersion", BuildConfig.VERSION_NAME)
                             .put("available", release != null))
                     } catch (_: Exception) {
                         result.put("error", "No se pudo buscar una actualización. Comprueba tu conexión y vuelve a intentar.")

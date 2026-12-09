@@ -37,7 +37,10 @@ jobs:
         run: |
           printf 'name=0.2.%s\ncode=%s\n' "$((GITHUB_RUN_NUMBER + 7))" "$((GITHUB_RUN_NUMBER + 10))" >> "$GITHUB_OUTPUT"
       - name: Preparar Android SDK
-        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+        run: |
+          if [[ ! -r "$ANDROID_HOME/platforms/android-36/android.jar" || ! -x "$ANDROID_HOME/build-tools/36.0.0/aapt" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+          fi
       - name: Compilar y comprobar el APK
         working-directory: android
         env:
@@ -78,7 +81,10 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.artifact }}
           path: unsigned
       - name: Preparar herramientas de firma
-        run: sdkmanager 'build-tools;36.0.0'
+        run: |
+          if [[ ! -x "$ANDROID_HOME/build-tools/36.0.0/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;36.0.0'
+          fi
       - name: Firmar y verificar el APK final
         shell: bash
         env:

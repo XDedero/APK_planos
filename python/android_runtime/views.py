@@ -175,10 +175,58 @@ def change_password(request):
     engine.activate(None)
     return JsonResponse({'url': '/', 'changed': True})
 
+def unpublished_plans(model, user):
+    from mobileApp.models import PdfPlan
+
+    plans = model.objects.filter(imported_by=user, draft_of__isnull=True, saved_project__isnull=True)
+    return plans.filter(cloud_origin='') if model is PdfPlan else plans
+
+
+@require_GET
 def state(request):
+    from mobileApp.authorization import can_access_plan
+    from mobileApp.models import PdfPlan, Plan
     from .models import PendingOperation
-    rows=list(PendingOperation.objects.publishable().exclude(state='done').values('id','entity','kind','state','error','attempts'))
-    return JsonResponse({'count':len(rows),'rows':rows,'syncing':any(row['state']=='uploading' for row in rows),'unavailable':False})
+
+    rows, drafts = [], []
+    if request.user.is_authenticated:
+        rows = list(PendingOperation.objects.publishable().exclude(state='done').values(
+            'id', 'entity', 'kind', 'state', 'error', 'attempts', 'payload'))
+        for row in rows:
+            payload = row.pop('payload')
+            if row['kind'] == 'project':
+                kind, plan_id = payload['kind'], payload['plan_id']
+                row.update(name=payload['name'], plan_kind=kind,
+                           detail_url=reverse('detail_pdf' if kind == 'pdf' else 'plan_detail', args=[plan_id]),
+                           export_url=reverse('download_saved_project', args=[payload['saved_id']]))
+        for kind, model in (('pdf', PdfPlan), ('dxf', Plan)):
+            for plan in unpublished_plans(model, request.user):
+                drafts.append({
+                    'kind': kind, 'name': plan.name, 'date': plan.imported_at.isoformat(),
+                    'detail_url': reverse('detail_pdf' if kind == 'pdf' else 'plan_detail', args=[plan.pk]),
+                    'export_url': (reverse('download_project', args=[kind, plan.pk])
+                                   if can_access_plan(request.user, plan, 'can_export') else None),
+                    'discard_url': reverse('discard_native_draft', args=[kind, plan.pk]),
+                })
+    drafts.sort(key=lambda row: row['date'], reverse=True)
+    return JsonResponse({'count': len(rows), 'rows': rows, 'drafts': drafts,
+                         'syncing': any(row['state'] == 'uploading' for row in rows), 'unavailable': False})
+
+
+@require_POST
+def discard_draft(request, kind, plan_id):
+    from django.http import Http404
+    from django.shortcuts import get_object_or_404
+    from mobileApp.project_service import plan_model
+    from mobileApp.project_views import clear_plan_files
+
+    if not request.user.is_authenticated:
+        return JsonResponse({'error': 'Inicia sesión para descartar el borrador.'}, status=401)
+    if kind not in ('pdf', 'dxf'):
+        raise Http404
+    plan = get_object_or_404(unpublished_plans(plan_model(kind), request.user), pk=plan_id)
+    clear_plan_files(kind, plan)
+    return JsonResponse({'deleted': True, 'plan_id': plan_id})
 
 
 @api_permissions()

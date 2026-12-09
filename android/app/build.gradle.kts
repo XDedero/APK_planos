@@ -4,7 +4,10 @@ plugins {
     id("org.jetbrains.kotlin.android")
     id("com.chaquo.python")
 }
-val machine = Properties().apply { rootProject.file("local.properties").inputStream().use { load(it) } }
+val machine = Properties().apply {
+    val localProperties = rootProject.file("local.properties")
+    if (localProperties.isFile) localProperties.inputStream().use { load(it) }
+}
 android {
     namespace = "cl.planos.local"
     buildFeatures { buildConfig = true }
@@ -13,8 +16,8 @@ android {
         applicationId = "cl.planos.local"
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        versionName = "0.2.6"
+        versionCode = providers.gradleProperty("planosVersionCode").map(String::toInt).getOrElse(11)
+        versionName = providers.gradleProperty("planosVersionName").getOrElse("0.2.8")
         ndk { abiFilters += if (project.hasProperty("emulator")) listOf("x86_64") else listOf("arm64-v8a") }
     }
     signingConfigs {
@@ -32,7 +35,7 @@ android {
         debug { applicationIdSuffix = ".debug"; versionNameSuffix = "-debug" }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("owner")
+            if (System.getenv("PLANOS_SIGNING_FILE") != null) signingConfig = signingConfigs.getByName("owner")
         }
     }
     sourceSets.getByName("main").assets.srcDir("../../web")
@@ -42,7 +45,8 @@ android {
 chaquopy {
     defaultConfig {
         version = "3.13"
-        buildPython(machine.getProperty("buildPython"))
+        val pythonCommand = providers.gradleProperty("planosBuildPython").orNull ?: machine.getProperty("buildPython")
+        if (pythonCommand != null) buildPython(pythonCommand)
         pip { install("-r", "../../python/requirements-android.txt") }
     }
     sourceSets.getByName("main") { srcDir("../../python") }

@@ -14,6 +14,7 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import androidx.webkit.*
 import org.json.JSONObject
 import java.io.*
@@ -22,6 +23,7 @@ import java.util.concurrent.Executors
 class MainActivity: ComponentActivity() {
     private lateinit var web: WebView
     private val executor = Executors.newSingleThreadExecutor()
+    private val updatesExecutor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private var exportFile: File? = null
@@ -32,9 +34,30 @@ class MainActivity: ComponentActivity() {
         notificationReply?.invoke(notificationState())
         notificationReply = null
     }
+    private var downloadInProgress = false
+    private var waitingForInstallPermission = false
+    private val installPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (!waitingForInstallPermission) return@registerForActivityResult
+        waitingForInstallPermission = false
+        if (!packageManager.canRequestPackageInstalls()) {
+            updateMessage("Activa «Permitir desde esta fuente» para instalar la actualización.")
+            return@registerForActivityResult
+        }
+        updatesExecutor.execute {
+            runCatching { AppUpdates.verify(this, AppUpdates.preparedApk(this)) }
+                .onSuccess {
+                    main.post {
+                        if (!isDestroyed) runCatching { openSystemInstaller() }
+                            .onFailure { updateMessage("Android no pudo abrir el instalador.") }
+                    }
+                }
+                .onFailure { main.post { updateMessage("Vuelve a pulsar Actualizar para preparar el APK.") } }
+        }
+    }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        waitingForInstallPermission = state?.getBoolean("awaiting-apk-install") ?: false
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (!::web.isInitialized) {
@@ -91,6 +114,24 @@ class MainActivity: ComponentActivity() {
             val value = try { JSONObject(message.data ?: "") } catch (_: Exception) { return@addWebMessageListener }
             if (message.data!!.length > 2 * 1024 * 1024) return@addWebMessageListener
             val id = value.optString("id")
+            if (value.optString("type") == "check-update") {
+                updatesExecutor.execute {
+                    val result = JSONObject().put("id", id)
+                    try {
+                        val release = AppUpdates.latest(value.optBoolean("force"))
+                        result.put("result", JSONObject().put("version", release?.version ?: BuildConfig.VERSION_NAME)
+                            .put("available", release != null))
+                    } catch (_: Exception) {
+                        result.put("error", "No se pudo buscar una actualización. Comprueba tu conexión y vuelve a intentar.")
+                    }
+                    main.post { if (!isDestroyed) reply.postMessage(result.toString()) }
+                }
+                return@addWebMessageListener
+            }
+            if (value.optString("type") == "install-update") {
+                requestApkUpdate(id, reply)
+                return@addWebMessageListener
+            }
             if (value.optString("type") == "notifications") {
                 val result = JSONObject().put("id", id)
                 try {
@@ -198,20 +239,101 @@ class MainActivity: ComponentActivity() {
             }
         }
         setContentView(web)
-        web.loadUrl(if (intent.action == InboxWorker.OPEN_INBOX) "$origin/notificaciones/" else "$origin/")
+        web.loadUrl(when (intent.action) {
+            InboxWorker.OPEN_INBOX -> "$origin/notificaciones/"
+            InboxWorker.OPEN_UPDATE -> "$origin/?actualizar=1"
+            else -> "$origin/"
+        })
         SyncWorker.schedule(applicationContext)
         InboxWorker.schedule(applicationContext)
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (::web.isInitialized && intent.action == InboxWorker.OPEN_INBOX) web.loadUrl("$origin/notificaciones/")
+        setIntent(intent)
+        if (!::web.isInitialized) return
+        when (intent.action) {
+            InboxWorker.OPEN_INBOX -> web.loadUrl("$origin/notificaciones/")
+            InboxWorker.OPEN_UPDATE -> {
+                if (Uri.parse(web.url.orEmpty()).path == "/") {
+                    web.evaluateJavascript("if (window.relPWA) window.relPWA.checkUpdate()", null)
+                } else web.loadUrl("$origin/?actualizar=1")
+            }
+        }
     }
     override fun onResume() {
         super.onResume()
         if (::web.isInitialized) {
+            SyncWorker.schedule(applicationContext)
             InboxWorker.schedule(applicationContext)
-            web.evaluateJavascript("window.dispatchEvent(new Event('planos-notifications-resume'))", null)
+            web.evaluateJavascript(
+                "window.dispatchEvent(new Event('planos-notifications-resume'));" +
+                    "window.dispatchEvent(new Event('planos-update-resume'));", null
+            )
         }
+    }
+
+    private fun requestApkUpdate(id: String, reply: JavaScriptReplyProxy) {
+        val response = JSONObject().put("id", id)
+        if (downloadInProgress || waitingForInstallPermission) {
+            reply.postMessage(response.put("error", "Ya hay una actualización en curso.").toString())
+            return
+        }
+        downloadInProgress = true
+        updatesExecutor.execute {
+            val preparation = runCatching {
+                val release = AppUpdates.latest() ?: throw IOException("Ya tienes la última versión publicada.")
+                AppUpdates.download(this, release)
+            }
+            main.post {
+                downloadInProgress = false
+                if (isDestroyed) return@post
+                preparation.fold(
+                    onSuccess = {
+                        try {
+                            val permissionNeeded = !packageManager.canRequestPackageInstalls()
+                            if (permissionNeeded) {
+                                waitingForInstallPermission = true
+                                installPermission.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:$packageName")))
+                            } else {
+                                openSystemInstaller()
+                            }
+                            reply.postMessage(response.put("result", JSONObject()
+                                .put("permissionNeeded", permissionNeeded)).toString())
+                        } catch (_: Exception) {
+                            waitingForInstallPermission = false
+                            reply.postMessage(response.put("error",
+                                "Android no pudo abrir el instalador.").toString())
+                        }
+                    },
+                    onFailure = { error ->
+                        val message = if (error is IOException && error.javaClass == IOException::class.java) {
+                            error.message ?: "No se pudo preparar la actualización."
+                        } else "No se pudo descargar la actualización. Comprueba tu conexión y vuelve a intentar."
+                        reply.postMessage(response.put("error", message).toString())
+                    }
+                )
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun openSystemInstaller() {
+        val uri = FileProvider.getUriForFile(this, "$packageName.updates", AppUpdates.preparedApk(this))
+        val intent = Intent(Intent.ACTION_INSTALL_PACKAGE, uri)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        startActivity(intent)
+    }
+
+    private fun updateMessage(message: String) {
+        if (::web.isInitialized && !isDestroyed) {
+            web.evaluateJavascript("window.relPWA?.message(${JSONObject.quote(message)})", null)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("awaiting-apk-install", waitingForInstallPermission)
+        super.onSaveInstanceState(outState)
     }
 
     private fun canRequestNotificationPermission(): Boolean = InboxWorker.needsPermission(this) &&
@@ -274,7 +396,12 @@ class MainActivity: ComponentActivity() {
         }
     }
     override fun onConfigurationChanged(config: Configuration) { super.onConfigurationChanged(config) }
-    override fun onDestroy() { fileCallback?.onReceiveValue(null); if(::web.isInitialized) web.destroy(); super.onDestroy() }
+    override fun onDestroy() {
+        updatesExecutor.shutdownNow()
+        fileCallback?.onReceiveValue(null)
+        if (::web.isInitialized) web.destroy()
+        super.onDestroy()
+    }
 }
 
 private class LimitedStream(input: InputStream, private var remaining: Long): FilterInputStream(input) {

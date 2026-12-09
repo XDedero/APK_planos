@@ -1,0 +1,143 @@
+name: Publicar Android
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: planos-android-release
+  queue: max
+
+jobs:
+  build:
+    name: Compilar APK ARM64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.name }}
+      code: ${{ steps.version.outputs.code }}
+      artifact: ${{ steps.apk.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - id: version
+        name: Asignar versión a este push
+        shell: bash
+        run: |
+          printf 'name=0.2.%s\ncode=%s\n' "$((GITHUB_RUN_NUMBER + 7))" "$((GITHUB_RUN_NUMBER + 10))" >> "$GITHUB_OUTPUT"
+      - name: Preparar Android SDK
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Compilar y comprobar el APK
+        working-directory: android
+        env:
+          ORG_GRADLE_PROJECT_planosVersionName: ${{ steps.version.outputs.name }}
+          ORG_GRADLE_PROJECT_planosVersionCode: ${{ steps.version.outputs.code }}
+        run: |
+          java -classpath gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain \
+            --no-daemon "-PplanosBuildPython=$(command -v python)" :app:lintRelease :app:assembleRelease
+      - id: apk
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: android-unsigned-${{ github.run_attempt }}
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Firmar y publicar en GitHub Releases
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      VERSION_CODE: ${{ needs.build.outputs.code }}
+      CERTIFICATE_SHA256: c58a9b5902e5c23cbfab9fd280bf3d1da2003c621d3facbb7f876008bd0c4f21
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: unsigned
+      - name: Preparar herramientas de firma
+        run: sdkmanager 'build-tools;36.0.0'
+      - name: Firmar y verificar el APK final
+        shell: bash
+        env:
+          PLANOS_SIGNING_STORE: ${{ secrets.PLANOS_SIGNING_STORE }}
+          PLANOS_SIGNING_PASSWORD: ${{ secrets.PLANOS_SIGNING_PASSWORD }}
+        run: |
+          : "${PLANOS_SIGNING_STORE:?Falta el secreto PLANOS_SIGNING_STORE}"
+          : "${PLANOS_SIGNING_PASSWORD:?Falta el secreto PLANOS_SIGNING_PASSWORD}"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          umask 077
+          signing_store="$(mktemp)"
+          trap 'rm -f "$signing_store" "$RUNNER_TEMP/planos-aligned.apk"' EXIT
+          printf '%s' "$PLANOS_SIGNING_STORE" | base64 --decode > "$signing_store"
+          unset PLANOS_SIGNING_STORE
+          mkdir -p dist
+          apk="dist/PlanosLocal-$VERSION-arm64.apk"
+          "$tools/zipalign" -P 16 4 unsigned/app-release-unsigned.apk "$RUNNER_TEMP/planos-aligned.apk"
+          "$tools/apksigner" sign --ks "$signing_store" --ks-type PKCS12 --ks-key-alias planos \
+            --ks-pass env:PLANOS_SIGNING_PASSWORD --key-pass env:PLANOS_SIGNING_PASSWORD \
+            --out "$apk" "$RUNNER_TEMP/planos-aligned.apk"
+          unset PLANOS_SIGNING_PASSWORD
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          certificate="$("$tools/apksigner" verify --print-certs "$apk")"
+          [[ "$(awk -F ': ' '/certificate SHA-256 digest:/ {print $2}' <<< "$certificate")" == "$CERTIFICATE_SHA256" ]]
+          metadata="$("$tools/aapt" dump badging "$apk")"
+          grep -Fq "package: name='cl.planos.local' versionCode='$VERSION_CODE' versionName='$VERSION'" <<< "$metadata"
+          grep -Fxq "native-code: 'arm64-v8a'" <<< "$metadata"
+          python3 - "$apk" <<'PY'
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, 'tools')
+          from build_apk import inspect_apk
+
+          inspect_apk(Path(sys.argv[1]))
+          PY
+      - name: Publicar el archivo del push
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$VERSION"
+          apk="dist/PlanosLocal-$VERSION-arm64.apk"
+          latest="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --exclude-drafts --exclude-pre-releases --json isLatest,tagName --jq '.[] | select(.isLatest) | .tagName')"
+          make_latest=true
+          if [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+             [[ "$latest" != "$tag" && "$(printf '%s\n' "$tag" "$latest" | sort -V | tail -n1)" == "$latest" ]]; then
+            make_latest=false
+          fi
+          if existing="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
+            if [[ "$existing" == "true" ]]; then
+              gh release upload "$tag" "$apk" --repo "$GITHUB_REPOSITORY" --clobber
+              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest="$make_latest"
+            else
+              gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+                --jq '.assets[].name' | grep -Fx "${apk##*/}"
+            fi
+          else
+            gh release create "$tag" "$apk" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Planos Local $VERSION" --generate-notes --latest="$make_latest"
+          fi

@@ -82,7 +82,7 @@
         </div>
       </div>
       {% include 'mobileApp/maintenance_notice_text.html' %}
-      {% if not item.button_deleted and not item.repair_id and item.kind != 'defect' and item.kind != 'general' and item.kind != 'confirmed' and item.kind != 'reply' %}
+      {% if not item.button_deleted and not item.repair_id and item.kind != 'defect' and item.kind != 'general' and item.kind != 'confirmed' and item.kind != 'reply' and item.kind != 'update' %}
         {% if item.responsible_id == request.user.pk %}
           {% if item.awaiting_review %}
             <p class="small mb-0 text-secondary">Reporte en espera de revisión.</p>

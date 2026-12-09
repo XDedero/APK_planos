@@ -32,12 +32,36 @@ with tempfile.TemporaryDirectory(prefix='planos-android-smoke-', ignore_cleanup_
     plan=imported.get('plan',imported)
     marker=call(f"/api/pdf/plans/{plan['id']}/markers/",{'page':1,'x':.3,'y':.4,'label':'Pieza de prueba'})
     print('Button response keys:',sorted(marker))
+    draft, = call('/api/native/state/')['drafts']
+    assert draft['name'] == 'prueba.pdf'
+    assert call(draft['detail_url'])['markers'][0]['label'] == 'Pieza de prueba'
+    archive = call(draft['export_url'])
+    engine.upload_chunk('b'*32, base64.b64encode(Path(archive['file']).read_bytes()).decode())
+    archive_plan = call('/api/projects/import/', multipart=[
+        {'name': 'file', 'file': 'b'*32, 'filename': 'copia.planproj', 'type': 'application/zip'},
+    ])['plan']
+    assert archive_plan['id'] != plan['id']
+    copies = call('/api/native/state/')['drafts']
+    copied_draft = next(row for row in copies if row['detail_url'] != draft['detail_url'])
+    assert call(copied_draft['discard_url'], {})['plan_id'] == archive_plan['id']
     saved=call(f"/api/projects/pdf/{plan['id']}/save/",{})
     assert saved['saved']['cloud_status']=='pending'
-    assert call('/api/native/state/')['count']>=1
+    pending = call('/api/native/state/')
+    assert not pending['drafts']
+    assert pending['count'] == 1 and pending['rows'][0]['detail_url'] == draft['detail_url']
     assert call('/api/pdf/plans/'+str(plan['id'])+'/')['id']==plan['id']
-    with patch('android_runtime.cloud.request', return_value={'revision':'r1','items':[],'reviews':[],'events':[]}):
+    from android_runtime.inbox import delivery_events
+    def update_notice():
+        return {'revision': 'r1', 'items': [
+            {'pk': 1, 'kind': 'update', 'day': '2026-12-09', 'can_dismiss': True,
+             'message': 'Hay una nueva versión de planimetry cl.'},
+        ], 'reviews': [], 'events': [{'id': '1:update', 'kind': 'update'}]}
+    with patch('android_runtime.cloud.request', return_value=update_notice()):
         inbox = call('/notificaciones/')
+    notice, = delivery_events(update_notice())
+    assert notice['kind'] == 'update' and notice['title'] == 'Nueva actualización disponible'
+    assert 'nueva versión' in notice['body']
+    assert '?actualizar=1' in inbox['text']
     assert 'Buzón de notificaciones' in inbox['text']
     assert 'native/notifications.js' in inbox['text'] and 'mobileApp/device-push.js' not in inbox['text']
-    print('PASS: same HTML, isolated login, PDF import, immediate button, local save, durable outbox.')
+    print('PASS: PDF and project drafts, editing, local save, durable outbox and app update notice.')

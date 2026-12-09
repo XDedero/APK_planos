@@ -28,6 +28,7 @@ urlpatterns=[
     path('notificaciones/mantenciones/<int:identifier>/revisar/',inbox.action,{'action':'decide'}),
     path('notificaciones/mantenciones/<int:report_id>/imagen/<int:image_number>/',inbox.evidence),
     path('api/native/state/',views.state),
+    path('api/native/drafts/<str:kind>/<int:plan_id>/discard/',views.discard_draft,name='discard_native_draft'),
     path('api/native/copies/',views.copies),
     path('api/native/copies/<str:kind>/<int:plan_id>/clear/',views.clear_copy),
     path('api/native/export-upload/',views.export_upload),

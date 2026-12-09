@@ -41,7 +41,10 @@ def prepare_item(item, user_pk=None):
             repair['performed_on'] = date.fromisoformat(repair['performed_on'])
         repair.setdefault('pk', repair['id'])
         repair['assigned_by_id'] = user_pk if repair.get('assigned_by_me') else None
-    item['get_kind_display'] = MaintenanceNotification.Kind(item['kind']).label
+    try:
+        item['get_kind_display'] = MaintenanceNotification.Kind(item['kind']).label
+    except ValueError:
+        item['get_kind_display'] = 'Notificación'
 
 
 def delivery_events(data):
@@ -61,7 +64,7 @@ def delivery_events(data):
         title = unescape(template.render({**context, 'heading': True}).strip())
         paragraphs = template.render({**context, 'notification': True}).split('</p>')
         body = '\n'.join(text for part in paragraphs if (text := unescape(strip_tags(part)).strip()))
-        yield {'id': event['id'], 'title': title, 'body': body}
+        yield {'id': event['id'], 'kind': event['kind'], 'title': title, 'body': body}
 
 
 def cache_path():

@@ -6,6 +6,9 @@
   {% elif item.kind == 'general' %}
     {% if item.sender_name and not notification %}<p class="small mb-2">De <strong>{{ item.sender_name }}</strong></p>{% endif %}
     <p class="mb-0" style="white-space: pre-wrap">{{ item.message }}</p>
+  {% elif item.kind == 'update' %}
+    <p class="mb-2">{{ item.message }}</p>
+    {% if not notification %}<a class="btn btn-primary btn-sm" href="{% url 'index' %}?actualizar=1">Actualizar</a>{% endif %}
   {% elif item.repair_id %}
     {% if notification %}
       <p>{{ item.repair.piece }} · {{ item.button_name }} · Plano {{ item.plan_name }}</p>

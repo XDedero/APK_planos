@@ -403,6 +403,7 @@ class MaintenanceNotification(models.Model):
         DEFECT = 'defect', 'Desperfecto de mantención'
         REPAIR = 'repair', 'Arreglo asignado'
         INSPECT = 'inspect', 'Arreglo por validar'
+        UPDATE = 'update', 'Nueva actualización disponible'
 
     class PushState(models.TextChoices):
         PENDING = 'pending'

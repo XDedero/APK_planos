@@ -2,7 +2,12 @@
   <uses-permission android:name="android.permission.INTERNET"/>
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+  <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
   <application android:name="com.chaquo.python.android.PyApplication" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:label="@string/planimetry_app_name" android:icon="@mipmap/ic_planimetry" android:roundIcon="@mipmap/ic_planimetry" android:allowBackup="false" android:usesCleartextTraffic="false" android:supportsRtl="true" android:hardwareAccelerated="true">
+    <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.updates"
+        android:exported="false" android:grantUriPermissions="true">
+      <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/apk_update_paths"/>
+    </provider>
     <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize" android:configChanges="keyboardHidden|orientation|screenSize">
       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
     </activity>

@@ -15,7 +15,13 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 class InboxWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
-    override fun doWork(): Result = synchronized(pollLock) {
+    override fun doWork(): Result {
+        val result = pollInbox()
+        if (!isStopped && isActive(applicationContext)) runCatching { noticeApkRelease() }
+        return result
+    }
+
+    private fun pollInbox(): Result = synchronized(pollLock) {
         val context = applicationContext
         val prefs = preferences(context)
         val manager = context.getSystemService(NotificationManager::class.java)
@@ -55,10 +61,27 @@ class InboxWorker(context: Context, params: WorkerParameters) : Worker(context, 
         }
     }
 
+    private fun noticeApkRelease() {
+        val release = AppUpdates.latest() ?: return
+        val context = applicationContext
+        val preferences = preferences(context)
+        val manager = context.getSystemService(NotificationManager::class.java)
+        synchronized(deliveryLock) {
+            if (isStopped || !isActive(context) || preferences.getString("apkRelease", "") == release.version) return
+            manager.createNotificationChannel(NotificationChannel(CHANNEL, "Mantenciones y avisos", NotificationManager.IMPORTANCE_DEFAULT))
+            publish(context, manager, JSONObject().put("id", "android-release").put("kind", "update")
+                .put("title", "Planos Local ${release.version} está disponible")
+                .put("body", "Pulsa Actualizar para descargar e instalar la nueva versión."))
+            preferences.edit().putString("apkRelease", release.version).apply()
+        }
+    }
+
     private fun publish(context: Context, manager: NotificationManager, item: JSONObject) {
-        val intent = Intent(context, MainActivity::class.java).setAction(OPEN_INBOX)
+        val update = item.optString("kind") == "update"
+        val intent = Intent(context, MainActivity::class.java).setAction(if (update) OPEN_UPDATE else OPEN_INBOX)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        val open = PendingIntent.getActivity(context, 1, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val open = PendingIntent.getActivity(context, if (update) 2 else 1, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val body = item.getString("body")
         val notification = Notification.Builder(context, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
@@ -69,12 +92,16 @@ class InboxWorker(context: Context, params: WorkerParameters) : Worker(context, 
             .setOnlyAlertOnce(true)
             .setAutoCancel(true)
             .setContentIntent(open)
-            .build()
-        manager.notify(item.getString("id"), 104, notification)
+        if (update) notification.addAction(
+            Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(context,
+                android.R.drawable.stat_sys_download), "Actualizar", open).build()
+        )
+        manager.notify(item.getString("id"), 104, notification.build())
     }
 
     companion object {
         const val OPEN_INBOX = "cl.planos.local.OPEN_INBOX"
+        const val OPEN_UPDATE = "cl.planos.local.OPEN_UPDATE"
         const val CHANNEL = "planos-inbox"
         private const val PERIODIC = "planos-inbox-periodic"
         private const val IMMEDIATE = "planos-inbox-now"

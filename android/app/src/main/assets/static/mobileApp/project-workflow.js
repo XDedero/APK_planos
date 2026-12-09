@@ -256,13 +256,6 @@
                 }
             }
             if (window.planDisplay && !(await window.planDisplay.flush())) return false;
-            if(window.relOffline && (await window.relOffline.state()).count) {
-                await window.relOffline.sync();
-                if ((await window.relOffline.state()).count) {
-                    status('Revisa los borradores pendientes antes de guardar el plano en la nube.',true);
-                    window.relPWA?.open();return false;
-                }
-            }
             if (current.applyArea && !(await current.applyArea())) return false;
             const data = await post(current.plan.save_project_url);
             await window.relOffline?.publishedDraft(current.plan).catch(() => {});
@@ -908,6 +901,17 @@
         return window.planWorkflow.open(plan, options);
     }
 
+    async function openDeviceDraft(kind, detailUrl) {
+        if (isBusy() || window.planSectors?.editing) {
+            throw new Error('Termina la edición del plano abierto antes de continuar.');
+        }
+        if (!(await window.workbookEditor.requestClose())) return false;
+        const user = appState.user?.id;
+        const plan = await request(detailUrl);
+        if (appState.user?.id !== user) return false;
+        return openPlan(kind, plan);
+    }
+
     async function resumeOfflineDraft(draft) {
         if (isBusy()) throw new Error('Espera a que termine la operación del plano y vuelve a intentar.');
         if (window.planSectors?.editing) throw new Error('Termina la edición del sector abierto antes de continuar.');
@@ -1007,15 +1011,19 @@
             const body = new FormData();
             body.append('file', file);
             const data = await request('/api/projects/import/', { method: 'POST', body });
-            await openPlan(data.kind, data.plan);
-            status('Proyecto importado con sus botones y archivos. Pulse Guardar plano.');
+            if (await openPlan(data.kind, data.plan) === false) return;
+            if (data.kind === 'pdf' && !navigator.onLine && active?.plan.id === data.plan.id && canSave()) {
+                await saveActive();
+            } else {
+                status('Proyecto guardado como borrador local. Pulsa Guardar plano para publicarlo.');
+            }
         } catch (error) { byId('pdfError').textContent = error.message; byId('pdfError').hidden = false; }
         finally { byId('btnImportProject').disabled = false; }
     });
     document.addEventListener('workbook:saved', dirty);
     window.projectWorkspace = {
         get active() { return active; }, get full() { return full; }, get absolute() { return absolute; }, get selected() { return selectedActions; },
-        preparePlan, resumeOfflineDraft,
+        preparePlan, resumeOfflineDraft, openDeviceDraft,
         activate, deactivate, selection, dirty, update, saveActive, exportActive, listSaved, showSaved, exitFullscreen, deletePlan, modeChanged, keepOnDevice,
         reportStatus(message, error = false) { status(message, error); },
         reportError(message) { status(message, true); },

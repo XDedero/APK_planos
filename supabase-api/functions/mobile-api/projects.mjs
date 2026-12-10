@@ -25,7 +25,7 @@ export function createProjects({ q, table, tenant, mirror, requireValue, getPubl
     const schema = mirror(user);
     const tenantSchema = tenant(user);
     const rows = await q(
-      `SELECT p.*, w.drive_file_id AS excel_id, w.name AS excel_name, w.updated_at AS excel_date
+      `SELECT p.drive_file_id, p.association_key, p.name, p.imported_at, p.size_bytes, w.drive_file_id AS excel_id, w.name AS excel_name, w.updated_at AS excel_date
        FROM ${table(schema, 'pdf_plans')} p
        LEFT JOIN ${table(schema, 'workbook_documents')} w ON w.id=COALESCE(p.workbook_id, p.listing_id)
        ORDER BY p.imported_at DESC LIMIT 300`,
@@ -42,7 +42,7 @@ export function createProjects({ q, table, tenant, mirror, requireValue, getPubl
         `SELECT p.cloud_origin, p.cloud_key, p.owner_username, u.username
          FROM ${table(tenantSchema, 'mobileApp_pdfplan')} p
          LEFT JOIN ${table(tenantSchema, 'auth_user')} u ON u.id=p.imported_by_id
-         WHERE p.cloud_origin = ANY($1) OR p.cloud_key = ANY($2)`,
+         WHERE (p.cloud_origin = ANY($1) OR p.cloud_key = ANY($2)) AND p.draft_of_id IS NULL`,
         [driveIds, keys],
       ),
       needsGrants ? userId(user) : Promise.resolve(null),
@@ -64,7 +64,12 @@ export function createProjects({ q, table, tenant, mirror, requireValue, getPubl
     }
     const ownerNames = new Map(userRows.map(u => [u.username, [u.first_name, u.last_name].filter(Boolean).join(' ') || u.username]));
     const result = [];
+    const seenIds = new Set();
+    const seenKeys = new Set();
     for (const row of valid) {
+      if ((row.drive_file_id && seenIds.has(row.drive_file_id)) || (row.association_key && seenKeys.has(row.association_key))) continue;
+      if (row.drive_file_id) seenIds.add(row.drive_file_id);
+      if (row.association_key) seenKeys.add(row.association_key);
       const local = byOrigin.get(row.drive_file_id) || byKey.get(row.association_key);
       const owner = local?.owner_username || local?.username || mobileMap.get(row.association_key) || '';
       const ownerName = !owner || owner === 'remote-owner-unknown' ? '' : (ownerNames.get(owner) || owner);
@@ -89,11 +94,11 @@ export function createProjects({ q, table, tenant, mirror, requireValue, getPubl
     return result;
   }
 
-  async function project(user, id) {
+  async function project(user, id, { versionOnly = false } = {}) {
     const schema = mirror(user);
     const tenantSchema = tenant(user);
     const [row] = await q(
-      `SELECT p.*, w.drive_file_id AS excel_id, w.name AS excel_name, w.updated_at AS excel_date
+      `SELECT p.drive_file_id, p.association_key, p.name, p.imported_at, p.size_bytes, w.drive_file_id AS excel_id, w.name AS excel_name, w.updated_at AS excel_date
        FROM ${table(schema, 'pdf_plans')} p
        LEFT JOIN ${table(schema, 'workbook_documents')} w ON w.id=COALESCE(p.workbook_id, p.listing_id)
        WHERE p.drive_file_id=$1 OR p.association_key=$1
@@ -108,13 +113,13 @@ export function createProjects({ q, table, tenant, mirror, requireValue, getPubl
         `SELECT p.owner_username, u.username
          FROM ${table(tenantSchema, 'mobileApp_pdfplan')} p
          LEFT JOIN ${table(tenantSchema, 'auth_user')} u ON u.id=p.imported_by_id
-         WHERE p.cloud_origin=$1 OR p.cloud_key=$2 LIMIT 1`,
+         WHERE (p.cloud_origin=$1 OR p.cloud_key=$2) AND p.draft_of_id IS NULL LIMIT 1`,
         [row.drive_file_id, row.association_key],
       ),
       q('SELECT owner_username FROM app_mobile.projects WHERE company_id=$1::uuid AND project_key=$2 LIMIT 1', [user.company_id, row.association_key]),
       publications.metadata(user, row.drive_file_id),
       publications.metadata(user, row.excel_id),
-      repairs.projectState(user, row.association_key),
+      versionOnly ? Promise.resolve({}) : repairs.projectState(user, row.association_key),
     ]);
     requireValue(!source.trashed && !workbook.trashed, 'El proyecto fue eliminado de la nube.', 404);
     requireValue(
@@ -124,7 +129,7 @@ export function createProjects({ q, table, tenant, mirror, requireValue, getPubl
     );
     const owner = localRows[0]?.owner_username || localRows[0]?.username || mobileRows[0]?.owner_username || '';
     let ownerName = '';
-    if (owner && owner !== 'remote-owner-unknown') {
+    if (!versionOnly && owner && owner !== 'remote-owner-unknown') {
       const [u] = await q(`SELECT first_name, last_name, username FROM ${table(tenantSchema, 'auth_user')} WHERE username=$1 AND is_active LIMIT 1`, [owner]);
       ownerName = u ? ([u.first_name, u.last_name].filter(Boolean).join(' ') || owner) : owner;
     }

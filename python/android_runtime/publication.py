@@ -1,7 +1,16 @@
 """Device outbox: bounded transfers, isolated account, confirmed server receipt."""
 import copy,hashlib,json,logging,shutil,tempfile,threading,zipfile
 from pathlib import Path
+from django.db.models import Q
 from .cloud import CloudError,SessionClient
+
+def invalidate_cloud_cache(media_root):
+    if not media_root:
+        return
+    try:
+        (Path(media_root).parent / 'cloud-projects.json').unlink(missing_ok=True)
+    except OSError:
+        pass
 
 _running=threading.Lock()
 _wake=threading.Event()
@@ -114,15 +123,17 @@ def _synchronize(work,only_ids):
             receipt=publish_project(operation,work,client,progress)
             RemoteReference.objects.using(alias).update_or_create(pk=operation.entity,defaults={'revision':receipt['revision'],'metadata':receipt})
             target.update(cloud_status='synced',cloud_stage='done',cloud_progress=100,cloud_error='',cloud_receipt=receipt)
-            PdfPlan.objects.using(alias).filter(pk=operation.payload['plan_id']).update(cloud_origin=receipt['source'],
-                cloud_workbook_version=receipt['workbook']+':'+receipt['revision'])
+            PdfPlan.objects.using(alias).filter(
+                Q(pk=operation.payload['plan_id']) | Q(draft_of_id=operation.payload['plan_id'])
+            ).update(cloud_origin=receipt['source'], cloud_workbook_version=receipt['workbook']+':'+receipt['revision'])
             # Saves made while this immutable snapshot was uploading form a chain.
-            for later in pending.filter(entity=operation.entity,state='pending',attempts=0,created_at__gt=operation.created_at):
+            for later in pending.filter(entity=operation.entity,state='pending',created_at__gt=operation.created_at):
                 if later.payload.get('base_revision')==operation.payload.get('base_revision'):
                     later.payload={**later.payload,'base_revision':receipt['revision']}
                     later.save(using=alias,update_fields=['payload'])
             operation.state='done';operation.error=''
             operation.save(using=alias,update_fields=['state','error'])
+            invalidate_cloud_cache(work['media'])
         except CloudError as exc:
             detail=str(exc).strip()
             if exc.status==409 and 'otro usuario' not in detail.lower() and 'nube' not in detail.lower():

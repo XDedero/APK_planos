@@ -200,6 +200,7 @@ export function createPublications(d) {
       }
       await tx.unsafe(`INSERT INTO ${table(schema,'saved_projects')}(company_id,association_key,name,pdf_plan_id,workbook_id,pdf_drive_file_id,excel_drive_file_id) VALUES(1,$1,$2,$3,$4,$5,$6)
         ON CONFLICT(company_id,association_key) DO UPDATE SET name=EXCLUDED.name,pdf_plan_id=EXCLUDED.pdf_plan_id,workbook_id=EXCLUDED.workbook_id,pdf_drive_file_id=EXCLUDED.pdf_drive_file_id,excel_drive_file_id=EXCLUDED.excel_drive_file_id,saved_at=CURRENT_TIMESTAMP`,[op.entity,op.payload.name,pdf.id,wb.id,files.source.id,files.workbook.id]);
+      await tx.unsafe(`DELETE FROM ${table(schema,'pdf_plans')} WHERE association_key=$1 AND id<>$2`,[op.entity,pdf.id]);
       if(repairs) await repairs.syncPublishedProject(user,tx,op,files,revision);
       await tx.unsafe(`INSERT INTO app_mobile.projects(company_id,project_key,revision,name,kind,owner_username,manifest,files) VALUES($1::uuid,$2,$3::uuid,$4,'pdf',$5,$6::jsonb,$7::jsonb)
         ON CONFLICT(company_id,project_key) DO UPDATE SET revision=EXCLUDED.revision,name=EXCLUDED.name,manifest=EXCLUDED.manifest,files=EXCLUDED.files,updated_at=now(),deleted_at=NULL`,[user.company_id,op.entity,crypto.randomUUID(),op.payload.name,op.payload.owner_username,db.json(m),db.json(files)]);

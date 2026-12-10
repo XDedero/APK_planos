@@ -465,11 +465,16 @@
     }
 
     async function openPlan(nextPlan, currentRevision, {versionChecked = false, resumeDraft = false} = {}) {
+        // Start loading PDF.js while version check and working draft preparation run.
+        viewer.library().catch(() => {});
         if (!resumeDraft) {
             if (versionChecked) window.planVersions.remember(nextPlan);
             else nextPlan = await window.planVersions.beforeOpen(nextPlan);
         }
         if (!nextPlan) return false;
+        const sourcePromise = nextPlan._localSourceFile
+            ? Promise.resolve(nextPlan._localSourceFile)
+            : (window.relOffline?.planSource(nextPlan).catch(() => null) || Promise.resolve(null));
         nextPlan = await window.projectWorkspace.preparePlan(nextPlan, { resumeDraft });
         if (currentRevision !== revision || !appState.user) return;
         closeAreaControls();
@@ -487,9 +492,7 @@
         setBusy(true);
         activateProject();
         try {
-            // Start the self-contained viewer while the verified PDF is read or downloaded.
-            viewer.library().catch(() => {});
-            const source = nextPlan._localSourceFile || await window.relOffline?.planSource(nextPlan).catch(() => null);
+            const source = nextPlan._localSourceFile || await sourcePromise;
             if (currentRevision !== revision) return;
             const loaded = await viewer.load(nextPlan.source_url, nextPlan.markers, 1, source);
             if (currentRevision !== revision || !loaded) return;

@@ -225,7 +225,7 @@ def plan_svg(request, plan_id):
     return response
 
 
-def validate_excel(upload, *, max_bytes=None):
+def validate_excel(upload, *, max_bytes=None, fast=False):
     if Path(upload.name).suffix.lower() != '.xlsx':
         raise ValidationError('Solo se admiten archivos Excel .xlsx.')
     if not upload.size or upload.size > (max_bytes or settings.PLAN_UPLOAD_MAX_BYTES):
@@ -241,6 +241,11 @@ def validate_excel(upload, *, max_bytes=None):
             names = [item.get('name', '') for item in root.findall('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}sheets/{http://schemas.openxmlformats.org/spreadsheetml/2006/main}sheet')]
             if not names or any(not name or len(name) > 31 for name in names) or len({name.casefold() for name in names}) != len(names):
                 raise ValidationError('El Excel debe tener nombres de hoja únicos, de hasta 31 caracteres.')
+            if fast:
+                content_types = archive.read('[Content_Types].xml')
+                if b'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml' not in content_types:
+                    raise ValidationError('El archivo debe ser un libro Excel .xlsx.')
+                return names
         upload.seek(0)
         workbook = load_workbook(upload, read_only=True, data_only=True, keep_links=False)
         try:

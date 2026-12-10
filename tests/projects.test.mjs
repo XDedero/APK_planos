@@ -109,3 +109,73 @@ test('permittedFile() authorizes project PDFs/workbooks in 1 direct SQL query', 
   assert.equal(queries.length, 1);
   await assert.rejects(api.permittedFile(user, 'missing_file_id_123'), err => err.status === 403);
 });
+
+test('projects() uses minimal column select, filters drafts, and deduplicates duplicate keys', async () => {
+  const { api, queries, pdfRows } = makeHarness();
+  // Push a stale duplicate row sharing the same association_key as pdfRows[0].
+  pdfRows.push({
+    ...pdfRows[0],
+    drive_file_id: 'drive_pdf_0_stale',
+    imported_at: '2026-12-09T08:00:00Z',
+  });
+  const worker = { company_id: 'comp-1', username: 'worker_a', role: 'worker', primary_administrator: false };
+  const list = await api.projects(worker);
+  assert.equal(list.length, 25);
+  assert.equal(list.filter(item => item.projectKey === pdfRows[0].association_key).length, 1);
+  assert.equal(list[0].id, 'drive_pdf_0');
+
+  const mainSql = queries.find(entry => entry.sql.includes('ORDER BY p.imported_at DESC LIMIT 300')).sql;
+  assert.equal(mainSql.includes('SELECT p.*'), false);
+  assert.ok(mainSql.includes('p.drive_file_id'));
+  const localSql = queries.find(entry => entry.sql.includes('FROM "tenant_a"."mobileApp_pdfplan"')).sql;
+  assert.ok(localSql.includes('AND p.draft_of_id IS NULL'));
+});
+
+test('project(versionOnly) skips repairs state and auth_user lookup', async () => {
+  const queries = [];
+  let repairCalls = 0;
+  const row = {
+    drive_file_id: 'drive_pdf_3',
+    association_key: `project_${'3'.padStart(32, '0')}`,
+    name: 'Plano 3.pdf',
+    imported_at: '2026-12-10T10:00:00Z',
+    excel_id: 'drive_xls_3',
+    excel_name: 'Plano 3.xlsx',
+    excel_date: '2026-12-10T11:00:00Z',
+    size_bytes: 12345,
+  };
+  const api = createProjects({
+    q: async (sql) => {
+      queries.push(sql);
+      if (sql.includes('FROM "public"."pdf_plans" p')) return [row];
+      if (sql.includes('mobileApp_pdfplan')) return [{ owner_username: 'owner_1', username: 'owner_1' }];
+      if (sql.includes('mobileApp_planeditgrant')) return [{ cloud_key: row.association_key, level: 'full', sector_id: '' }];
+      return [];
+    },
+    table: (s, t) => `"${s}"."${t}"`,
+    tenant: () => 'tenant_a',
+    mirror: () => 'public',
+    requireValue: (cond, msg, status = 400) => {
+      if (!cond) {
+        const err = new Error(msg);
+        err.status = status;
+        throw err;
+      }
+    },
+    getPublications: () => ({
+      metadata: async (_user, id) => ({ id, trashed: false, appProperties: { associationKey: row.association_key } }),
+      pairRevision: async (key) => `rev:${key}`,
+    }),
+    getRepairs: () => ({
+      projectState: async () => { repairCalls += 1; return { active_repairs: ['x'] }; },
+    }),
+    userId: async () => 7,
+  });
+  const worker = { company_id: 'comp-1', username: 'worker_a', role: 'worker', primary_administrator: false };
+  const result = await api.project(worker, 'drive_pdf_3', { versionOnly: true });
+  assert.equal(repairCalls, 0);
+  assert.equal(queries.some(sql => sql.includes('auth_user') && sql.includes('WHERE username=$1')), false);
+  assert.equal(result.revision, `rev:${row.association_key}`);
+  assert.equal(result.legacy_revision, row.excel_date);
+  assert.equal(result.can_edit, true);
+});

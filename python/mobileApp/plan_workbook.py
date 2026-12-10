@@ -1,11 +1,15 @@
 """One XLSX per drawing; markers reference sheets rather than copied files."""
+from collections import OrderedDict
 from io import BytesIO
 import hashlib
 import json
+from threading import Lock
 import unicodedata
 from uuid import UUID, uuid4
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.files.storage import default_storage
 from django.db import transaction
 from django.db.models import Count
 from django.utils import timezone
@@ -198,6 +202,27 @@ def can_delete_listing(record, user, plan=None):
 
 
 WORKBOOK_UNAVAILABLE = 'El Excel de este plano no está disponible. El dibujo y sus sectores se conservan.'
+_SHEET_ORDER_CACHE = OrderedDict()
+_SHEET_ORDER_LOCK = Lock()
+
+
+def _cached_sheet_names(document):
+    file_ref = document.__dict__.get('content')
+    if not isinstance(file_ref, str) or not file_ref:
+        return sheet_names(document.content)
+    storage_id = id(getattr(default_storage, '_wrapped', default_storage))
+    cache_key = (str(getattr(settings, 'MEDIA_ROOT', '')), storage_id, file_ref)
+    with _SHEET_ORDER_LOCK:
+        cached = _SHEET_ORDER_CACHE.get(cache_key)
+        if cached is not None:
+            _SHEET_ORDER_CACHE.move_to_end(cache_key)
+            return cached
+    names = tuple(sheet_names(document.content))
+    with _SHEET_ORDER_LOCK:
+        _SHEET_ORDER_CACHE[cache_key] = names
+        if len(_SHEET_ORDER_CACHE) > 128:
+            _SHEET_ORDER_CACHE.popitem(last=False)
+    return names
 
 
 def workspace_data(plan, user=None, *, document=None, summary=False, allow_unavailable=False):
@@ -212,7 +237,7 @@ def workspace_data(plan, user=None, *, document=None, summary=False, allow_unava
         rows = list(document.plan_sheets.all()) if document else []
         if document and not summary:
             by_name = {row.name: row for row in rows}
-            rows = [by_name[name] for name in sheet_names(document.content) if name in by_name]
+            rows = [by_name[name] for name in _cached_sheet_names(document) if name in by_name]
     except OSError:
         if not allow_unavailable:
             raise

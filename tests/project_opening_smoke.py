@@ -115,7 +115,7 @@ with disposable_device() as temporary:
     embedded=True
     partial_metadata=False
     def remote(path,data=None,**options):
-        if path=='/projects/test-cloud-pdf':return item.copy()
+        if path.split('?', 1)[0]=='/projects/test-cloud-pdf':return item.copy()
         if path=='/projects/test-cloud-pdf/metadata':
             assert not embedded,'Embedded manifest must remain authoritative'
             sheets = manifest['sheets']

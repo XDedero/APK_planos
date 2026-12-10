@@ -289,6 +289,64 @@ def import_shared_project(plan, source, markers, books, manifest, user, *, resto
     return 'pdf', plan
 
 
+def import_downloaded_project(manifest, source, book_content, user, *, restore_maintenance=False):
+    """Validate and import downloaded PDF + XLSX bytes directly without a ZIP roundtrip."""
+    from .views import validate_excel
+
+    if not isinstance(manifest, dict) or manifest.get('format') != 'motor-plan-project' or manifest.get('version') != 3:
+        raise ValidationError('El archivo no es un proyecto compatible de esta aplicación.')
+    if manifest.get('kind') != 'pdf':
+        raise ValidationError('Solo se pueden importar proyectos que contienen un plano PDF.')
+    name = manifest.get('name')
+    if not isinstance(name, str) or not name.strip() or len(name) > 255:
+        raise ValidationError('El nombre del proyecto no es válido.')
+    if manifest.get('source') != 'plan/source.pdf':
+        raise ValidationError('La referencia al plano no es válida.')
+    if not source or len(source) > settings.PLAN_UPLOAD_MAX_BYTES:
+        raise ValidationError('El plano del proyecto supera 20 MB.')
+    pages = validate_pdf_source(source)
+    specifications = manifest.get('workbooks')
+    if not isinstance(specifications, list) or len(specifications) != 1:
+        raise ValidationError('La lista de Excel del proyecto no es válida.')
+    spec = specifications[0]
+    if not isinstance(spec, dict) or not isinstance(spec.get('key'), str) or not spec['key'].isalnum() or len(spec['key']) > 32:
+        raise ValidationError('Una referencia de Excel no es válida o está repetida.')
+    path, filename = spec.get('path'), spec.get('name')
+    if path != f"workbooks/{spec['key']}.xlsx" or not isinstance(filename, str) or not filename.lower().endswith('.xlsx') or len(filename) > 255:
+        raise ValidationError('El archivo Excel del proyecto no es válido.')
+    if not book_content or len(book_content) > MAX_PROJECT_BYTES:
+        raise ValidationError('Un Excel del proyecto supera el límite permitido.')
+    sheets = validate_excel(SimpleUploadedFile(filename, book_content), max_bytes=MAX_PROJECT_BYTES, fast=True)
+    origin = UUID(str(spec['origin_uuid'])) if spec.get('origin_uuid') else None
+    books = {spec['key']: {'name': filename, 'content': book_content, 'sheets': sheets, 'origin': origin}}
+    markers = manifest.get('markers')
+    if not isinstance(markers, list) or len(markers) > MAX_PLAN_BUTTONS:
+        raise ValidationError('La lista de botones del proyecto no es válida.')
+    if manifest.get('listing') is not None and manifest['listing'] not in books:
+        raise ValidationError('No se encontró el listado asociado al plano.')
+    for marker in markers:
+        if not isinstance(marker, dict) or (marker.get('workbook') is not None and marker['workbook'] not in books):
+            raise ValidationError('Un botón hace referencia a un Excel inexistente.')
+        if marker.get('workbook_name') is not None and (not isinstance(marker['workbook_name'], str) or len(marker['workbook_name']) > 255):
+            raise ValidationError('El nombre de una ficha no es válido.')
+        if marker.get('category_id') is not None and not isinstance(marker['category_id'], str):
+            raise ValidationError('La categoría de un botón no es válida.')
+        if marker.get('category_name') is not None and (not isinstance(marker['category_name'], str) or len(marker['category_name']) > 80):
+            raise ValidationError('El nombre de la categoría de un botón no es válido.')
+        if type(marker.get('page')) is not int or not 1 <= marker['page'] <= len(pages) or any(not finite(marker.get(key)) or not 0 <= marker[key] <= 1 for key in ('x', 'y')):
+            raise ValidationError('Un botón PDF tiene página o coordenadas no válidas.')
+        if not isinstance(marker.get('label', ''), str) or len(marker.get('label', '')) > 120:
+            raise ValidationError('El nombre de un botón no es válido.')
+
+    plan = PdfPlan(name=name, size=len(source), imported_by=user, owner_username=user.get_username(), pages=pages)
+    try:
+        return import_shared_project(plan, source, markers, books, manifest, user, restore_maintenance=restore_maintenance)
+    except Exception:
+        if plan.source:
+            plan.source.delete(save=False)
+        raise
+
+
 def import_project(upload, user, *, restore_maintenance=False):
     from .views import validate_excel
     if not upload.size or upload.size > MAX_PROJECT_BYTES or Path(upload.name).suffix.lower() != '.planproj':

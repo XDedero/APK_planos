@@ -601,7 +601,7 @@ Deno.serve(async(req:Request)=>{
     if(edit&&['GET','POST'].includes(req.method)) return response(await editGrants(user,edit[1],req));
     const metadata=/^\/projects\/([A-Za-z0-9_-]+)\/metadata$/.exec(pathname);
     if(metadata&&req.method==='GET')return response(await projectMetadata(user,metadata[1]));
-    if(/^\/projects\/[A-Za-z0-9_-]+$/.test(pathname)&&req.method==='GET') return response(await project(user,pathname.split('/')[2]));
+    if(/^\/projects\/[A-Za-z0-9_-]+$/.test(pathname)&&req.method==='GET') return response(await project(user,pathname.split('/')[2],{versionOnly:url.searchParams.get('meta')==='version'}));
     if(/^\/projects\/[A-Za-z0-9_-]+$/.test(pathname)&&req.method==='DELETE') return response(await publications.remove(user,pathname.split('/')[2],await body(req)));
     if(pathname.startsWith('/files/')&&req.method==='GET') {
       const id=pathname.split('/')[2];await permittedFile(user,id);

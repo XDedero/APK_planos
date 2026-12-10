@@ -1,23 +1,29 @@
 """Portable legacy reader and the device publication protocol."""
+from concurrent.futures import ThreadPoolExecutor
 import json,tempfile,zipfile
 from pathlib import Path
 from .cloud import request,CloudError
 from .publication import synchronize,publish_project,upload_file
 
-def legacy_project_archive(item,destination,temporary):
+def download_project_files(item, temporary):
     source=Path(temporary)/'source.pdf';book=Path(temporary)/'book.xlsx'
-    request('/files/'+item['source'],output=source)
-    request('/files/'+item['workbook'],output=book)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pdf_future = pool.submit(request, '/files/' + item['source'], output=source)
+        book_future = pool.submit(request, '/files/' + item['workbook'], output=book)
+        pdf_future.result()
+        book_future.result()
     manifest=item.get('manifest')
     if not manifest:
         from .portable import read_manifest
         manifest=read_manifest(book,source=source,project_key=item['projectKey'])
+    source_bytes = source.read_bytes()
+    book_bytes = book.read_bytes()
     if not manifest:
         # Older published pairs can use their saved metadata from Supabase.
         # Never silently replace existing buttons or sectors with empty lists.
         metadata=request('/projects/'+item['id']+'/metadata')
         from mobileApp.xlsx_package import sheet_names
-        sheets=sheet_names(book.read_bytes())
+        sheets=sheet_names(book_bytes)
         workbook_name = (item.get('workbookMetadata') or {}).get('name')
         if not isinstance(workbook_name, str) or not workbook_name.lower().endswith('.xlsx') or len(workbook_name) > 255:
             workbook_name = Path(item['name']).stem[:250] + '.xlsx'
@@ -52,9 +58,13 @@ def legacy_project_archive(item,destination,temporary):
             listings = [row['name'] for row in manifest['sheets'] if row['is_listing']]
         if not listings:
             manifest['listing']=None
+    return manifest, source_bytes, book_bytes
+
+def legacy_project_archive(item,destination,temporary):
+    manifest, source_bytes, book_bytes = download_project_files(item, temporary)
     with zipfile.ZipFile(destination,'w',compression=zipfile.ZIP_DEFLATED) as z:
         z.writestr('manifest.json',json.dumps(manifest,ensure_ascii=False))
-        z.write(source,'plan/source.pdf');z.write(book,'workbooks/w1.xlsx')
+        z.writestr('plan/source.pdf', source_bytes); z.writestr('workbooks/w1.xlsx', book_bytes)
 
 def publish_catalog(operation):
     # Catalog publication uses the same versioned operation protocol as projects.

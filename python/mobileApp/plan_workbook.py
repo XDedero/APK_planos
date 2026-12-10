@@ -71,9 +71,10 @@ def store(document, content, user):
 
 def sheet_identity(content, name):
     """Compare actual motor values, independently of a sheet's display name."""
+    from .workbook_service import load_document
     selected = single_sheet(content, name)
     _, filled = inspect_motor(selected)
-    workbook = load_workbook(BytesIO(selected), read_only=False, data_only=False)
+    workbook = load_document(selected, read_only=False, data_only=False)
     try:
         cells = [[row, col, cell.value] for (row, col), cell in sorted(workbook.active._cells.items()) if cell.value is not None]
         key = hashlib.sha256(json.dumps(cells, ensure_ascii=False, default=str, separators=(',', ':')).encode()).hexdigest()
@@ -379,32 +380,37 @@ def stage_button_source(marker, user, upload, selected=None):
 
 
 def stage_piece_source(marker, user, piece_id):
-    """Each button gets its own catalog copy; only its selected tab is materialized."""
+    """Use the selected piece's workbook as the base of the button's independent copy."""
     from .maintenance import require_schedule
     from .models import PieceDeletion
-    selected = get_object_or_404(SavedMotor.objects.select_related('category'), pk=piece_id)
+    records = SavedMotor.objects.select_related('workbook', 'category').exclude(uuid__in=PieceDeletion.objects.values('id'))
+    selected = get_object_or_404(records, pk=piece_id)
     if selected.category_id and selected.category_id != marker.category_id:
         require_schedule(selected.category, marker.next_maintenance)
-    content, mapping, origins, chosen = None, {}, {}, None
-    records = SavedMotor.objects.select_related('workbook','category').exclude(uuid__in=PieceDeletion.objects.values('id')).order_by('name_key','id')
-    for record in records:
+
+    def catalog_title(record):
+        return record.cloud_sheet or f'{record.category.name if record.category_id else "Piezas"}-{record.name}'
+
+    def catalog_entry(record):
+        return {'id': str(record.uuid), 'name': record.name,
+                'category_id': str(record.category_id) if record.category_id else None,
+                'category_name': record.category.name if record.category_id else ''}
+
+    selected_content = bytes(selected.workbook.content)
+    original_name, *other_sheets = sheet_names(selected_content)
+    if other_sheets:
+        selected_content = single_sheet(selected_content, original_name)
+    content, chosen = rename_sheet(selected_content, original_name, catalog_title(selected))
+    if len(content) > MAX_WORKBOOK_BYTES:
+        raise ValidationError('El catálogo supera el máximo de 100 MB para la copia del botón.')
+    mapping, origins = {chosen: catalog_entry(selected)}, {chosen: selected.uuid}
+    for record in records.exclude(pk=selected.pk).order_by('name_key', 'id').iterator(chunk_size=20):
         source = bytes(record.workbook.content)
-        first = sheet_names(source)[0]
-        requested = record.cloud_sheet or f'{record.category.name if record.category_id else "Piezas"}-{record.name}'
-        if content is None:
-            from .xlsx_package import rename_sheet
-            content, title = rename_sheet(single_sheet(source,first),first,requested)
-        else:
-            content, title = append_sheet(content, source, first, requested)
-        mapping[title] = {'id':str(record.uuid),'name':record.name,'category_id':str(record.category_id) if record.category_id else None,
-            'category_name':record.category.name if record.category_id else ''}
+        content, title = append_sheet(content, source, sheet_names(source)[0], catalog_title(record))
+        mapping[title] = catalog_entry(record)
         origins[title] = record.uuid
-        if record.pk == selected.pk:
-            chosen = title
         if len(content) > MAX_WORKBOOK_BYTES:
             raise ValidationError('El catálogo supera el máximo de 100 MB para la copia del botón.')
-    if chosen is None:
-        raise ValidationError('La pieza ya no está disponible. Actualice el catálogo.')
     previous = marker.source_workbook_id
     marker.source_workbook = WorkbookDocument.objects.create(name='Piezas del botón.xlsx', content=write_sheet_origins(content,origins),
         plan_mode='source', source_pieces=mapping, updated_by=user)

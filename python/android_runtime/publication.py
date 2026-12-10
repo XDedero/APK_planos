@@ -154,6 +154,7 @@ def publish_project(operation,work=None,client=None,progress=lambda *_:None):
             return {'size':path.stat().st_size,'sha256':sha,'md5':md5}
         begin=client.request('/publications/begin',{'protocol':2,'operation_id':str(operation.pk),'project_key':operation.entity,
             'base_revision':payload.get('base_revision',''),'name':payload['name'],'kind':payload['kind'],
+            **({'edit_sector_id': payload['edit_sector_id']} if payload.get('edit_sector_id') else {}),
             'manifest':manifest,'pages':validate_pdf_source(files['source'].read_bytes()),'files':{role:info(path) for role,path in files.items()}})
         if begin.get('committed'):return begin['receipt']
         for role,path in files.items():

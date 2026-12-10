@@ -93,6 +93,33 @@ def button_sector(sectors, identifier, page):
     return sector
 
 
+class SectorPermissionDenied(ValidationError):
+    """Raised when a sector-scoped editor attempts to place a button outside their granted sector."""
+
+
+def check_sector_permission(user, plan, sector_id):
+    from .authorization import plan_edit_grant
+
+    level, allowed = plan_edit_grant(user, plan)
+    if level in ('add', 'full'):
+        return
+    if level != 'sector':
+        raise SectorPermissionDenied('Tu permiso sobre este plano no incluye esta acción.')
+    if not plan.draft_of_id:
+        raise SectorPermissionDenied('Abre el plano en edición para agregar botones en tu sector.')
+    from .plan_drafts import PERMISSION_CHANGED
+    if plan.draft_version == PERMISSION_CHANGED:
+        raise SectorPermissionDenied('Tu permiso sobre este plano cambió. Reabre el plano para trabajar con el permiso actual.')
+    try:
+        requested = str(UUID(sector_id)) if sector_id else ''
+    except (ValueError, TypeError, AttributeError):
+        requested = ''
+    if requested != allowed:
+        sector = next((row for row in (plan.draft_of.sectors or []) if row.get('id') == allowed), None)
+        name = sector['name'] if sector else allowed
+        raise SectorPermissionDenied(f'Solo tienes permiso para agregar botones en el sector «{name}».')
+
+
 def validate_button_sector(plan, identifier, page, position, *, view_box=None):
     sector = button_sector(plan.sectors, identifier, page)
     if sector is None:

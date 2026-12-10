@@ -68,7 +68,8 @@ def inspect_button_file(upload, selected=None, *, preview=False, allow_default=F
         content = csv_workbook(upload)
     else:
         validate_excel(upload)
-        content = upload.read()
+        from .workbook_service import sanitize_col_level
+        content = sanitize_col_level(upload.read())
     workbook = load_workbook(BytesIO(content), read_only=True, data_only=True, keep_links=False)
     try:
         sheets = [sheet.title for sheet in workbook.worksheets if sheet.sheet_state == 'visible']

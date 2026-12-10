@@ -5,7 +5,7 @@ import json
 import hashlib
 import math
 from pathlib import Path, PurePosixPath
-from uuid import UUID
+from uuid import UUID, uuid4
 from zipfile import ZipFile, ZIP_DEFLATED, BadZipFile
 from zlib import error as ZlibError
 
@@ -155,6 +155,60 @@ def finite(value):
 
 
 @transaction.atomic
+def create_offline_pdf(upload, user, draft_json, files):
+    from .button_descriptions import imported_details
+    from .display_settings import clean_display
+    from .maintenance import clean_schedule
+    from .pdf_views import validated_marker
+    from .plan_workbook import add_listing, initialize_button
+    from .sectors import clean_sectors, validate_button_sector
+
+    if Path(upload.name).suffix.lower() != '.pdf' or not 0 < upload.size <= settings.PLAN_UPLOAD_MAX_BYTES:
+        raise ValidationError('Seleccione un PDF con contenido y de hasta 20 MB.')
+    try:
+        draft = json.loads(draft_json)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError('El borrador no contiene datos válidos.') from exc
+    if not isinstance(draft, dict):
+        raise ValidationError('El borrador no contiene datos válidos.')
+    name = draft.get('name', upload.name)
+    if not isinstance(name, str) or not name.strip() or len(name) > 255:
+        raise ValidationError('El nombre del plano no es válido.')
+    markers = draft.get('markers', [])
+    if not isinstance(markers, list) or len(markers) > MAX_PLAN_BUTTONS:
+        raise ValidationError('La lista de botones del plano no es válida.')
+    pages = validate_pdf_source(upload.read())
+    upload.seek(0)
+    sectors = clean_sectors(draft.get('sectors', []), pages=len(pages))
+    display_settings = clean_display(draft.get('display_settings', {}))
+    plan = PdfPlan(name=name.strip(), size=upload.size, pages=pages, sectors=sectors,
+                   display_settings=display_settings, imported_by=user, owner_username=user.get_username())
+    plan.save()
+    listing = files.get('listing')
+    if listing is not None:
+        add_listing(plan, user, listing)
+    categories = list(ButtonCategory.objects.values_list('id', 'name'))
+    category_ids = {str(identifier): identifier for identifier, _ in categories}
+    category_names = {name.casefold(): identifier for identifier, name in categories}
+    for index, item in enumerate(markers):
+        if not isinstance(item, dict):
+            raise ValidationError('La lista de botones del plano no es válida.')
+        values = validated_marker(plan, item)
+        details = imported_details(item)
+        schedule = clean_schedule(item.get('maintenance')) if item.get('maintenance') is not None else {}
+        if schedule.get('next_maintenance') is not None:
+            schedule.update(button_creator=user.get_username(), maintenance_key=uuid4())
+        category_key = str(item['category_id']) if item.get('category_id') is not None else ''
+        category_id = category_ids.get(category_key) or category_names.get((item.get('category_name') or '').casefold())
+        sector_id = validate_button_sector(plan, item.get('sector_id'), values['page'], (values['x'], values['y']))
+        marker = PdfMarker.objects.create(plan=plan, sector_id=sector_id, category_id=category_id,
+                                          **values, **details, **schedule)
+        sheet = files.get(f'marker_{index}')
+        initialize_button(marker, user, 'upload' if sheet is not None else 'blank', sheet)
+    plan.source.save(upload.name, upload)
+    return plan
+
+
 def import_shared_project(plan, source, markers, books, manifest, user, *, restore_maintenance=False):
     from .sectors import button_sector, clean_sectors
     plan.sectors = clean_sectors(manifest.get('sectors', []), pages=len(plan.pages))

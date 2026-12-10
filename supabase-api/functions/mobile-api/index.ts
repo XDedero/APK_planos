@@ -211,18 +211,21 @@ async function changePassword(user:any,value:any) {
   });
   return {changed:true};
 }
-async function projectEditLevel(user:any,key:string,owner:string) {
-  if(user.role==="administrator") return 'full';
-  if(user.role!=="worker") return null;
-  if(owner===user.username) return 'full';
+async function projectEditGrant(user:any,key:string,owner:string) {
+  if(!['administrator','worker'].includes(user.role)) return {level:null,sector_id:''};
+  if(user.primary_administrator||owner===user.username) return {level:'full',sector_id:''};
   const uid=await userId(user);
-  const [grant]=await q(`SELECT to_jsonb(g)->>'level' AS level
+  const [grant]=await q(`SELECT to_jsonb(g)->>'level' AS level,to_jsonb(g)->>'sector_id' AS sector_id
     FROM ${table(tenant(user),'mobileApp_planeditgrant')} g WHERE user_id=$1 AND cloud_key=$2`,[uid,key]);
-  return grant ? grant.level === 'full' ? 'full' : 'add' : null;
+  if(grant?.level==='sector') return {level:'sector',sector_id:grant.sector_id||''};
+  const level=user.role==='administrator' || grant?.level==='full' ? 'full' : grant ? 'add' : null;
+  return {level,sector_id:''};
 }
 
-async function canEdit(user:any,key:string,owner:string) {
-  return (await projectEditLevel(user,key,owner)) !== null;
+async function canEdit(user:any,key:string,owner:string,sectorId?:string) {
+  const grant=await projectEditGrant(user,key,owner);
+  if(grant.level==='sector') return Boolean(grant.sector_id) && grant.sector_id===sectorId;
+  return grant.level!==null;
 }
 async function credentials(user:any) {
   const rows=await q(`SELECT a.account_id,s.decrypted_secret,d.root_id,d.folder_ids FROM ${central('drivestorageaccount')} a
@@ -260,10 +263,11 @@ async function projects(user:any) {
     const original=await q(`SELECT p.owner_username,u.username FROM ${table(tenant(user),'mobileApp_pdfplan')} p LEFT JOIN ${table(tenant(user),'auth_user')} u ON u.id=p.imported_by_id WHERE p.cloud_origin=$1 OR p.cloud_key=$2 LIMIT 1`,[row.drive_file_id,row.association_key]);
     const owner=original[0]?.owner_username||original[0]?.username||mobile.find((r:any)=>r.project_key===row.association_key)?.owner_username||'';
     const ownerName=!owner||owner==='remote-owner-unknown'?'':(ownerNames.get(owner)||owner);
-    const editLevel=await projectEditLevel(user,row.association_key,owner);
+    const grant=await projectEditGrant(user,row.association_key,owner);
     result.push({id:row.drive_file_id,projectKey:row.association_key,name:row.name,kind:'pdf',date:row.excel_date||row.imported_at,
       source:row.drive_file_id,workbook:row.excel_id,owner_username:owner,owner_name:ownerName,
-      revision:String(row.excel_date||row.imported_at),can_edit:editLevel!==null,edit_level:editLevel,size:Number(row.size_bytes)});
+      revision:String(row.excel_date||row.imported_at),can_edit:grant.level!==null,edit_level:grant.level,
+      edit_sector_id:grant.sector_id,size:Number(row.size_bytes)});
   }
   return result;
 }
@@ -284,10 +288,23 @@ async function editGrants(user:any,id:string,req:Request) {
   const item=(await projects(user)).find((candidate:any)=>candidate.id===id||candidate.projectKey===id);
   requireValue(item && ['administrator','worker'].includes(user.role) && (item.owner_username===user.username || user.primary_administrator),
     'Solo el dueño del plano o el administrador principal puede gestionar estos permisos.',403);
-  const members=(await directory(user)).filter((member:any)=>member.username!==user.username && ['administrator','worker'].includes(member.role));
+  const members=(await directory(user)).filter((member:any)=>member.username!==user.username &&
+    member.username!==item.owner_username && !member.primary_administrator && ['administrator','worker'].includes(member.role));
   const schema=tenant(user), grants=table(schema,'mobileApp_planeditgrant');
-  const supportsLevels=(await q(`SELECT 1 FROM information_schema.columns
-    WHERE table_schema=$1 AND table_name='mobileApp_planeditgrant' AND column_name='level'`,[schema])).length===1;
+  const columns=await q(`SELECT column_name FROM information_schema.columns
+    WHERE table_schema=$1 AND table_name='mobileApp_planeditgrant' AND column_name IN ('level','sector_id')`,[schema]);
+  const supportsLevels=columns.some(row=>row.column_name==='level');
+  const supportsSectors=supportsLevels&&columns.some(row=>row.column_name==='sector_id');
+  const sectorsById=new Map<string,{id:string,name:string,page:number}>();
+  if(supportsSectors) {
+    const [plan]=await q(`SELECT to_jsonb(p)->'sectors' AS sectors FROM ${table(schema,'mobileApp_pdfplan')} p
+      WHERE (p.cloud_origin=$1 OR p.cloud_key=$2) AND p.draft_of_id IS NULL ORDER BY p.imported_at DESC LIMIT 1`,[item.source,item.projectKey]);
+    const [published]=await q(`SELECT manifest->'sectors' AS sectors FROM app_mobile.projects
+      WHERE company_id=$1::uuid AND project_key=$2 AND deleted_at IS NULL`,[user.company_id,item.projectKey]);
+    for(const sector of [...(Array.isArray(plan?.sectors)?plan.sectors:[]),...(Array.isArray(published?.sectors)?published.sectors:[])]) {
+      if(typeof sector?.id==='string') sectorsById.set(sector.id,{id:sector.id,name:sector.name,page:sector.page||1});
+    }
+  }
   if(req.method==='POST') {
     const value=await body(req);
     requireValue(supportsLevels, 'Los permisos por nivel aún no están disponibles en esta empresa.',503);
@@ -296,38 +313,58 @@ async function editGrants(user:any,id:string,req:Request) {
     const byLevel=Object.hasOwn(value,'grants');
     const entries=byLevel?value.grants:Array.isArray(value.user_ids)?value.user_ids.map((user_id:any)=>({user_id,level:'add'})):null;
     requireValue(Array.isArray(entries)&&entries.length<=1000,'Seleccione una lista válida de usuarios.');
-    const requested=new Map<string,string>();
+    const requested=new Map<string,{level:string,sector_id:string}>();
     for(const entry of entries) {
       const uid=String(entry?.user_id);
-      requireValue(Number.isSafeInteger(entry?.user_id)&&permitted.has(uid)&&!requested.has(uid)&&['add','full'].includes(entry?.level),
+      const level=entry?.level;
+      requireValue(Number.isSafeInteger(entry?.user_id)&&permitted.has(uid)&&!requested.has(uid)&&['add','full','sector'].includes(level),
         'Solo puedes autorizar trabajadores o administradores activos de tu empresa con un nivel válido.');
-      requested.set(uid, entry.level);
+      const sectorId=level==='sector'?entry.sector_id:'';
+      requireValue(level!=='sector'||(supportsSectors&&sectorsById.has(sectorId)), 'Seleccione un sector publicado del plano.');
+      requested.set(uid,{level,sector_id:sectorId});
     }
     await db.begin(async tx=>{
       await tx.unsafe('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[user.company_id+'/'+item.projectKey]);
       await tx.unsafe(`SELECT id FROM ${table(schema,'mobileApp_pdfplan')}
         WHERE cloud_key=$1 AND draft_of_id IS NULL FOR UPDATE`,[item.projectKey]);
-      const previous=await tx.unsafe(`SELECT user_id::text AS user_id,level FROM ${grants} WHERE cloud_key=$1 FOR UPDATE`,[item.projectKey]);
-      for(const grant of previous) {
-        if(!byLevel && requested.has(grant.user_id)) requested.set(grant.user_id,grant.level);
-        const level=requested.get(grant.user_id);
-        if(!level || (grant.level==='full' && level==='add')) {
-          for(const model of ['mobileApp_pdfplan','mobileApp_plan']) {
-            const plans=table(schema,model);
-            await tx.unsafe(`UPDATE ${plans} AS draft SET draft_version='permission_changed' FROM ${plans} AS original
-              WHERE draft.draft_of_id=original.id AND original.cloud_key=$1 AND draft.draft_user_id=$2`,[item.projectKey,grant.user_id]);
-          }
+      const previous=await tx.unsafe(`SELECT user_id::text AS user_id,level,COALESCE(to_jsonb(g)->>'sector_id','') AS sector_id
+        FROM ${grants} g WHERE cloud_key=$1 FOR UPDATE`,[item.projectKey]);
+      const previousUsers=new Set(previous.map(grant=>grant.user_id));
+      const rank:Record<string,number>={sector:1,add:2,full:3};
+      const invalidate=async (uid:string)=>{
+        for(const model of ['mobileApp_pdfplan','mobileApp_plan']) {
+          const plans=table(schema,model);
+          await tx.unsafe(`UPDATE ${plans} AS draft SET draft_version='permission_changed' FROM ${plans} AS original
+            WHERE draft.draft_of_id=original.id AND original.cloud_key=$1 AND draft.draft_user_id=$2`,[item.projectKey,uid]);
         }
-        if(!level) await tx.unsafe(`DELETE FROM ${grants} WHERE cloud_key=$1 AND user_id=$2`,[item.projectKey,grant.user_id]);
+      };
+      for(const grant of previous) {
+        if(!byLevel && requested.has(grant.user_id)) requested.set(grant.user_id,{level:grant.level,sector_id:grant.sector_id});
+        const next=requested.get(grant.user_id);
+        if(!next || rank[next.level]<rank[grant.level] || (next.level==='sector' && next.sector_id!==grant.sector_id))
+          await invalidate(grant.user_id);
+        if(!next) await tx.unsafe(`DELETE FROM ${grants} WHERE cloud_key=$1 AND user_id=$2`,[item.projectKey,grant.user_id]);
       }
-      for(const [uid,level] of requested) await tx.unsafe(`INSERT INTO ${grants}(cloud_key,user_id,level) VALUES ($1,$2,$3)
-        ON CONFLICT (cloud_key,user_id) DO UPDATE SET level=EXCLUDED.level`,[item.projectKey,uid,level]);
+      for(const [uid,grant] of requested) {
+        if(grant.level==='sector'&&!previousUsers.has(uid)) await invalidate(uid);
+        if(supportsSectors) {
+          await tx.unsafe(`INSERT INTO ${grants}(cloud_key,user_id,level,sector_id) VALUES ($1,$2,$3,$4)
+            ON CONFLICT (cloud_key,user_id) DO UPDATE SET level=EXCLUDED.level,sector_id=EXCLUDED.sector_id`,
+            [item.projectKey,uid,grant.level,grant.sector_id]);
+        } else {
+          await tx.unsafe(`INSERT INTO ${grants}(cloud_key,user_id,level) VALUES ($1,$2,$3)
+            ON CONFLICT (cloud_key,user_id) DO UPDATE SET level=EXCLUDED.level`,[item.projectKey,uid,grant.level]);
+        }
+      }
     });
   }
-  const current = new Map((await q(`SELECT user_id,to_jsonb(g)->>'level' AS level FROM ${grants} g WHERE cloud_key=$1`,[item.projectKey]))
-    .map((grant:any)=>[String(grant.user_id),grant.level==='full'?'full':'add']));
-  return {supports_levels:supportsLevels,users:members.map((member:any)=>({id:Number(member.id),name:[member.first_name,member.last_name].filter(Boolean).join(' ')||member.username,
-    username:member.username,can_edit:current.has(String(member.id)),level:current.get(String(member.id))||''}))};
+  const current = new Map((await q(`SELECT user_id,to_jsonb(g)->>'level' AS level,to_jsonb(g)->>'sector_id' AS sector_id
+    FROM ${grants} g WHERE cloud_key=$1`,[item.projectKey])).map((grant:any)=>[String(grant.user_id),grant]));
+  return {supports_levels:supportsLevels,supports_sectors:supportsSectors,sectors:[...sectorsById.values()],users:members.map((member:any)=>{
+    const grant=current.get(String(member.id));
+    return {id:Number(member.id),name:[member.first_name,member.last_name].filter(Boolean).join(' ')||member.username,
+      username:member.username,can_edit:Boolean(grant),level:grant?.level||(grant?'add':''),sector_id:grant?.sector_id||''};
+  })};
 }
 async function projectMetadata(user:any,id:string) {
   const item=await project(user,id),schema=mirror(user);
@@ -448,7 +485,7 @@ Deno.serve(async(req:Request)=>{
   try {
     const url = new URL(req.url);
     const pathname=url.pathname.replace(/^.*\/mobile-api(?:-v2)?(?=\/|$)/,'').replace(/\/$/,'')||'/';
-    if(pathname==='/health') return response({status:'ok',protocol:2,features:['inbox','maintenance-reports','account-administration','plan-edit-levels','maintenance-defects','defect-repairs']});
+    if(pathname==='/health') return response({status:'ok',protocol:2,features:['inbox','maintenance-reports','account-administration','plan-edit-levels','plan-edit-sectors','maintenance-defects','defect-repairs']});
     if(pathname==='/auth/login'&&req.method==='POST') {
       const data=await body(req);
       requireValue(typeof data.identifier==='string'&&typeof data.password==='string'&&data.password.length<=256,'Ingresa usuario y contraseña.');

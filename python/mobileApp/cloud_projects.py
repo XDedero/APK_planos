@@ -297,6 +297,27 @@ def drive_pair_version(project):
     return values if all(isinstance(value, str) and value for value in values) else None
 
 
+def drive_pair_checksums(project):
+    fields = ('projectKey', 'id', 'pdfChecksum', 'excelId', 'excelChecksum')
+    values = [project.get(field) for field in fields]
+    if not all(isinstance(value, str) and value for value in values):
+        return None
+    return [values[0], values[1], values[2].lower(), values[3], values[4].lower()]
+
+
+def drive_pair_matches(plan, remote):
+    base_state = plan.cloud_base_state or {}
+    saved_checksums = base_state.get('drive_checksums')
+    latest_checksums = drive_pair_checksums(remote)
+    if saved_checksums and latest_checksums:
+        return saved_checksums == latest_checksums
+    previous = base_state.get('drive_pair')
+    latest = drive_pair_version(remote)
+    if previous and latest:
+        return previous == latest
+    return workbook_version(remote) == plan.cloud_workbook_version
+
+
 def snapshot_identity(project, metadata, portable):
     transport_fields = {'pdfChecksum', 'excelChecksum'}
     stable_project = {key: value for key, value in project.items() if key not in transport_fields}
@@ -357,14 +378,20 @@ def open_cloud_project(pdf_id, user, replace_plan=None):
     from .views import validate_excel
 
     candidates = PdfPlan.objects.filter(cloud_origin=pdf_id, cloud_snapshot__isnull=False)
-    candidates = [plan for plan in candidates if (plan.cloud_base_state or {}).get('drive_pair')
+    candidates = [plan for plan in candidates
+                  if ((plan.cloud_base_state or {}).get('drive_checksums') or (plan.cloud_base_state or {}).get('drive_pair'))
                   and can_access_plan(user, plan)]
     if candidates:
         reference = cloud_project_reference(pdf_id)
         if not reference or not reference.get('excelId'):
             raise CloudUnavailable('El par PDF y Excel ya no está disponible en la nube.')
+        latest_checksums = drive_pair_checksums(reference)
         version = drive_pair_version(reference)
-        previous = next((plan for plan in candidates if plan.cloud_base_state['drive_pair'] == version), None)
+        previous = next((
+            plan for plan in candidates
+            if (latest_checksums and (plan.cloud_base_state or {}).get('drive_checksums') == latest_checksums)
+            or (version and (plan.cloud_base_state or {}).get('drive_pair') == version)
+        ), None)
         if previous:
             if replace_plan and previous.pk != replace_plan.pk:
                 _replace_cached_plan(replace_plan, previous)
@@ -375,6 +402,7 @@ def open_cloud_project(pdf_id, user, replace_plan=None):
     # Only the embedded manifest binds the configuration to the exact Drive
     # bytes. Legacy projects can get independent metadata updates in Supabase.
     pair = drive_pair_version(project) if portable and project.get('pdfChecksum') and project.get('excelChecksum') else None
+    checksums = drive_pair_checksums(project) if portable else None
     identity = snapshot_identity(project, metadata, portable)
     previous = PdfPlan.objects.filter(cloud_snapshot=identity).first()
     if replace_plan and previous and previous.pk != replace_plan.pk:
@@ -384,8 +412,13 @@ def open_cloud_project(pdf_id, user, replace_plan=None):
         fields = {}
         if not previous.cloud_workbook_version:
             fields.update(cloud_origin=pdf_id, cloud_workbook_version=version)
-        if pair and previous.cloud_base_state:
-            fields['cloud_base_state'] = {**previous.cloud_base_state, 'drive_pair': pair}
+        if (pair or checksums) and previous.cloud_base_state:
+            updated_state = dict(previous.cloud_base_state)
+            if pair:
+                updated_state['drive_pair'] = pair
+            if checksums:
+                updated_state['drive_checksums'] = checksums
+            fields['cloud_base_state'] = updated_state
         if fields:
             PdfPlan.objects.filter(pk=previous.pk).update(**fields)
             for key, value in fields.items():
@@ -445,6 +478,8 @@ def open_cloud_project(pdf_id, user, replace_plan=None):
             plan.cloud_base_state = capture_base_state(plan, bundle)
             if pair:
                 plan.cloud_base_state['drive_pair'] = pair
+            if checksums:
+                plan.cloud_base_state['drive_checksums'] = checksums
             plan.save(update_fields=['cloud_base_state'])
             if replace_plan and replace_plan.pk != plan.pk:
                 _replace_cached_plan(replace_plan, plan, content=bundle)

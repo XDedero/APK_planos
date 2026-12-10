@@ -1,12 +1,24 @@
 """Private working copies; publishing remains an explicit Guardar plano action."""
 from copy import copy, deepcopy
+from xml.etree import ElementTree
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.shortcuts import get_object_or_404
 
 from .models import LatestMaintenance, Motor, PdfMarker, PdfPlan, Plan, PlanWorkbookSheet, SavedProject, WorkbookDocument
 
 PERMISSION_CHANGED = 'permission_changed'
+
+
+def lock_plan_for_button_creation(queryset, plan_id):
+    parent_id = get_object_or_404(queryset.values_list('draft_of_id', flat=True), pk=plan_id)
+    original = get_object_or_404(queryset.select_for_update(), pk=parent_id or plan_id)
+    if not parent_id:
+        return original
+    draft = get_object_or_404(queryset.select_for_update(), pk=plan_id)
+    draft.draft_of = original
+    return draft
 
 
 def saved_version(plan):
@@ -64,7 +76,7 @@ def copy_document(document, memo):
     return clone
 
 
-def copy_markers(source, destination, documents, previous=None):
+def copy_markers(source, destination, documents, previous=None, *, additions=None):
     from .maintenance import keep_approved_date
     from .maintenance_assignments import eligible_users
     from .maintenance_defects import notify_defects
@@ -80,7 +92,11 @@ def copy_markers(source, destination, documents, previous=None):
     maintenance_changes, defect_changes = [], []
     latest = LatestMaintenance.objects.in_bulk({marker.maintenance_key for marker in existing.values()
                                                if marker.maintenance_key}) if publishing else {}
-    for marker in getattr(source, related).select_related('workbook', 'source_workbook'):
+    if additions is not None:
+        result.update(previous)
+        retained.extend(existing)
+    source_buttons = additions if additions is not None else getattr(source, related).select_related('workbook', 'source_workbook')
+    for marker in source_buttons:
         values = {f.attname: deepcopy(getattr(marker, f.attname)) for f in model._meta.concrete_fields
                   if not f.primary_key and f.name not in ('plan', 'workbook', 'source_workbook')}
         values['workbook'] = copy_document(marker.workbook, documents)
@@ -141,6 +157,29 @@ def validate_maintenance_assignments(draft, original):
         raise ValidationError('Completa la fecha y la frecuencia de mantención de los botones nuevos o reasignados.')
 
 
+def publish_sector_additions(draft, original, additions, user):
+    from .plan_workbook import _append, ensure_workbook
+
+    documents = {}
+    if draft.workbook_id and additions:
+        workbook = ensure_workbook(original, user)
+        documents[draft.workbook_id] = workbook
+        existing_sheets = set(workbook.plan_sheets.values_list('name', flat=True))
+        added_sheets = {}
+        for button in additions:
+            name = button.sheet_name
+            if button.workbook_id != draft.workbook_id or not name or name in existing_sheets:
+                continue
+            if name not in added_sheets:
+                sheet = draft.workbook.plan_sheets.get(name=name, is_listing=False)
+                added_sheets[name] = _append(workbook, draft.workbook.content, name, user,
+                                             origin=sheet.origin_uuid, deduplicate=False).name
+            button.sheet_name = added_sheets[name]
+            if isinstance(button, Motor):
+                button.excel_sheets = [button.sheet_name]
+    return copy_markers(draft, original, documents, draft.draft_markers, additions=additions)
+
+
 @transaction.atomic
 def working_copy(original, user):
     from .authorization import can_edit_plan
@@ -168,21 +207,53 @@ def working_copy(original, user):
 
 def publish_draft(draft, user):
     """Called inside the save transaction. Recheck access and prevent lost saves."""
-    from .authorization import can_edit_plan
+    from .authorization import plan_edit_grant
+    from .models import PlanEditGrant
+
     original = type(draft).objects.select_for_update().get(pk=draft.draft_of_id)
-    if draft.draft_user_id != user.pk or not can_edit_plan(user, original):
+    level, allowed_sector = plan_edit_grant(user, original)
+    if draft.draft_user_id != user.pk or level not in ('add', 'sector', 'full'):
         raise ValidationError('El permiso de edición de este plano ya no está disponible.')
     draft.refresh_from_db(from_queryset=type(draft).objects.select_for_update())
     if draft.draft_version == PERMISSION_CHANGED:
         raise ValidationError('Tu permiso sobre este plano cambió. Reabre el plano para trabajar con el permiso actual.', code='draft_conflict')
     if saved_version(original) != draft.draft_version:
         raise ValidationError('Otro usuario guardó una versión más reciente. Reabra el plano antes de guardar; su borrador se conserva.', code='draft_conflict')
+    if level == 'sector':
+        from .sectors import validate_button_sector
+
+        if draft.name != original.name or draft.sectors != original.sectors or draft.display_settings != original.display_settings:
+            raise ValidationError('Tu permiso no permite modificar los sectores ni la estructura del plano.')
+        related = 'motors' if isinstance(original, Plan) else 'markers'
+        existing_ids = set(getattr(original, related).values_list('pk', flat=True))
+        mapped_ids = {pk for pk in (draft.draft_markers or {}).values() if pk is not None}
+        if mapped_ids != existing_ids:
+            raise ValidationError('Tu permiso no permite eliminar botones existentes del plano.')
+        additions = list(getattr(draft, related).exclude(pk__in=draft.draft_markers).select_related('workbook', 'source_workbook'))
+        view_box = tuple(map(float, ElementTree.fromstring(original.svg).attrib['viewBox'].split())) if related == 'motors' else None
+        for button in additions:
+            if button.sector_id != allowed_sector:
+                raise ValidationError('Solo puedes guardar botones nuevos dentro del sector autorizado.')
+            if related == 'motors':
+                validate_button_sector(original, allowed_sector, 1, (button.svg_x, button.svg_y), view_box=view_box)
+            else:
+                validate_button_sector(original, allowed_sector, button.page, (button.x, button.y))
     validate_maintenance_assignments(draft, original)
+    if level == 'sector':
+        draft.draft_markers = publish_sector_additions(draft, original, additions, user)
+        return original
     documents = {}
     for field in ('name', 'sectors', 'display_settings'):
         setattr(original, field, deepcopy(getattr(draft, field)))
     original.workbook = copy_document(draft.workbook, documents)
     original.listing = copy_document(draft.listing, documents)
     original.save(update_fields=['name', 'sectors', 'display_settings', 'workbook', 'listing'])
+    valid_sectors = {row['id'] for row in (original.sectors or []) if isinstance(row, dict) and 'id' in row}
+    stale_grants = PlanEditGrant.objects.filter(
+        cloud_key=original.cloud_key, level=PlanEditGrant.Level.SECTOR,
+    ).exclude(sector_id__in=valid_sectors)
+    revoked = list(stale_grants.values_list('user_id', flat=True))
+    if revoked:
+        original.drafts.filter(draft_user_id__in=revoked).exclude(pk=draft.pk).update(draft_version=PERMISSION_CHANGED)
     draft.draft_markers = copy_markers(draft, original, documents, draft.draft_markers)
     return original

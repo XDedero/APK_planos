@@ -59,7 +59,7 @@
     legend.className='plan-sector-legend';legend.hidden=true;
     legend.setAttribute('aria-label','Leyenda de sectores');
     let current=null,layer=null,selecting=false,editing=null,gesture=null,vertexTap=null,saving=false,paint=false,memberSector=null,configTarget=null;
-    const canAdd=()=>Boolean(current?.plan.permissions?.can_assign);
+    const canAdd=()=>Boolean(current?.plan.permissions?.can_create_sectors ?? current?.plan.permissions?.can_assign);
     const editable=()=>Boolean(current?.plan.permissions?.can_edit_sectors);
     const selectable=()=>selecting && editable() && !editing && !saving && !current.isBusy?.() &&
         !current.viewer.placing && !current.viewer.moving;
@@ -260,7 +260,7 @@
         const send=async()=>{
             const response=await fetch(context.plan.sectors_url,{credentials:'same-origin',cache:'no-store',
                 ...(body?{method:'POST',headers:{'Content-Type':'application/json','X-CSRFToken':csrfToken()},body:JSON.stringify(body)}:{})});
-            const data=await response.json();
+            const data=await response.json().catch(()=>({}));
             if(!response.ok) {
                 const error=new Error(data.error||'No se pudieron guardar los sectores.');
                 error.status=response.status;
@@ -309,6 +309,11 @@
         return button.sector_id ?? SectorGeometry.sectorAt(current.plan.sectors||[],planPoint(button))?.id ?? '';
     }
     function placementError(sectorId, position) {
+        const allowed = current?.plan.permissions?.allowed_sector_id;
+        if (allowed && sectorId !== allowed) {
+            const sector = current.plan.sectors?.find(item => item.id === allowed);
+            return sector ? `Coloca el botón dentro del sector «${sector.name}».` : 'El sector asignado ya no está disponible.';
+        }
         if(!sectorId) return '';
         const sector=current?.plan.sectors?.find(item=>item.id===sectorId);
         const d=dimensions();

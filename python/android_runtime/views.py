@@ -252,8 +252,14 @@ def edit_grants(request, kind, plan_id):
             if not reply.get('supports_levels'):
                 return JsonResponse({'error': 'El servicio compartido aún no admite permisos por nivel.'}, status=503)
             data = json.loads(request.body)
-            requested_grants(data)
+            if not isinstance(data, dict):
+                raise ValidationError('Seleccione una lista válida de usuarios.')
+            sectors = {row['id']: row for row in (plan.sectors or []) if isinstance(row, dict) and 'id' in row}
+            grants = requested_grants(data, sectors)
+            if any(level == 'sector' for level, _ in grants.values()) and not reply.get('supports_sectors'):
+                return JsonResponse({'error': 'El servicio compartido aún no admite permisos por sector.'}, status=503)
             reply = remote(url, data, method='POST', timeout=12)
+        reply.setdefault('supports_sectors', False)
         return JsonResponse(reply)
     except (CloudError, ValidationError, ValueError) as exc:
         return error(exc)
@@ -264,16 +270,17 @@ def cache_project_grant(item, user, plan):
     from mobileApp.plan_drafts import PERMISSION_CHANGED
 
     grants = PlanEditGrant.objects.filter(user=user, cloud_key=plan.cloud_key)
-    previous = grants.values_list('level', flat=True).first()
+    previous = grants.values_list('level', 'sector_id').first()
     level = item.get('edit_level')
     if 'edit_level' not in item and item.get('can_edit'):
         level = PlanEditGrant.Level.ADD
-    if level == previous:
+    sector_id = (item.get('edit_sector_id') or '') if level == PlanEditGrant.Level.SECTOR else ''
+    if previous == (level, sector_id) or (previous is None and level is None):
         return
-    if previous and level != PlanEditGrant.Level.FULL:
+    if level == PlanEditGrant.Level.SECTOR or (previous and level != PlanEditGrant.Level.FULL):
         plan.drafts.filter(draft_user=user).update(draft_version=PERMISSION_CHANGED)
     if level in PlanEditGrant.Level.values:
-        PlanEditGrant.objects.update_or_create(user=user, cloud_key=plan.cloud_key, defaults={'level': level})
+        grants.update_or_create(user=user, cloud_key=plan.cloud_key, defaults={'level': level, 'sector_id': sector_id})
     else:
         grants.delete()
 

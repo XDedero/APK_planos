@@ -37,6 +37,8 @@ export function createPublications(d) {
       check(typeof sheet.is_listing==='boolean'&&typeof sheet.is_primary==='boolean'&&Number.isInteger(sheet.listing_order),'El tipo de hoja no es válido.');
     }
     check(['template','imported'].includes(m.workbook_mode)&&Array.isArray(m.sectors||[])&&(m.sectors||[]).length<=200,'La configuración del proyecto no es válida.');
+    if(value.edit_sector_id!==undefined)
+      check(uuid(value.edit_sector_id)&&m.sectors?.some(sector=>sector.id===value.edit_sector_id),'El sector autorizado no está en el plano.',403);
     check(Array.isArray(value.pages)&&value.pages.length>0&&value.pages.length<=1000,'Las páginas del PDF no son válidas.');
     for(const b of m.markers)check(Number.isInteger(b.page)&&b.page>0&&b.page<=value.pages.length&&Number.isFinite(b.x)&&b.x>=0&&b.x<=1&&Number.isFinite(b.y)&&b.y>=0&&b.y<=1&&typeof b.sheet==='string'&&(!b.sheet||names.has(b.sheet)),'Un botón apunta a una página o ficha inexistente.');
     for(const role of ['source','workbook'])check(Number.isSafeInteger(value.files?.[role]?.size)&&value.files[role].size>0&&value.files[role].size<=(role==='source'?20:100)*1024*1024&&/^[a-f0-9]{32}$/.test(value.files[role].md5)&&/^[a-f0-9]{64}$/.test(value.files[role].sha256),'El tamaño o la verificación del archivo no es válido.');
@@ -54,7 +56,7 @@ export function createPublications(d) {
     const listed=(await projects(user)).find(p=>p.projectKey===value.project_key);
     const existing=listed?await project(user,listed.id):null;
     if(existing) {
-      check(await canEdit(user,value.project_key,existing.owner_username),'No tienes permiso de edición en este plano.',403);
+      check(await canEdit(user,value.project_key,existing.owner_username,value.edit_sector_id),'El permiso de edición cambió. Se conserva tu copia local.',403);
       check(value.base_revision===existing.revision||value.base_revision===existing.legacy_revision,'El proyecto cambió en la nube. Se conserva tu copia local para revisar los cambios.',409);
       check(existing.sourceMetadata.md5Checksum===value.files.source.md5&&Number(existing.sourceMetadata.size)===value.files.source.size,'El PDF original cambió. Importa el nuevo PDF como otro proyecto.',409);
     } else check(!value.base_revision,'El proyecto fue eliminado de la nube. Tu copia local se conserva.',409);
@@ -97,6 +99,8 @@ export function createPublications(d) {
   async function upload(user,id,role,req) {
     const op=await ownedOperation(user,id),declared=op.payload.files?.[role];
     check(op.kind==='project'&&['source','workbook'].includes(role)&&declared,'Archivo ajeno a esta publicación.');
+    if(op.payload.edit_sector_id)
+      check(await canEdit(user,op.entity,op.payload.owner_username,op.payload.edit_sector_id),'El sector autorizado cambió. Se conserva tu copia local.',403);
     if(existingSource(op,role)||op.uploads[role]?.file)return {offset:declared.size};
     const match=/^bytes (\d+)-(\d+)\/(\d+)$/.exec(req.headers.get('content-range')||'');
     check(match&&Number(match[3])===declared.size&&Number(match[2])>=Number(match[1])&&Number(match[2])<declared.size&&Number(match[2])-Number(match[1])+1<=1024*1024,'Bloque de subida no válido.');
@@ -147,7 +151,7 @@ export function createPublications(d) {
   async function commit(user,value) {
     const op=await ownedOperation(user,value.operation_id);if(op.state==='committed')return op.receipt;
     check(op.kind==='project','Tipo de operación no válido.');
-    check(await canEdit(user,op.entity,op.payload.owner_username),'Ya no tienes permiso para publicar este plano.',403);
+    check(await canEdit(user,op.entity,op.payload.owner_username,op.payload.edit_sector_id),'Ya no tienes permiso para publicar este plano.',403);
     const files={};
     for(const role of ['source','workbook']) {
       const uploaded=existingSource(op,role)||op.uploads[role]?.file;
@@ -209,7 +213,8 @@ export function createPublications(d) {
     let op;
     if(prior.length) {op=await ownedOperation(user,value.operation_id);check(op.kind==='delete'&&op.payload.id===id,'La operación corresponde a otro proyecto.',409);if(op.state==='committed')return op.receipt;}
     const item=op?.payload.item||await project(user,id);
-    check(user.role==='administrator'||(user.role==='worker'&&item.owner_username===user.username),'Solo el creador o un administrador puede eliminar este proyecto.',403);
+    check((user.role==='administrator'||(user.role==='worker'&&item.owner_username===user.username))
+      && await canEdit(user,item.projectKey,item.owner_username),'Solo el creador o un administrador con edición total puede eliminar este proyecto.',403);
     if(!op) {
       check(!value.base_revision||value.base_revision===item.revision,'El proyecto cambió. Revisa la versión actual antes de eliminarlo.',409);
       // An explicit deletion may cancel this same account's unfinished save.

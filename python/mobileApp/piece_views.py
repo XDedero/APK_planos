@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404
 from django.urls import reverse
@@ -15,7 +16,8 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from .access import api_permissions, can_edit_workbook, capabilities
-from .models import SavedPiece, PieceDeletion, WorkbookDocument
+from .authorization import can_edit_plan_fully, prefetch_plan_edit_keys
+from .models import PdfPlan, Plan, SavedPiece, PieceDeletion, WorkbookDocument
 from .motor_service import inspect_motor, known_motor, motor_name, read_origin, stamp_origin
 from .pdf_views import error_response, json_body, workbook_data
 from .workbook_service import positive_integer
@@ -79,6 +81,91 @@ def saved_pieces(request):
         'categories':list(ButtonCategory.objects.values('id','name')), 'next_offset': offset+100 if offset+100 < total else None})
 
 
+@require_GET
+@api_permissions()
+def piece_source_plans(request):
+    prefetch_plan_edit_keys(request.user)
+    plans = []
+    for kind, model in (('pdf', PdfPlan), ('dxf', Plan)):
+        for plan in published_piece_sources(model):
+            if can_edit_plan_fully(request.user, plan):
+                plans.append({'id': plan.pk, 'name': plan.name, 'kind': kind,
+                              'buttons_url': reverse('piece_source_buttons', args=[kind, plan.pk])})
+    return JsonResponse({'plans': sorted(plans, key=lambda plan: plan['name'].casefold())})
+
+
+def published_piece_sources(model):
+    published = Q(saved_project__isnull=False)
+    fields = ['name', 'draft_of_id', 'owner_username', 'imported_by_id', 'cloud_key', 'sectors']
+    if model is PdfPlan:
+        published |= ~Q(cloud_origin='')
+        fields.append('cloud_origin')
+    return model.objects.filter(published, draft_of__isnull=True).only(*fields)
+
+
+def piece_source_plan(user, kind, plan_id):
+    from .project_service import plan_model
+
+    model = plan_model(kind)
+    plan = get_object_or_404(published_piece_sources(model), pk=plan_id)
+    return plan if can_edit_plan_fully(user, plan) else None
+
+
+def button_workbook(button):
+    if button.source_workbook_id and button.source_sheet:
+        return button.source_workbook, button.source_sheet
+    if button.workbook_id and (button.sheet_name or not button.workbook.plan_mode):
+        return button.workbook, button.sheet_name
+    return None, ''
+
+
+@require_GET
+@api_permissions()
+def piece_source_buttons(request, kind, plan_id):
+    from .plan_workbook import markers
+
+    try:
+        plan = piece_source_plan(request.user, kind, plan_id)
+    except ValidationError as exc:
+        return error_response(exc)
+    if plan is None:
+        return error_response('Necesitas edición total en el plano para guardar sus fichas como piezas.', 403)
+    buttons = markers(plan).select_related('workbook', 'source_workbook').defer('workbook__content', 'source_workbook__content').order_by('pk')
+    return JsonResponse({'buttons': [
+        {'id': button.pk, 'number': number, 'name': (button.label if kind == 'pdf' else button.name).strip() or f'Botón {number}',
+         'page': button.page if kind == 'pdf' else None, 'category_id': str(button.category_id) if button.category_id else None}
+        for number, button in enumerate(buttons, 1)
+        if button_workbook(button)[0] is not None or (kind == 'dxf' and button.excel)
+    ]})
+
+
+def plan_button_document(user, kind, plan_id, button_id):
+    from .motor_service import single_sheet
+    from .plan_workbook import markers
+    from .xlsx_package import read_sheet_origins, sheet_names
+
+    plan = piece_source_plan(user, kind, plan_id)
+    if plan is None:
+        return None
+    button = get_object_or_404(markers(plan).select_related('workbook', 'source_workbook'), pk=button_id)
+    document, name = button_workbook(button)
+    if document is not None:
+        content = bytes(document.content)
+    elif kind == 'dxf' and button.excel:
+        with button.excel.open('rb') as stream:
+            content = stream.read()
+    else:
+        raise ValidationError('Este botón no tiene una ficha de Excel.')
+    names = sheet_names(content)
+    name = name or names[0]
+    origin = read_sheet_origins(content).get(name) or (read_origin(content) if len(names) == 1 else None)
+    if len(names) != 1:
+        content = single_sheet(content, name)
+    elif name != names[0]:
+        raise ValidationError('La hoja de Excel asociada al botón ya no está disponible.')
+    return WorkbookDocument(content=content, is_motor=True, origin_uuid=origin)
+
+
 @require_POST
 @api_permissions()
 def register_piece(request):
@@ -98,15 +185,22 @@ def register_piece(request):
             revision = None
         else:
             data = json_body(request)
-            document = get_object_or_404(WorkbookDocument, pk=positive_integer(data.get('workbook_id'), 'Ficha de la pieza'))
-            if not can_edit_workbook(request.user, document):
-                return error_response('Solo el creador del plano o un administrador puede registrar cambios en sus fichas.', 403)
-            revision = positive_integer(data.get('revision'), 'Versión de la ficha')
-            if revision != document.revision:
-                raise RegistrationConflict('La ficha cambió. Recárguela antes de registrar la pieza.')
-            if document.plan_mode in ('template', 'imported'):
-                shared, selected_name = document, data.get('sheet')
-                document = selected_motor_document(shared, selected_name)
+            if not legacy and 'plan_button_id' in data:
+                document = plan_button_document(request.user, data.get('plan_kind'),
+                    positive_integer(data.get('plan_id'), 'Plano'), positive_integer(data['plan_button_id'], 'Botón'))
+                if document is None:
+                    return error_response('Necesitas edición total en el plano para guardar sus fichas como piezas.', 403)
+                revision = None
+            else:
+                document = get_object_or_404(WorkbookDocument, pk=positive_integer(data.get('workbook_id'), 'Ficha de la pieza'))
+                if not can_edit_workbook(request.user, document):
+                    return error_response('Solo el creador del plano o un administrador puede registrar cambios en sus fichas.', 403)
+                revision = positive_integer(data.get('revision'), 'Versión de la ficha')
+                if revision != document.revision:
+                    raise RegistrationConflict('La ficha cambió. Recárguela antes de registrar la pieza.')
+                if document.plan_mode in ('template', 'imported'):
+                    shared, selected_name = document, data.get('sheet')
+                    document = selected_motor_document(shared, selected_name)
         from .piece_service import piece_category, queue_catalog_sync
         from .motor_service import single_sheet
         from .models import ButtonCategory
@@ -171,6 +265,8 @@ def register_piece(request):
         return error_response('Esa pieza o esa ficha ya se guardó. Actualice la sección Piezas guardadas.', status=409)
     except ValidationError as exc:
         return error_response(exc)
+    except OSError:
+        return error_response('La ficha de Excel del botón no está disponible.', 404)
 
 
 @require_POST

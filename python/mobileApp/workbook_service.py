@@ -13,7 +13,7 @@ import posixpath
 import re
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
-from zipfile import ZipFile
+from zipfile import ZipFile, ZIP_DEFLATED
 
 from django.core.exceptions import ValidationError
 from openpyxl import load_workbook
@@ -35,9 +35,45 @@ def positive_integer(value, name, maximum=None):
     return value
 
 
+_COL_TAG_RE = re.compile(rb'<(?:[A-Za-z_][\w.-]*:)?col\b[^>]*>')
+_COL_LEVEL_ATTR_RE = re.compile(rb'\s+level=(?:"[^"]*"|\'[^\']*\')')
+
+
+def sanitize_col_level(content):
+    """Strip non-standard `level` attributes emitted by SheetJS on <col> elements."""
+    raw = bytes(content)
+    changed = False
+    with ZipFile(BytesIO(raw)) as archive:
+        names = archive.namelist()
+        parts = {}
+        for name in names:
+            data = archive.read(name)
+            if name.startswith('xl/worksheets/') and name.endswith('.xml') and b'level=' in data:
+                cleaned = _COL_TAG_RE.sub(lambda match: _COL_LEVEL_ATTR_RE.sub(b'', match.group(0)), data)
+                if cleaned != data:
+                    changed = True
+                    data = cleaned
+            parts[name] = data
+    if not changed:
+        return raw
+    output = BytesIO()
+    with ZipFile(output, 'w', compression=ZIP_DEFLATED) as archive:
+        for name in names:
+            archive.writestr(name, parts[name])
+    return output.getvalue()
+
+
 def load_document(content, *, read_only=True, data_only=False):
+    raw = bytes(content)
     try:
-        return load_workbook(BytesIO(bytes(content)), read_only=read_only, data_only=data_only, keep_links=True)
+        return load_workbook(BytesIO(raw), read_only=read_only, data_only=data_only, keep_links=True)
+    except TypeError as exc:
+        if 'level' in str(exc):
+            try:
+                return load_workbook(BytesIO(sanitize_col_level(raw)), read_only=read_only, data_only=data_only, keep_links=True)
+            except Exception as retry_exc:
+                raise ValidationError('No se pudo leer el libro Excel guardado.') from retry_exc
+        raise ValidationError('No se pudo leer el libro Excel guardado.') from exc
     except Exception as exc:
         raise ValidationError('No se pudo leer el libro Excel guardado.') from exc
 

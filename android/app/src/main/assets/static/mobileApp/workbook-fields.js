@@ -11,7 +11,8 @@
     const listingFields = row => [`C${row}:E${row}`, `F${row}:H${row}`];
     const maxUploadSize = 20 * 1024 * 1024;
     const maxXmlSize = 32 * 1024 * 1024;
-    const zipUrl = document.currentScript.dataset.zipUrl;
+    const { zipUrl, sheetjsUrl, workbookWorkerUrl } = document.currentScript.dataset;
+    const buttonUploadFormats = ['.xlsx', '.xls', '.xlsm', '.xlsb', '.xltx', '.xltm', '.xml', '.ods', '.csv'];
     let zipLibrary;
     const afterMerges = new Set([
         'phoneticPr', 'conditionalFormatting', 'dataValidations', 'hyperlinks', 'printOptions', 'pageMargins',
@@ -161,6 +162,50 @@
         }
     }
 
+    async function normalizeButtonUpload(file) {
+        const extension = file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
+        if (!buttonUploadFormats.includes(extension)) {
+            throw new Error(`Formatos admitidos: ${buttonUploadFormats.join(', ')}.`);
+        }
+        if (!file.size || file.size > maxUploadSize) {
+            throw new Error('El archivo debe tener contenido y pesar como máximo 20 MB.');
+        }
+        if (extension === '.xlsx' || extension === '.csv') return normalizeUpload(file);
+
+        const input = await file.arrayBuffer();
+        const output = await new Promise((resolve, reject) => {
+            const worker = new Worker(workbookWorkerUrl);
+            const timeout = setTimeout(() => {
+                worker.terminate();
+                reject(new Error('El archivo tardó demasiado en convertirse a .xlsx.'));
+            }, 60_000);
+            function finish() {
+                clearTimeout(timeout);
+                worker.terminate();
+            }
+            worker.onmessage = ({ data }) => {
+                finish();
+                if (data.error) reject(new Error(data.error));
+                else resolve(data.output);
+            };
+            worker.onerror = () => {
+                finish();
+                reject(new Error('No se pudo iniciar el conversor de Excel. Recargue la aplicación e intente nuevamente.'));
+            };
+            worker.postMessage({
+                input, extension,
+                zipUrl: new URL(zipUrl, document.baseURI).href,
+                sheetjsUrl: new URL(sheetjsUrl, document.baseURI).href,
+            }, [input]);
+        });
+        if (output.byteLength > maxUploadSize) throw new Error('El Excel convertido supera el límite de 20 MB.');
+        const name = file.name.slice(0, -extension.length) + '.xlsx';
+        return normalizeUpload(new File([output], name, {
+            type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            lastModified: file.lastModified,
+        }));
+    }
+
     async function normalizeWorkbook(zip) {
         const [stringsXml, stylesXml] = await Promise.all([
             readXml(zip.file('xl/sharedStrings.xml')), readXml(zip.file('xl/styles.xml')),
@@ -269,7 +314,7 @@
     }
 
     window.workbookFields = {
-        normalizeUpload, compactCsv,
+        normalizeUpload, normalizeButtonUpload, buttonUploadAccept: buttonUploadFormats.join(','), compactCsv,
         isNotesField: merge => Boolean(merge && mergeKey(merge) === notesKey),
         hasCsvFields: merges => merges.some(merge => csvMergeKeys.has(mergeKey(merge))),
     };

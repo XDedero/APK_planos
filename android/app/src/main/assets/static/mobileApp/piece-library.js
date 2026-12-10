@@ -291,11 +291,20 @@
     create.className = 'modal';
     create.tabIndex = -1;
     create.setAttribute('aria-labelledby', 'pieceCreateTitle');
-    create.innerHTML = `<div class="modal-dialog modal-dialog-centered"><div class="modal-content"><div class="modal-header"><h2 id="pieceCreateTitle" class="modal-title fs-5">Añadir pieza</h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"></button></div><div class="modal-body">
+    create.innerHTML = `<div class="modal-dialog modal-dialog-centered modal-dialog-scrollable"><div class="modal-content"><div class="modal-header"><h2 id="pieceCreateTitle" class="modal-title fs-5">Añadir pieza</h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"></button></div><div class="modal-body">
       <fieldset id="pieceCreateFields">
       <label class="form-label" for="pieceCreateName">Nombre</label><input id="pieceCreateName" class="form-control mb-2" maxlength="120">
       <label class="form-label" for="pieceCreateCategory">Categoría</label><select id="pieceCreateCategory" class="form-select mb-3"></select>
-      <button type="button" id="pieceCreateBlank" class="btn btn-outline-success">Formato predeterminado</button> <button type="button" id="pieceCreateImport" class="btn btn-success">Importar Excel o CSV</button>
+      <div class="d-flex flex-wrap gap-2">
+        <button type="button" id="pieceCreateBlank" class="btn btn-outline-success">Formato predeterminado</button>
+        <button type="button" id="pieceCreateImport" class="btn btn-success">Importar Excel o CSV</button>
+        <button type="button" id="pieceCreateFromPlan" class="btn btn-outline-success" aria-controls="pieceCreatePlanOptions" aria-expanded="false">Guardar botón de un plano</button>
+      </div>
+      <div id="pieceCreatePlanOptions" class="mt-3" hidden>
+        <label for="pieceCreatePlan" class="form-label">Plano</label><select id="pieceCreatePlan" class="form-select mb-2"></select>
+        <label for="pieceCreatePlanButton" class="form-label">Botón con ficha de Excel</label><select id="pieceCreatePlanButton" class="form-select mb-3" disabled></select>
+        <button type="button" id="pieceCreateSavePlanButton" class="btn btn-success" disabled>Guardar pieza</button>
+      </div>
       <p id="pieceCreateFile" class="small text-break mt-3 mb-2" hidden></p>
       <div id="pieceCreateSheetOptions" class="mb-3" hidden><label class="form-label" for="pieceCreateSheet">Hoja que se guardará</label><select id="pieceCreateSheet" class="form-select"></select></div>
       <button type="button" id="pieceCreateSave" class="btn btn-success" hidden>Guardar pieza</button>
@@ -308,6 +317,9 @@
     const createCategory = byId('pieceCreateCategory');
     const createSheet = byId('pieceCreateSheet');
     const createFile = byId('pieceCreateFile');
+    const createPlan = byId('pieceCreatePlan');
+    const createPlanButton = byId('pieceCreatePlanButton');
+    const savePlanButton = byId('pieceCreateSavePlanButton');
     const recordFileInput = byId('motorRecordFileInput');
     let creation = null;
     create.addEventListener('hide.bs.modal', event => {
@@ -412,11 +424,23 @@
         createSheet.value = sheets.length === 1 ? sheets[0].name : '';
     }
 
+    function showPlanPicker(show) {
+        byId('pieceCreatePlanOptions').hidden = !show;
+        byId('pieceCreateFromPlan').setAttribute('aria-expanded', String(show));
+    }
+
+    function resetPlanButtons() {
+        createPlanButton.replaceChildren(new Option('Seleccione un botón', ''));
+        createPlanButton.disabled = savePlanButton.disabled = true;
+    }
+
     byId('btnImportMotorRecord').addEventListener('click', () => {
         creation = { workbook: null, busy: false };
         byId('pieceCreateName').value = '';
         createCategory.replaceChildren();
         displayImportedFile();
+        showPlanPicker(false);
+        resetPlanButtons();
         createController.show();
         createTask('Cargando categorías…', async () => {
             await fillCategories(createCategory);
@@ -440,6 +464,52 @@
     byId('pieceCreateSave').onclick = () => {
         createTask('Guardando pieza…', current => saveImportedPiece(current.workbook, pieceDetails()), finishImport);
     };
+    byId('pieceCreateFromPlan').onclick = () => {
+        createTask('Cargando planos…', async current => {
+            current.workbook = null;
+            displayImportedFile();
+            showPlanPicker(true);
+            createPlan.replaceChildren(new Option('Seleccione un plano', ''));
+            resetPlanButtons();
+            const { plans } = await request('/api/piece-library/plans/');
+            current.plans = plans;
+            plans.forEach((plan, index) => createPlan.append(new Option(`${plan.name} · ${plan.kind.toUpperCase()}`, index)));
+            createStatus.textContent = plans.length ? '' : 'No hay planos guardados con permiso de edición total.';
+        });
+    };
+    createPlan.onchange = () => {
+        resetPlanButtons();
+        const plan = creation?.plans?.[createPlan.value];
+        if (!plan) { createStatus.textContent = ''; return; }
+        createTask('Cargando botones…', async current => {
+            const { buttons } = await request(plan.buttons_url);
+            current.buttons = buttons;
+            for (const button of buttons) {
+                const page = button.page ? ` · Pág. ${button.page}` : '';
+                createPlanButton.append(new Option(`${button.number}. ${button.name}${page}`, button.id));
+            }
+            createPlanButton.disabled = !buttons.length;
+            createStatus.textContent = buttons.length ? '' : 'Este plano no tiene botones con ficha de Excel.';
+        });
+    };
+    createPlanButton.onchange = () => {
+        const button = creation?.buttons?.find(row => String(row.id) === createPlanButton.value);
+        savePlanButton.disabled = !button;
+        if (!button) return;
+        const name = byId('pieceCreateName');
+        if (!name.value.trim() || name.value === creation.suggestedName) name.value = button.name.slice(0, 120);
+        creation.suggestedName = button.name.slice(0, 120);
+        if (!createCategory.value || createCategory.value === creation.suggestedCategory) createCategory.value = button.category_id || '';
+        creation.suggestedCategory = button.category_id || '';
+    };
+    savePlanButton.onclick = () => {
+        createTask('Guardando ficha del botón…', current => {
+            const { name, category } = pieceDetails();
+            const plan = current.plans[createPlan.value];
+            return post('/api/piece-library/register/', { name, category_id: category,
+                plan_kind: plan.kind, plan_id: plan.id, plan_button_id: Number(createPlanButton.value) });
+        }, finishImport);
+    };
     recordFileInput.addEventListener('change', () => {
         const file = recordFileInput.files[0];
         recordFileInput.value = '';
@@ -447,6 +517,7 @@
         createTask('Importando ficha…', async current => {
             const details = pieceDetails();
             current.workbook = null;
+            showPlanPicker(false);
             displayImportedFile();
             const body = new FormData();
             body.append('category_id', details.category);

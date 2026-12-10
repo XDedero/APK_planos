@@ -231,10 +231,15 @@ def saved_project(sender, instance, **kwargs):
     plan=instance.pdf_plan if instance.pdf_plan_id else instance.cad_plan
     key=plan.cloud_key
     reference=RemoteReference.objects.filter(pk=key).first()
+    sector_id = ''
+    if instance.saved_by_id:
+        from mobileApp.authorization import plan_edit_grant
+        _, sector_id = plan_edit_grant(instance.saved_by, plan)
     # Immutable content reference and operation UUID survive process death.
     PendingOperation.objects.create(entity=key,kind='project',payload={
         'saved_id':instance.pk,'content':instance.__dict__['content'],'saved_at':instance.saved_at.isoformat(),
         'kind':'pdf' if instance.pdf_plan_id else 'dxf','plan_id':plan.pk,'name':plan.name,
+        **({'edit_sector_id': sector_id} if sector_id else {}),
         'base_revision':reference.revision if reference else '',
         'company_id':principal['user']['company_id'],'principal_id':principal['user']['principal_id']})
     sender.objects.filter(pk=instance.pk).update(cloud_status='pending',cloud_stage='local',cloud_progress=0,cloud_error='')

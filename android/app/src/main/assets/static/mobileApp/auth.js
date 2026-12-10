@@ -49,6 +49,7 @@
             window.pieceLibrary?.reset();
         }
         appState.user = user;
+        if (previousId !== user?.id) window.dispatchEvent(new Event('app-user-changed'));
         const permissions = user?.permissions || {};
         const role = permissions.can_administer ? (user?.primary_administrator ? 'Administrador principal' : 'Administrador') : user?.role === 'worker' ? 'Trabajador' : 'Espectador';
         document.getElementById('dropdownUserName').textContent = user?.display_name || user?.rut || '';

@@ -301,3 +301,27 @@ html, body {
     .company-logo-welcome { width: 58px; height: 54px; }
     .welcome-copy p { font-size: .81rem; }
 }
+.cloud-pending-notice {
+    border-radius: 14px;
+    padding: 12px 14px;
+    border: 1px solid #f59e0b;
+    background: #fefce8;
+    color: #713f12;
+}
+.cloud-pending-notice.is-conflict {
+    border-color: #ef4444;
+    background: #fef2f2;
+    color: #7f1d1d;
+}
+.offline-save-modal {
+    border: 1px solid var(--company-border, #cbd5e1);
+    border-radius: 16px;
+    padding: 18px 20px;
+    max-width: min(380px, 90vw);
+    color: var(--company-ink, #17324d);
+    background: var(--company-surface, #ffffff);
+    box-shadow: 0 20px 50px rgba(15, 23, 42, .24);
+}
+.offline-save-modal::backdrop {
+    background: rgba(15, 23, 42, .45);
+}

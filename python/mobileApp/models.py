@@ -299,7 +299,7 @@ class Motor(ButtonSource):
     category = models.ForeignKey(ButtonCategory, null=True, blank=True, on_delete=models.SET_NULL, related_name='cad_buttons')
     plan = models.ForeignKey(Plan, related_name='motors', on_delete=models.CASCADE)
     entity_key = models.CharField(max_length=2048)
-    name = models.CharField(max_length=255)
+    name = models.CharField(max_length=255, blank=True)
     x = models.FloatField()
     y = models.FloatField()
     z = models.FloatField(default=0)
@@ -596,6 +596,16 @@ class SavedProject(models.Model):
         constraints = [models.CheckConstraint(condition=(models.Q(cad_plan__isnull=False, pdf_plan__isnull=True) | models.Q(cad_plan__isnull=True, pdf_plan__isnull=False)), name='saved_project_exactly_one_plan')]
 
 
+class ProjectSyncReceipt(models.Model):
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    token = models.UUIDField()
+    kind = models.CharField(max_length=3, blank=True)
+    plan_id = models.PositiveBigIntegerField(null=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['user', 'token'], name='unique_project_sync_token')]
+
+
 class PlanWorkbookSheet(models.Model):
     workbook = models.ForeignKey(WorkbookDocument, on_delete=models.CASCADE, related_name='plan_sheets')
     name = models.CharField(max_length=31)
@@ -644,11 +654,13 @@ class PieceDeletion(models.Model):
 class PlanEditGrant(models.Model):
     class Level(models.TextChoices):
         ADD = 'add', 'Solo agregar'
+        SECTOR = 'sector', 'Solo en sector'
         FULL = 'full', 'Edición total'
 
     cloud_key = models.CharField(max_length=80)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='plan_edit_grants')
-    level = models.CharField(max_length=4, choices=Level.choices, default=Level.ADD)
+    level = models.CharField(max_length=10, choices=Level.choices, default=Level.ADD)
+    sector_id = models.CharField(max_length=36, blank=True, default='')
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['cloud_key', 'user'], name='unique_plan_edit_grant')]

@@ -78,11 +78,20 @@ class DxfViewer {
         const label = this.element('text', {class: 'motor-label', x: 0, y: 0});
         const hover = this.element('text', {class: 'motor-hover-name', x: 0, 'font-size': 12});
         const area = this.element(motor.area_shape === 'rectangle' ? 'rect' : 'ellipse', {class:'motor-coverage'});
-        label.textContent = String(this.pins.size + 1);
         group.append(title, area, bounds, hit, circle, label, hover);
         this.motorLayer.append(group);
         this.pins.set(motor.id, {group, hit, circle, label, hover, area, motor});
         this.updateButtonAppearance(motor);
+    }
+
+    labelColor(color) {
+        const hex = /^#[0-9a-f]{6}$/i.test(color || '') ? color : '#2563eb';
+        const rgb = hex.slice(1).match(/../g).map(value => parseInt(value, 16));
+        const luminance = rgb.reduce((sum, value, channel) => {
+            const normalized = value / 255;
+            return sum + [.2126, .7152, .0722][channel] * (normalized <= .04045 ? normalized / 12.92 : ((normalized + .055) / 1.055) ** 2.4);
+        }, 0);
+        return luminance > .179 ? '#0f172a' : '#ffffff';
     }
 
     setPendingMarker(marker) {
@@ -93,8 +102,10 @@ class DxfViewer {
         const group = this.element('g', {class: 'motor-target plan-pin-pending', 'aria-hidden': 'true'});
         const circle = this.element('circle', {cx: marker.x, cy: marker.y, class: 'motor-pin'});
         const label = this.element('text', {class: 'motor-label', x: 0, y: 0});
-        circle.style.fill = marker.color;
-        label.textContent = String(marker.number);
+        const fill = marker.color || defaultPlanButtonColor;
+        circle.style.fill = fill;
+        label.textContent = marker.named ? '' : String(marker.number);
+        label.style.fill = this.labelColor(fill);
         group.append(circle, label);
         this.motorLayer.append(group);
         this.pendingPin = {group, circle, label, motor: {svg_x: marker.x, svg_y: marker.y, button_scale: marker.scale}};
@@ -104,11 +115,17 @@ class DxfViewer {
     updateButtonAppearance(motor) {
         const pin = this.pins.get(motor.id);
         if (!pin) return;
-        pin.group.querySelector('title').textContent = `${motor.name} · X: ${motor.x} · Y: ${motor.y}`;
-        pin.group.setAttribute('aria-label', `${motor.name}, X ${motor.x}, Y ${motor.y}`);
-        pin.circle.style.fill = motor.button_color || defaultPlanButtonColor;
-        pin.hover.textContent = motor.name;
-        pin.area.style.fill = motor.button_color || defaultPlanButtonColor;
+        const index = [...this.pins.keys()].indexOf(motor.id) + 1;
+        const customName = (motor.name || '').trim();
+        const displayName = customName || `Botón ${index}`;
+        const fill = motor.button_color || defaultPlanButtonColor;
+        pin.group.querySelector('title').textContent = `${displayName} · X: ${motor.x} · Y: ${motor.y}`;
+        pin.group.setAttribute('aria-label', `${displayName}, X ${motor.x}, Y ${motor.y}`);
+        pin.circle.style.fill = fill;
+        pin.label.textContent = customName ? '' : String(index);
+        pin.label.style.fill = this.labelColor(fill);
+        pin.hover.textContent = displayName;
+        pin.area.style.fill = fill;
         pin.area.style.pointerEvents = 'none';
         pin.area.style.display = motor.has_area ? '' : 'none';
         if (pin.area.localName !== (motor.area_shape === 'rectangle' ? 'rect' : 'ellipse')) {

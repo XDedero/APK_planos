@@ -434,10 +434,11 @@ class PdfPlanViewer {
             button.type = 'button';
             button.className = `pdf-plan-marker${marker.workbook ? ' has-workbook' : ''}`;
             button.dataset.pdfMarkerId = marker.id;
-            button.textContent = String(index + 1);
+            const customLabel = (marker.label || '').trim();
+            button.textContent = customLabel ? '' : String(index + 1);
             button.style.setProperty('--button-scale', marker.button_scale ?? 1);
             this.colorMarker(button, marker.button_color || defaultPlanButtonColor);
-            const label = marker.label || `Botón ${index + 1}`;
+            const label = customLabel || `Botón ${index + 1}`;
             button.dataset.hoverName = label;
             button.title = `${label} · ${marker.workbook ? marker.workbook.name : 'Sin Excel asignado'}`;
             button.setAttribute('aria-label', button.title);
@@ -483,7 +484,7 @@ class PdfPlanViewer {
         pin.setAttribute('aria-hidden', 'true');
         this.colorMarker(pin, marker.color);
         pin.style.setProperty('--button-scale', marker.scale);
-        pin.textContent = String(marker.number);
+        pin.textContent = marker.named ? '' : String(marker.number);
         this.positionButton(pin, marker.x, marker.y);
         this.layer.append(pin);
     }

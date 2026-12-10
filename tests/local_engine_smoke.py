@@ -56,12 +56,19 @@ with tempfile.TemporaryDirectory(prefix='planos-android-smoke-', ignore_cleanup_
             {'pk': 1, 'kind': 'update', 'day': '2026-12-09', 'can_dismiss': True,
              'message': 'Hay una nueva versión de planimetry cl.'},
         ], 'reviews': [], 'events': [{'id': '1:update', 'kind': 'update'}]}
+    with patch('android_runtime.cloud.request', side_effect=AssertionError('GET /notificaciones/ must not call cloud')):
+        initial_inbox = call('/notificaciones/')
+    assert 'Buzón de notificaciones' in initial_inbox['text']
+    assert 'data-sync-url="/notificaciones/sincronizar/"' in initial_inbox['text']
+    assert 'native/notifications.js' in initial_inbox['text'] and 'mobileApp/device-push.js' not in initial_inbox['text']
     with patch('android_runtime.cloud.request', return_value=update_notice()):
+        synced_inbox = call('/notificaciones/sincronizar/')
+    assert synced_inbox['changed'] is True and '?actualizar=1' in synced_inbox['html']
+    with patch('android_runtime.cloud.request', side_effect=AssertionError('Cached /notificaciones/ must not call cloud')):
         inbox = call('/notificaciones/')
     notice, = delivery_events(update_notice())
     assert notice['kind'] == 'update' and notice['title'] == 'Nueva actualización disponible'
     assert 'nueva versión' in notice['body']
     assert '?actualizar=1' in inbox['text']
     assert 'Buzón de notificaciones' in inbox['text']
-    assert 'native/notifications.js' in inbox['text'] and 'mobileApp/device-push.js' not in inbox['text']
     print('PASS: PDF and project drafts, editing, local save, durable outbox and app update notice.')

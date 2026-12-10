@@ -61,7 +61,7 @@ def auth_login(request):
 def auth_logout(request):
     from . import engine,cloud
     from .models import PendingOperation
-    if PendingOperation.objects.publishable().filter(state__in=['pending','uploading','conflict']).exists():
+    if PendingOperation.objects.publishable().exclude(kind='inbox_dismiss').filter(state__in=['pending','uploading','conflict']).exists():
         return JsonResponse({'error':'Hay cambios pendientes. Sincroniza antes de cerrar sesión.'},status=409)
     try:
         if engine.principal:
@@ -190,7 +190,7 @@ def state(request):
 
     rows, drafts = [], []
     if request.user.is_authenticated:
-        rows = list(PendingOperation.objects.publishable().exclude(state='done').values(
+        rows = list(PendingOperation.objects.publishable().exclude(kind='inbox_dismiss').exclude(state='done').values(
             'id', 'entity', 'kind', 'state', 'error', 'attempts', 'payload'))
         for row in rows:
             payload = row.pop('payload')

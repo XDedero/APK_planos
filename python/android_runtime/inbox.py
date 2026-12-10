@@ -1,8 +1,13 @@
 """Render the shared inbox locally and persist unsent reports per account."""
+import copy
 from datetime import date, datetime
 from html import unescape
 import json
+from pathlib import Path
 import re
+import threading
+import time
+from urllib.parse import urlencode
 from uuid import uuid4
 
 from django.contrib import messages
@@ -10,10 +15,10 @@ from django.core.exceptions import ValidationError
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.core.paginator import Paginator
-from django.db import transaction
+from django.db import DatabaseError, connections, transaction
 from django.http import FileResponse, HttpResponse, JsonResponse
 from django.shortcuts import redirect, render
-from django.template.loader import get_template
+from django.template.loader import get_template, render_to_string
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import strip_tags
@@ -28,16 +33,21 @@ from . import cloud, engine
 from .hooks import html_response
 from .models import PendingOperation
 
+_cache_lock = threading.Lock()
+_dismiss_epoch = 0
+_dismissed_recently = {}
+
 
 def prepare_item(item, user_pk=None):
     for field in ('day', 'last_maintenance', 'due_date'):
-        if item.get(field):
-            item[field] = date.fromisoformat(item[field])
-    if item.get('latest'):
+        value = item.get(field)
+        if isinstance(value, str) and value:
+            item[field] = date.fromisoformat(value)
+    if item.get('latest') and isinstance(item['latest'].get('performed_on'), str) and item['latest']['performed_on']:
         item['latest']['performed_on'] = date.fromisoformat(item['latest']['performed_on'])
     if item.get('repair'):
         repair = item['repair']
-        if repair.get('performed_on'):
+        if isinstance(repair.get('performed_on'), str) and repair['performed_on']:
             repair['performed_on'] = date.fromisoformat(repair['performed_on'])
         repair.setdefault('pk', repair['id'])
         repair['assigned_by_id'] = user_pk if repair.get('assigned_by_me') else None
@@ -49,16 +59,21 @@ def prepare_item(item, user_pk=None):
 
 def delivery_events(data):
     template = get_template('mobileApp/maintenance_notice_text.html')
-    items = {str(item['pk']): item for item in data['items']}
+    items = {str(item['pk']): item for item in data.get('items', [])}
     # The snapshot appends each review and its corresponding event in the same order.
-    reviews = iter(data['reviews'])
-    for event in data['events']:
+    reviews = iter(data.get('reviews', []))
+    for event in data.get('events', []):
         if event['kind'] == 'review':
-            report = next(reviews)
-            report['created_at'] = datetime.fromisoformat(report['created_at'])
+            report = next(reviews, None)
+            if report is None:
+                continue
+            if isinstance(report.get('created_at'), str) and report['created_at']:
+                report['created_at'] = datetime.fromisoformat(report['created_at'])
             context = {'report': report}
         else:
-            item = items[event['id'].split(':', 1)[0]]
+            item = items.get(event['id'].split(':', 1)[0])
+            if item is None:
+                continue
             prepare_item(item)
             context = {'item': item}
         title = unescape(template.render({**context, 'heading': True}).strip())
@@ -67,51 +82,167 @@ def delivery_events(data):
         yield {'id': event['id'], 'kind': event['kind'], 'title': title, 'body': body}
 
 
-def cache_path():
-    return engine.active_directory / 'inbox.json'
+def cache_path(directory=None):
+    base = directory or engine.active_directory
+    return Path(base) / 'inbox.json'
 
 
-def refresh():
-    import json
+def _dir_key(directory=None):
+    base = directory or engine.active_directory
+    return str(Path(base).resolve()) if base is not None else ''
 
-    path = cache_path()
+
+def current_dismiss_epoch():
+    with _cache_lock:
+        return _dismiss_epoch
+
+
+def read_local_inbox(directory=None):
+    base = directory or engine.active_directory
+    if base is None:
+        return {}
+    path = cache_path(base)
     try:
-        cached = json.loads(path.read_text(encoding='utf-8'))
+        data = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
-        cached = {}
-    if cached and not cloud.request('/inbox/changes?revision=' + cached['revision'], timeout=5)['changed']:
-        return cached
-    data = cloud.request('/inbox', timeout=8)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_local_inbox(data, directory=None):
+    path = cache_path(directory)
     temporary = path.with_name('inbox-' + uuid4().hex + '.tmp')
     try:
         temporary.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
-    return data
 
 
-def download_inbox():
-    import json
-
+def pending_dismiss_ids(directory=None):
+    base = directory or engine.active_directory
+    if base is None:
+        return set()
+    active = engine.active_directory
+    if active is None or Path(base).resolve() != Path(active).resolve():
+        return set()
+    db_name = connections['default'].settings_dict.get('NAME')
+    if not db_name or Path(db_name).resolve() != (Path(base).resolve() / 'db.sqlite3'):
+        return set()
     try:
-        return refresh(), ''
-    except cloud.CloudError as exc:
-        if exc.status in (401, 403):
-            return {}, str(exc)
-        try:
-            return json.loads(cache_path().read_text(encoding='utf-8')), str(exc)
-        except (OSError, ValueError):
-            return {}, str(exc)
+        rows = PendingOperation.objects.filter(kind='inbox_dismiss', state__in=['pending', 'uploading']).values_list('payload', flat=True)
+        return {str(payload['notice_id']) for payload in rows if isinstance(payload, dict) and payload.get('notice_id') is not None}
+    except DatabaseError:
+        return set()
 
 
-@require_GET
-def notifications(request):
-    if not request.user.is_authenticated:
-        return redirect('index')
-    data, error = download_inbox()
-    if error:
-        messages.warning(request, error)
+def _recently_dismissed_ids_locked(directory=None, epoch_before=None):
+    key = _dir_key(directory)
+    bucket = _dismissed_recently.get(key)
+    if not bucket:
+        return set()
+    now = time.monotonic()
+    stale = [nid for nid, (_, ts) in bucket.items() if now - ts > 60]
+    for nid in stale:
+        del bucket[nid]
+    if not bucket:
+        _dismissed_recently.pop(key, None)
+        return set()
+    if epoch_before is None:
+        return set(bucket.keys())
+    return {nid for nid, (epoch, _) in bucket.items() if epoch > epoch_before}
+
+
+def _filter_snapshot_locked(data, *, directory=None, epoch_before=None, extra_excluded=None):
+    if not isinstance(data, dict) or not data:
+        return {}
+    excluded = pending_dismiss_ids(directory) | _recently_dismissed_ids_locked(directory, epoch_before=epoch_before)
+    if extra_excluded:
+        excluded |= {str(item) for item in extra_excluded}
+    filtered = copy.deepcopy(data)
+    if excluded:
+        filtered['items'] = [item for item in filtered.get('items', []) if str(item.get('pk')) not in excluded]
+        filtered['events'] = [
+            ev for ev in filtered.get('events', [])
+            if ev.get('kind') == 'review' or str(ev.get('id', '')).split(':', 1)[0] not in excluded
+        ]
+    return filtered
+
+
+def filter_snapshot(data, *, directory=None, epoch_before=None, extra_excluded=None):
+    with _cache_lock:
+        return _filter_snapshot_locked(data, directory=directory, epoch_before=epoch_before, extra_excluded=extra_excluded)
+
+
+def save_remote_snapshot(data, *, directory=None, epoch_before=None):
+    with _cache_lock:
+        filtered = _filter_snapshot_locked(data, directory=directory, epoch_before=epoch_before)
+        write_local_inbox(filtered, directory)
+        return filtered
+
+
+def remove_local_notice(identifier, directory=None):
+    global _dismiss_epoch
+    notice_id = str(identifier)
+    with _cache_lock:
+        _dismiss_epoch += 1
+        key = _dir_key(directory)
+        if key:
+            _dismissed_recently.setdefault(key, {})[notice_id] = (_dismiss_epoch, time.monotonic())
+        cached = read_local_inbox(directory)
+        if not cached:
+            return
+        cached['items'] = [item for item in cached.get('items', []) if str(item.get('pk')) != notice_id]
+        cached['events'] = [
+            ev for ev in cached.get('events', [])
+            if ev.get('kind') == 'review' or str(ev.get('id', '')).split(':', 1)[0] != notice_id
+        ]
+        write_local_inbox(cached, directory)
+
+
+def remove_local_review(report_id, directory=None):
+    target_id = str(report_id)
+    with _cache_lock:
+        cached = read_local_inbox(directory)
+        if not cached:
+            return
+        reviews = cached.get('reviews', [])
+        removed_indexes = {idx for idx, r in enumerate(reviews) if str(r.get('pk')) == target_id}
+        if not removed_indexes:
+            return
+        cached['reviews'] = [r for idx, r in enumerate(reviews) if idx not in removed_indexes]
+        review_cursor = 0
+        kept_events = []
+        for ev in cached.get('events', []):
+            if ev.get('kind') == 'review':
+                if review_cursor not in removed_indexes:
+                    kept_events.append(ev)
+                review_cursor += 1
+            else:
+                kept_events.append(ev)
+        cached['events'] = kept_events
+        write_local_inbox(cached, directory)
+
+
+def remove_local_repair(repair_id, directory=None):
+    target_id = str(repair_id)
+    with _cache_lock:
+        cached = read_local_inbox(directory)
+        if not cached:
+            return
+        removed_ids = {str(item.get('pk')) for item in cached.get('items', []) if str(item.get('repair_id')) == target_id}
+        if not removed_ids:
+            return
+        cached['items'] = [item for item in cached.get('items', []) if str(item.get('pk')) not in removed_ids]
+        cached['events'] = [
+            ev for ev in cached.get('events', [])
+            if ev.get('kind') == 'review' or str(ev.get('id', '')).split(':', 1)[0] not in removed_ids
+        ]
+        write_local_inbox(cached, directory)
+
+
+def _build_inbox_context(request, raw_data, *, page_number=None, review_page_number=None):
+    data = filter_snapshot(raw_data)
     queued = {row.entity for row in PendingOperation.objects.filter(kind='maintenance', state__in=['pending', 'uploading'])}
     queued_repairs = {row.entity for row in PendingOperation.objects.filter(kind='repair', state__in=['pending', 'uploading'])}
     for item in data.get('items', []):
@@ -122,13 +253,83 @@ def notifications(request):
             item['repair']['status'] = 'review'
             item['message'] = 'Arreglo guardado en este dispositivo. Se enviará cuando haya conexión.'
     for report in data.get('reviews', []):
-        report['created_at'] = datetime.fromisoformat(report['created_at'])
-    return html_response(render(request, 'mobileApp/maintenance_inbox.html', {
-        'page': Paginator(data.get('items', []), 25).get_page(request.GET.get('page')),
-        'review_page': Paginator(data.get('reviews', []), 25).get_page(request.GET.get('revision')),
-        'can_reply': request.user.is_staff, 'inbox_revision': data.get('revision', ''),
-        'asset_version': asset_version(), **brand_context(),
-    }))
+        if isinstance(report.get('created_at'), str) and report['created_at']:
+            report['created_at'] = datetime.fromisoformat(report['created_at'])
+    return {
+        'page': Paginator(data.get('items', []), 25).get_page(page_number),
+        'review_page': Paginator(data.get('reviews', []), 25).get_page(review_page_number),
+        'can_reply': request.user.is_staff,
+        'inbox_revision': data.get('revision', ''),
+        'inbox_cached': bool(raw_data),
+        'asset_version': asset_version(),
+        **brand_context(),
+    }
+
+
+def refresh():
+    with _cache_lock:
+        epoch_before = _dismiss_epoch
+        cached = read_local_inbox()
+    if cached and not cloud.request('/inbox/changes?revision=' + cached['revision'], timeout=5)['changed']:
+        return cached
+    data = cloud.request('/inbox', timeout=8)
+    return save_remote_snapshot(data, epoch_before=epoch_before)
+
+
+def download_inbox():
+    try:
+        return refresh(), ''
+    except cloud.CloudError as exc:
+        if exc.status in (401, 403):
+            return {}, str(exc)
+        return read_local_inbox(), str(exc)
+
+
+@require_GET
+def notifications(request):
+    if not request.user.is_authenticated:
+        return redirect('index')
+    data = read_local_inbox()
+    return html_response(render(request, 'mobileApp/maintenance_inbox.html', _build_inbox_context(
+        request, data, page_number=request.GET.get('page'), review_page_number=request.GET.get('revision'),
+    )))
+
+
+@require_GET
+def sync(request):
+    if not request.user.is_authenticated:
+        return HttpResponse(status=401)
+    with _cache_lock:
+        epoch_before = _dismiss_epoch
+        cached = read_local_inbox()
+    local_revision = cached.get('revision', '')
+    client_revision = request.GET.get('revision', '')
+    page_number = request.GET.get('page')
+    review_page_number = request.GET.get('review_page')
+    try:
+        if local_revision:
+            changed = cloud.request('/inbox/changes?' + urlencode({'revision': local_revision}), timeout=5)['changed']
+            if not changed:
+                if client_revision == local_revision:
+                    return JsonResponse({'changed': False, 'revision': local_revision})
+                html = render_to_string(
+                    'mobileApp/maintenance_inbox_content.html',
+                    _build_inbox_context(request, cached, page_number=page_number, review_page_number=review_page_number),
+                    request=request,
+                )
+                return JsonResponse({'changed': True, 'revision': local_revision, 'html': html})
+        remote = cloud.request('/inbox', timeout=10)
+        data = save_remote_snapshot(remote, epoch_before=epoch_before)
+        html = render_to_string(
+            'mobileApp/maintenance_inbox_content.html',
+            _build_inbox_context(request, data, page_number=page_number, review_page_number=review_page_number),
+            request=request,
+        )
+        return JsonResponse({'changed': True, 'revision': data.get('revision', ''), 'html': html})
+    except cloud.CloudError as exc:
+        if exc.status in (401, 403):
+            return JsonResponse({'error': str(exc)}, status=exc.status)
+        return JsonResponse({'changed': False, 'offline': True, 'error': str(exc), 'revision': local_revision})
 
 
 @require_GET
@@ -137,7 +338,6 @@ def changes(request):
         return HttpResponse(status=401)
     if request.GET.get('revision') is None:
         return JsonResponse({'changed': True})
-    from urllib.parse import urlencode
     try:
         return JsonResponse(cloud.request('/inbox/changes?' + urlencode({'revision': request.GET['revision']}), timeout=5))
     except cloud.CloudError as exc:
@@ -209,15 +409,46 @@ def submit(request, notification_id):
 
 
 @require_POST
+def dismiss(request, identifier):
+    if not request.user.is_authenticated:
+        return JsonResponse({'error': 'Inicia sesión.'}, status=401)
+    try:
+        identity = engine.online_session()['user']
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=401)
+    target_id = str(identifier)
+    cached = read_local_inbox()
+    for item in cached.get('items', []):
+        if str(item.get('pk')) == target_id and item.get('can_dismiss') is False:
+            return JsonResponse({'error': 'Esta notificación no se puede quitar.'}, status=404)
+    remove_local_notice(identifier)
+    entity = 'dismiss:' + target_id
+    with transaction.atomic():
+        if not PendingOperation.objects.filter(kind='inbox_dismiss', entity=entity, state__in=['pending', 'uploading']).exists():
+            PendingOperation.objects.create(entity=entity, kind='inbox_dismiss', payload={
+                'notice_id': int(identifier),
+                'company_id': identity['company_id'],
+                'principal_id': identity['principal_id'],
+            })
+        from .publication import schedule
+        transaction.on_commit(schedule)
+    return JsonResponse({'dismissed': True, 'id': int(identifier), 'url': reverse('notifications')})
+
+
+@require_POST
 def action(request, action, identifier):
     if not request.user.is_authenticated:
         return JsonResponse({'error': 'Inicia sesión.'}, status=401)
+    if action == 'dismiss':
+        return dismiss(request, identifier)
     try:
         cloud.request(f'/inbox/{action}/{identifier}', {
             'decision': request.POST.get('decision'), 'message': request.POST.get('message'),
         })
     except cloud.CloudError as exc:
         return JsonResponse({'error': str(exc)}, status=exc.status)
+    if action == 'decide':
+        remove_local_review(identifier)
     messages.success(request, 'La acción se confirmó en la nube.')
     return JsonResponse({'url': reverse('notifications')})
 
@@ -396,6 +627,7 @@ def review_repair(request, repair_id):
         return JsonResponse({'error': str(exc)}, status=exc.status)
     if request.POST.get('repair_decision') == 'accept':
         detach_local_repair(repair_id, resolved=True)
+        remove_local_repair(repair_id)
     else:
         DefectRepair.objects.filter(pk=repair_id).update(
             status=DefectRepair.Status.OPEN,
@@ -414,6 +646,7 @@ def decline_repair(request, repair_id):
     except cloud.CloudError as exc:
         return JsonResponse({'error': str(exc)}, status=exc.status)
     detach_local_repair(repair_id, resolved=False)
+    remove_local_repair(repair_id)
     messages.success(request, 'Solicitud de arreglo eliminada.')
     return JsonResponse({'url': reverse('notifications')})
 

@@ -21,6 +21,7 @@ urlpatterns=[
     path('desperfectos/historial/',inbox.repair_history),
     path('desperfectos/historial/<uuid:repair_id>/eliminar/',inbox.delete_repair_history),
     path('administracion/notificaciones/',inbox.compose),
+    path('notificaciones/sincronizar/',inbox.sync,name='notification_sync'),
     path('notificaciones/cambios/',inbox.changes),
     path('notificaciones/<int:notification_id>/mantencion/',inbox.submit),
     path('notificaciones/<int:identifier>/responder/',inbox.action,{'action':'reply'}),

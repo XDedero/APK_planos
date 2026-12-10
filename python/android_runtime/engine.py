@@ -262,10 +262,11 @@ def notice_events(previous_owner='', revision=''):
     import copy
     from urllib.parse import urlencode
     from .cloud import SessionClient
-    from .inbox import delivery_events
+    from . import inbox
 
     with lock:
         value = copy.deepcopy(principal)
+        directory = active_directory
     if not value:
         return json.dumps({'owner': ''})
     identity = value['user']
@@ -275,12 +276,14 @@ def notice_events(previous_owner='', revision=''):
         result = client.request('/inbox/changes?' + urlencode({'revision': revision}), timeout=8)
         if not result['changed']:
             return json.dumps({'owner': owner, 'revision': revision})
+    epoch_before = inbox.current_dismiss_epoch()
     result = client.request('/inbox', timeout=15)
     with lock:
         current = principal['user'] if principal else {}
         if identity['principal_id'] != current.get('principal_id') or identity['company_id'] != current.get('company_id'):
             return json.dumps({'owner': ''})
-    return json.dumps({'owner': owner, 'revision': result['revision'], 'events': list(delivery_events(result))},
+    filtered = inbox.save_remote_snapshot(result, directory=directory, epoch_before=epoch_before)
+    return json.dumps({'owner': owner, 'revision': filtered['revision'], 'events': list(inbox.delivery_events(copy.deepcopy(filtered)))},
                       ensure_ascii=False)
 
 def dispatch(message):

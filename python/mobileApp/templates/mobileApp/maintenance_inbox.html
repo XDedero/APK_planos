@@ -12,7 +12,12 @@
 </head>
 <body>
 <main class="container management-shell py-4 py-lg-5" id="maintenanceInbox"
-      data-changes-url="{% url 'notification_changes' %}" data-revision="{{ inbox_revision }}">
+      data-changes-url="{% url 'notification_changes' %}"
+      data-sync-url="{% url 'notification_sync' %}"
+      data-revision="{{ inbox_revision }}"
+      data-cached="{% if inbox_cached %}1{% else %}0{% endif %}"
+      data-page="{{ page.number }}"
+      data-review-page="{{ review_page.number }}">
   <header class="mb-4">
     <nav class="d-flex flex-wrap gap-3 mb-3" aria-label="Volver">
       <a class="back-link" href="{% url 'index' %}">← Volver a los planos</a>
@@ -29,146 +34,160 @@
   {% for message in messages %}
     <div class="alert {% if message.tags == 'error' %}alert-danger{% else %}alert-success{% endif %}" role="status">{{ message }}</div>
   {% endfor %}
-  {% if review_page %}
-    <section class="mb-4" aria-labelledby="maintenance-review-heading">
-      <h2 id="maintenance-review-heading" class="h4 mb-3">Mantenciones por revisar</h2>
-      <div class="d-grid gap-3">
-        {% for report in review_page %}
-          <article class="management-card text-break">
-            <h3 class="h5">{% include 'mobileApp/maintenance_notice_text.html' with heading=True %}</h3>
-            {% include 'mobileApp/maintenance_notice_text.html' %}
-            {% if report.drive_images %}
-              <div class="row row-cols-2 row-cols-sm-3 g-2 mb-3">
-                {% for image in report.drive_images %}
-                  <div class="col">
-                    <a href="{% url 'maintenance_image' report.pk forloop.counter %}" target="_blank" rel="noopener" class="d-block">
-                      <img class="img-thumbnail w-100" style="height: 9rem; object-fit: contain" loading="lazy"
-                           src="{% url 'maintenance_image' report.pk forloop.counter %}" alt="Ver imagen {{ forloop.counter }} de la mantención">
-                    </a>
-                  </div>
-                {% endfor %}
-              </div>
-            {% endif %}
-            <form method="post" action="{% url 'decide_maintenance' report.pk %}" class="d-flex flex-wrap gap-2">
-              {% csrf_token %}
-              <button type="submit" name="decision" value="accept" class="btn btn-primary btn-sm">Aceptar mantención</button>
-              <button type="submit" name="decision" value="reject" class="btn btn-outline-danger btn-sm">Rechazar y volver a avisar</button>
-            </form>
-          </article>
-        {% endfor %}
-      </div>
-      {% if review_page.has_other_pages %}
-        <nav class="d-flex flex-wrap align-items-center gap-3 mt-3" aria-label="Páginas de mantenciones por revisar">
-          {% if review_page.has_previous %}<a class="btn btn-outline-secondary btn-sm" href="?revision={{ review_page.previous_page_number }}#maintenance-review-heading">Anterior</a>{% endif %}
-          <span>Página {{ review_page.number }} de {{ review_page.paginator.num_pages }}</span>
-          {% if review_page.has_next %}<a class="btn btn-outline-secondary btn-sm" href="?revision={{ review_page.next_page_number }}#maintenance-review-heading">Siguiente</a>{% endif %}
-        </nav>
-      {% endif %}
-    </section>
-  {% endif %}
-  <div class="d-grid gap-3">
-    {% for item in page %}
-    <article class="management-card text-break">
-      <div class="d-flex flex-wrap justify-content-between align-items-baseline gap-2 mb-2">
-        <h2 class="h5 mb-0">{% include 'mobileApp/maintenance_notice_text.html' with heading=True %}</h2>
-        <div class="d-flex align-items-center gap-2">
-          <time class="small text-secondary" datetime="{{ item.day|date:'Y-m-d' }}">{{ item.day|date:'d-m-Y' }}</time>
-          {% if item.can_dismiss %}
-            <form method="post" action="{% url 'dismiss_notification' item.pk %}">
-              {% csrf_token %}
-              <button type="submit" class="btn-close" aria-label="Eliminar de mi buzón" title="Eliminar de mi buzón"></button>
-            </form>
-          {% endif %}
-        </div>
-      </div>
-      {% include 'mobileApp/maintenance_notice_text.html' %}
-      {% if not item.button_deleted and not item.repair_id and item.kind != 'defect' and item.kind != 'general' and item.kind != 'confirmed' and item.kind != 'reply' and item.kind != 'update' %}
-        {% if item.responsible_id == request.user.pk %}
-          {% if item.awaiting_review %}
-            <p class="small mb-0 text-secondary">Reporte en espera de revisión.</p>
-          {% elif item.can_submit %}
-            <details class="mt-3">
-              <summary>{% if item.kind == 'retry' %}Volver a enviar mantención{% else %}Informar mantención realizada{% endif %}</summary>
-              <form class="mt-2" method="post" enctype="multipart/form-data" action="{% url 'submit_maintenance' item.pk %}" data-maintenance-submit>
-                {% csrf_token %}
-                <label for="title-{{ item.pk }}" class="form-label">Título</label>
-                <input id="title-{{ item.pk }}" class="form-control mb-2" name="title" maxlength="120" required>
-                <label for="description-{{ item.pk }}" class="form-label">Descripción (opcional)</label>
-                <textarea id="description-{{ item.pk }}" class="form-control mb-2" name="description" rows="3" maxlength="2000"></textarea>
-                <label for="images-{{ item.pk }}" class="form-label">Imágenes (opcional)</label>
-                <input type="file" id="images-{{ item.pk }}" class="form-control" name="images" multiple
-                       accept="image/jpeg,image/png,image/webp" aria-describedby="image-help-{{ item.pk }}">
-                <p id="image-help-{{ item.pk }}" class="form-text mt-1">Hasta 3 imágenes JPG, PNG o WebP de 5 MB cada una.</p>
-                <button type="submit" class="btn btn-primary btn-sm">Enviar a revisión</button>
-              </form>
-            </details>
-          {% elif item.needs_supervisor %}
-            <p class="small mb-0 text-secondary">Falta asignar un supervisor para enviar el reporte.</p>
-          {% endif %}
-        {% endif %}
-      {% endif %}
-    </article>
-    {% empty %}
-    <p class="management-card mb-0">Aún no tienes notificaciones.</p>
-    {% endfor %}
+  <p id="inboxSyncStatus" class="small text-secondary mb-3" role="status" aria-live="polite" hidden></p>
+  <div id="inboxContent">
+    {% include 'mobileApp/maintenance_inbox_content.html' %}
   </div>
-  {% if page.has_other_pages %}
-    <nav class="d-flex flex-wrap align-items-center gap-3 mt-4" aria-label="Páginas del buzón">
-      {% if page.has_previous %}<a class="btn btn-outline-secondary btn-sm" href="?page={{ page.previous_page_number }}">Anterior</a>{% endif %}
-      <span>Página {{ page.number }} de {{ page.paginator.num_pages }}</span>
-      {% if page.has_next %}<a class="btn btn-outline-secondary btn-sm" href="?page={{ page.next_page_number }}">Siguiente</a>{% endif %}
-    </nav>
-  {% endif %}
 </main>
 <script>
   const inbox = document.getElementById('maintenanceInbox');
+  const content = document.getElementById('inboxContent');
+  const syncStatus = document.getElementById('inboxSyncStatus');
+  const dismissedSet = window.__planosInboxDismissed || (window.__planosInboxDismissed = new Set());
   let checking = false, submitting = false;
+
   inbox.addEventListener('submit', event => {
+    if (event.target.closest('[data-dismiss-form]')) return;
+    const maintenanceForm = event.target.closest('[data-maintenance-submit]');
+    if (maintenanceForm && !submitting) {
+      const button = maintenanceForm.querySelector('button[type="submit"]');
+      if (button) {
+        button.disabled = true;
+        button.textContent = 'Enviando…';
+      }
+    }
     if (event.defaultPrevented) return;
-    if (submitting) event.preventDefault();
-    else submitting = true;
+    if (submitting) {
+      event.preventDefault();
+      return;
+    }
+    submitting = true;
   });
+
+  inbox.addEventListener('change', event => {
+    const images = event.target;
+    if (!images.matches('[data-maintenance-submit] input[name="images"]')) return;
+    const files = Array.from(images.files);
+    images.setCustomValidity(files.length > 3 ? 'Puedes adjuntar hasta 3 imágenes.'
+      : files.some(file => file.size > 5 * 1024 * 1024) ? 'Cada imagen debe pesar hasta 5 MB.' : '');
+    images.reportValidity();
+  });
+
   const writing = () => !!inbox.querySelector('dialog[open]') || Array.from(
     inbox.querySelectorAll('[data-maintenance-submit] input:not([type="hidden"]), [data-maintenance-submit] textarea')
   ).some(field => field.value);
 
-  async function refreshInbox() {
+  function cardSignature(article) {
+    const clone = article.cloneNode(true);
+    for (const token of clone.querySelectorAll('input[name="csrfmiddlewaretoken"]')) token.remove();
+    return clone.innerHTML;
+  }
+
+  function applySyncedHtml(html) {
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    const incomingList = template.content.getElementById('inboxList');
+    if (incomingList) {
+      for (const card of incomingList.querySelectorAll('article[data-notice-id]')) {
+        if (dismissedSet.has(card.dataset.noticeId)) card.remove();
+      }
+      if (!incomingList.querySelector('article[data-notice-id]') && !incomingList.querySelector('[data-inbox-empty]')) {
+        const empty = document.createElement('p');
+        empty.className = 'management-card mb-0';
+        empty.dataset.inboxEmpty = 'true';
+        empty.textContent = 'Aún no tienes notificaciones.';
+        incomingList.append(empty);
+      }
+    }
+    const currentList = document.getElementById('inboxList');
+    const currentReview = document.getElementById('maintenanceReviewSection');
+    const incomingReview = template.content.getElementById('maintenanceReviewSection');
+    const currentNav = content.querySelector('nav[aria-label="Páginas del buzón"]');
+    const incomingNav = template.content.querySelector('nav[aria-label="Páginas del buzón"]');
+    if (!currentList || !incomingList || currentReview || incomingReview || currentNav || incomingNav) {
+      content.replaceChildren(...template.content.childNodes);
+      return;
+    }
+    const existing = new Map(
+      Array.from(currentList.querySelectorAll('article[data-notice-id]'), node => [node.dataset.noticeId, node])
+    );
+    const nextChildren = [];
+    for (const incomingCard of incomingList.querySelectorAll('article[data-notice-id]')) {
+      const currentCard = existing.get(incomingCard.dataset.noticeId);
+      if (currentCard && cardSignature(currentCard) === cardSignature(incomingCard)) {
+        nextChildren.push(currentCard);
+      } else {
+        nextChildren.push(incomingCard);
+      }
+    }
+    if (!nextChildren.length) {
+      const empty = incomingList.querySelector('[data-inbox-empty]') || document.createElement('p');
+      empty.className = 'management-card mb-0';
+      empty.dataset.inboxEmpty = 'true';
+      empty.textContent = 'Aún no tienes notificaciones.';
+      nextChildren.push(empty);
+    }
+    currentList.replaceChildren(...nextChildren);
+  }
+
+  async function syncInbox({ initial = false } = {}) {
     if (checking || submitting || document.hidden || writing()) return;
     checking = true;
+    const cold = inbox.dataset.cached !== '1';
+    if (initial || cold) {
+      syncStatus.textContent = cold ? 'Cargando notificaciones del servidor…' : 'Actualizando buzón…';
+      syncStatus.hidden = false;
+    }
     try {
-      const url = new URL(inbox.dataset.changesUrl, location.origin);
-      url.searchParams.set('revision', inbox.dataset.revision);
+      const syncBase = inbox.dataset.syncUrl || inbox.dataset.changesUrl;
+      const url = new URL(syncBase, location.origin);
+      url.searchParams.set('revision', inbox.dataset.revision || '');
+      if (inbox.dataset.page) url.searchParams.set('page', inbox.dataset.page);
+      if (inbox.dataset.reviewPage) url.searchParams.set('review_page', inbox.dataset.reviewPage);
       const response = await fetch(url, { cache: 'no-store' });
       if (!response.ok) return;
-      const { changed } = await response.json();
-      if (changed && !submitting && !writing()) location.reload();
+      const result = await response.json();
+      if (typeof result.revision === 'string') inbox.dataset.revision = result.revision;
+      if (result.changed && result.html && !submitting && !writing()) {
+        applySyncedHtml(result.html);
+        inbox.dataset.cached = '1';
+      } else if (!result.offline && !result.changed) {
+        inbox.dataset.cached = '1';
+      }
+      if (result.offline) {
+        if (cold) {
+          const empty = content.querySelector('[data-inbox-empty]');
+          if (empty) empty.textContent = 'No hay conexión para cargar notificaciones nuevas.';
+          syncStatus.textContent = 'Sin conexión. Se intentará actualizar cuando recuperes internet.';
+          syncStatus.hidden = false;
+        } else if (initial) {
+          syncStatus.textContent = 'Sin conexión: mostrando notificaciones guardadas en este dispositivo.';
+          syncStatus.hidden = false;
+        } else {
+          syncStatus.hidden = true;
+          syncStatus.textContent = '';
+        }
+      } else {
+        syncStatus.hidden = true;
+        syncStatus.textContent = '';
+      }
     } catch {
-      // The next check picks up changes when the connection is restored.
+      if (cold) {
+        syncStatus.textContent = 'Sin conexión. Se intentará actualizar cuando recuperes internet.';
+        syncStatus.hidden = false;
+      }
     } finally {
       checking = false;
     }
   }
-  document.addEventListener('visibilitychange', refreshInbox);
-  window.addEventListener('pageshow', event => {
-    if (event.persisted) { submitting = false; refreshInbox(); }
-  });
-  window.addEventListener('online', refreshInbox);
-  window.setInterval(refreshInbox, 15000);
 
-  for (const form of document.querySelectorAll('[data-maintenance-submit]')) {
-    const images = form.elements.images;
-    images.addEventListener('change', () => {
-      const files = Array.from(images.files);
-      images.setCustomValidity(files.length > 3 ? 'Puedes adjuntar hasta 3 imágenes.'
-        : files.some(file => file.size > 5 * 1024 * 1024) ? 'Cada imagen debe pesar hasta 5 MB.' : '');
-      images.reportValidity();
-    });
-    form.addEventListener('submit', () => {
-      const button = form.querySelector('button[type="submit"]');
-      button.disabled = true;
-      button.textContent = 'Enviando…';
-    });
-  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) syncInbox(); });
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) { submitting = false; syncInbox({ initial: true }); }
+  });
+  window.addEventListener('online', () => syncInbox({ initial: true }));
+  window.setInterval(() => syncInbox(), 15000);
+  syncInbox({ initial: true });
 </script>
 <script src="{% static 'mobileApp/device-push.js' %}?v={{ asset_version }}" defer></script>
 <script src="{% static 'mobileApp/repair-dialogs.js' %}?v={{ asset_version }}" defer></script>

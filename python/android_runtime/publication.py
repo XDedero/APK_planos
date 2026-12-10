@@ -61,7 +61,7 @@ def _synchronize(work,only_ids):
     queue=pending.exclude(state__in=['done','conflict'])
     if only_ids is not None:queue=queue.filter(pk__in=only_ids)
     blocked=set()
-    for operation in list(queue.order_by('created_at')[:10]):
+    for operation in list(queue.order_by('created_at')[:50]):
         operation.refresh_from_db(using=alias)
         if operation.state in ('done','conflict'):continue
         if operation.entity in blocked:continue
@@ -99,6 +99,16 @@ def _synchronize(work,only_ids):
                             path.unlink(missing_ok=True)
                         except OSError:
                             pass
+                continue
+            if operation.kind == 'inbox_dismiss':
+                try:
+                    client.request(f"/inbox/dismiss/{operation.payload['notice_id']}", {}, timeout=15)
+                except CloudError as exc:
+                    if exc.status not in (404, 409):
+                        raise
+                operation.state = 'done'
+                operation.error = ''
+                operation.save(using=alias, update_fields=['state', 'error'])
                 continue
             if operation.kind!='project':raise CloudError('Esta sincronización no es un guardado de plano. Se conserva pendiente para revisar su adaptación.',409)
             receipt=publish_project(operation,work,client,progress)

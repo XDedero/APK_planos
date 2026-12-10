@@ -231,6 +231,10 @@ with tempfile.TemporaryDirectory(prefix='planos-defect-smoke-', ignore_cleanup_e
         return copy.deepcopy(inbox_snapshot)
 
     with patch('android_runtime.cloud.request', side_effect=fake_inbox_cloud):
+        synced = call('/notificaciones/sincronizar/')
+    assert synced['changed'] is True and 'Desperfecto de mantención' in synced['html']
+
+    with patch('android_runtime.cloud.request', side_effect=AssertionError('GET /notificaciones/ must be local-first')):
         html = call('/notificaciones/')['text']
     assert 'Desperfecto de mantención' in html
     assert 'Informar arreglo' in html and 'Eliminar solicitud de arreglo' in html
@@ -261,8 +265,8 @@ with tempfile.TemporaryDirectory(prefix='planos-defect-smoke-', ignore_cleanup_e
     op = PendingOperation.objects.get(kind='repair')
     assert op.state == 'pending' and len(op.payload['photos']) == 2
 
-    # Verify inbox renders queued repair as awaiting review while offline.
-    with patch('android_runtime.cloud.request', side_effect=fake_inbox_cloud):
+    # Verify inbox renders queued repair as awaiting review while offline (0 cloud calls).
+    with patch('android_runtime.cloud.request', side_effect=AssertionError('Offline inbox must be local-first')):
         queued_html = call('/notificaciones/')['text']
     assert 'Se enviará cuando haya conexión' in queued_html
 

@@ -38,33 +38,67 @@
     window.addEventListener('pageshow', event => { if (event.persisted) update('state'); });
     update('state');
   }
-  const forms = document.querySelectorAll('form[method="post"]');
-  for (const form of forms) {
-    if (form.id === 'loginForm' || !/\/notificaciones\/|\/desperfectos\/historial\/|\/mi-cuenta\/contrasena\//.test(new URL(form.action).pathname)) continue;
-    form.addEventListener('submit', async event => {
-      event.preventDefault();
-      if (form.dataset.sending) return;
-      form.dataset.sending = 'true';
-      const body = new FormData(form, event.submitter);
-      const status = document.createElement('p');
-      status.className = 'text-danger small';
-      status.setAttribute('role', 'alert');
+  document.addEventListener('submit', async event => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement) || form.method.toLowerCase() !== 'post' || form.id === 'loginForm') return;
+    const pathname = new URL(form.action, location.origin).pathname;
+    if (!/\/notificaciones\/|\/desperfectos\/historial\/|\/mi-cuenta\/contrasena\//.test(pathname)) return;
+    const dismissMatch = pathname.match(/\/notificaciones\/(\d+)\/eliminar\/?$/);
+    const isDismiss = form.hasAttribute('data-dismiss-form') || !!dismissMatch;
+    event.preventDefault();
+    if (isDismiss) event.stopPropagation();
+    if (form.dataset.sending) return;
+    form.dataset.sending = 'true';
+    const body = new FormData(form, event.submitter);
+    const status = document.createElement('p');
+    status.className = 'text-danger small mb-0 mt-2';
+    status.setAttribute('role', 'alert');
+    status.dataset.nativeStatus = 'true';
+    const noticeId = form.dataset.noticeId || (dismissMatch ? dismissMatch[1] : '');
+    const card = isDismiss ? form.closest('article.management-card') : null;
+    const list = card ? card.parentElement : null;
+    const nextSibling = card ? card.nextSibling : null;
+    const dismissed = window.__planosInboxDismissed || (window.__planosInboxDismissed = new Set());
+    if (isDismiss) {
+      (card || form).querySelector('[data-native-status]')?.remove();
+      if (noticeId) dismissed.add(String(noticeId));
+      if (card && list) {
+        card.remove();
+        if (!list.querySelector('article.management-card') && !list.querySelector('[data-inbox-empty]')) {
+          const empty = document.createElement('p');
+          empty.className = 'management-card mb-0';
+          empty.dataset.inboxEmpty = 'true';
+          empty.textContent = 'Aún no tienes notificaciones.';
+          list.append(empty);
+        }
+      }
+    } else {
       form.querySelector('[data-native-status]')?.remove();
-      status.dataset.nativeStatus = 'true';
-      try {
-        const response = await fetch(form.action, {
-          method: 'POST', body, headers: {'X-CSRFToken': body.get('csrfmiddlewaretoken') || ''},
-        });
-        const result = await response.json();
-        if (!response.ok) throw new Error(result.error || 'No se pudo confirmar la operación.');
-        location.assign(result.url);
-      } catch (error) {
+    }
+    try {
+      const response = await fetch(form.action, {
+        method: 'POST', body, headers: {'X-CSRFToken': body.get('csrfmiddlewaretoken') || ''},
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'No se pudo confirmar la operación.');
+      if (!isDismiss) location.assign(result.url);
+    } catch (error) {
+      if (isDismiss) {
+        if (noticeId) dismissed.delete(String(noticeId));
+        if (card && list) {
+          list.querySelector('[data-inbox-empty]')?.remove();
+          if (nextSibling && nextSibling.parentElement === list) list.insertBefore(card, nextSibling);
+          else list.append(card);
+        }
+        status.textContent = error.message;
+        (card || form).append(status);
+      } else {
         status.textContent = error.message;
         form.append(status);
-        for (const button of form.querySelectorAll('button[type="submit"]')) button.disabled = false;
-      } finally {
-        delete form.dataset.sending;
       }
-    }, true);
-  }
+      for (const button of form.querySelectorAll('button[type="submit"]')) button.disabled = false;
+    } finally {
+      delete form.dataset.sending;
+    }
+  }, true);
 })();

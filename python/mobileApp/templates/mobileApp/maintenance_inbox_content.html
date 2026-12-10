@@ -1,0 +1,90 @@
+{% if review_page %}
+  <section id="maintenanceReviewSection" class="mb-4" aria-labelledby="maintenance-review-heading">
+    <h2 id="maintenance-review-heading" class="h4 mb-3">Mantenciones por revisar</h2>
+    <div class="d-grid gap-3">
+      {% for report in review_page %}
+        <article class="management-card text-break">
+          <h3 class="h5">{% include 'mobileApp/maintenance_notice_text.html' with heading=True %}</h3>
+          {% include 'mobileApp/maintenance_notice_text.html' %}
+          {% if report.drive_images %}
+            <div class="row row-cols-2 row-cols-sm-3 g-2 mb-3">
+              {% for image in report.drive_images %}
+                <div class="col">
+                  <a href="{% url 'maintenance_image' report.pk forloop.counter %}" target="_blank" rel="noopener" class="d-block">
+                    <img class="img-thumbnail w-100" style="height: 9rem; object-fit: contain" loading="lazy"
+                         src="{% url 'maintenance_image' report.pk forloop.counter %}" alt="Ver imagen {{ forloop.counter }} de la mantención">
+                  </a>
+                </div>
+              {% endfor %}
+            </div>
+          {% endif %}
+          <form method="post" action="{% url 'decide_maintenance' report.pk %}" class="d-flex flex-wrap gap-2">
+            {% csrf_token %}
+            <button type="submit" name="decision" value="accept" class="btn btn-primary btn-sm">Aceptar mantención</button>
+            <button type="submit" name="decision" value="reject" class="btn btn-outline-danger btn-sm">Rechazar y volver a avisar</button>
+          </form>
+        </article>
+      {% endfor %}
+    </div>
+    {% if review_page.has_other_pages %}
+      <nav class="d-flex flex-wrap align-items-center gap-3 mt-3" aria-label="Páginas de mantenciones por revisar">
+        {% if review_page.has_previous %}<a class="btn btn-outline-secondary btn-sm" href="?revision={{ review_page.previous_page_number }}#maintenance-review-heading">Anterior</a>{% endif %}
+        <span>Página {{ review_page.number }} de {{ review_page.paginator.num_pages }}</span>
+        {% if review_page.has_next %}<a class="btn btn-outline-secondary btn-sm" href="?revision={{ review_page.next_page_number }}#maintenance-review-heading">Siguiente</a>{% endif %}
+      </nav>
+    {% endif %}
+  </section>
+{% endif %}
+<div id="inboxList" class="d-grid gap-3">
+  {% for item in page %}
+  <article class="management-card text-break" data-notice-id="{{ item.pk }}">
+    <div class="d-flex flex-wrap justify-content-between align-items-baseline gap-2 mb-2">
+      <h2 class="h5 mb-0">{% include 'mobileApp/maintenance_notice_text.html' with heading=True %}</h2>
+      <div class="d-flex align-items-center gap-2">
+        <time class="small text-secondary" datetime="{{ item.day|date:'Y-m-d' }}">{{ item.day|date:'d-m-Y' }}</time>
+        {% if item.can_dismiss %}
+          <form method="post" action="{% url 'dismiss_notification' item.pk %}" data-dismiss-form data-notice-id="{{ item.pk }}">
+            {% csrf_token %}
+            <button type="submit" class="btn-close" aria-label="Eliminar de mi buzón" title="Eliminar de mi buzón"></button>
+          </form>
+        {% endif %}
+      </div>
+    </div>
+    {% include 'mobileApp/maintenance_notice_text.html' %}
+    {% if not item.button_deleted and not item.repair_id and item.kind != 'defect' and item.kind != 'general' and item.kind != 'confirmed' and item.kind != 'reply' and item.kind != 'update' %}
+      {% if item.responsible_id == request.user.pk %}
+        {% if item.awaiting_review %}
+          <p class="small mb-0 text-secondary">Reporte en espera de revisión.</p>
+        {% elif item.can_submit %}
+          <details class="mt-3">
+            <summary>{% if item.kind == 'retry' %}Volver a enviar mantención{% else %}Informar mantención realizada{% endif %}</summary>
+            <form class="mt-2" method="post" enctype="multipart/form-data" action="{% url 'submit_maintenance' item.pk %}" data-maintenance-submit>
+              {% csrf_token %}
+              <label for="title-{{ item.pk }}" class="form-label">Título</label>
+              <input id="title-{{ item.pk }}" class="form-control mb-2" name="title" maxlength="120" required>
+              <label for="description-{{ item.pk }}" class="form-label">Descripción (opcional)</label>
+              <textarea id="description-{{ item.pk }}" class="form-control mb-2" name="description" rows="3" maxlength="2000"></textarea>
+              <label for="images-{{ item.pk }}" class="form-label">Imágenes (opcional)</label>
+              <input type="file" id="images-{{ item.pk }}" class="form-control" name="images" multiple
+                     accept="image/jpeg,image/png,image/webp" aria-describedby="image-help-{{ item.pk }}">
+              <p id="image-help-{{ item.pk }}" class="form-text mt-1">Hasta 3 imágenes JPG, PNG o WebP de 5 MB cada una.</p>
+              <button type="submit" class="btn btn-primary btn-sm">Enviar a revisión</button>
+            </form>
+          </details>
+        {% elif item.needs_supervisor %}
+          <p class="small mb-0 text-secondary">Falta asignar un supervisor para enviar el reporte.</p>
+        {% endif %}
+      {% endif %}
+    {% endif %}
+  </article>
+  {% empty %}
+  <p class="management-card mb-0" data-inbox-empty>{% if not inbox_cached %}Cargando notificaciones…{% else %}Aún no tienes notificaciones.{% endif %}</p>
+  {% endfor %}
+</div>
+{% if page.has_other_pages %}
+  <nav class="d-flex flex-wrap align-items-center gap-3 mt-4" aria-label="Páginas del buzón">
+    {% if page.has_previous %}<a class="btn btn-outline-secondary btn-sm" href="?page={{ page.previous_page_number }}">Anterior</a>{% endif %}
+    <span>Página {{ page.number }} de {{ page.paginator.num_pages }}</span>
+    {% if page.has_next %}<a class="btn btn-outline-secondary btn-sm" href="?page={{ page.next_page_number }}">Siguiente</a>{% endif %}
+  </nav>
+{% endif %}

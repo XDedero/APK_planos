@@ -587,7 +587,9 @@
         overlay.hidden = false;
         update();
         try {
-            if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
+            // The app already fills its WebView. Android's document picker can
+            // end DOM fullscreen while returning the file to that same workspace.
+            if (!window.planosNative && document.documentElement.requestFullscreen && !document.fullscreenElement) {
                 await document.documentElement.requestFullscreen();
                 fullscreenOwned = true;
             }

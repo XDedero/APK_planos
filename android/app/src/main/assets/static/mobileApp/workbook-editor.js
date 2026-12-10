@@ -277,12 +277,7 @@
             });
             const footer = this.node('footer', 'wbe-footer');
             this.footerCopy = this.node('span', 'wbe-footer-copy');
-            this.pendingLabel = this.node('span', 'wbe-pending', 'Guardado');
-            this.calculationNotice = this.node('p', 'wbe-calculation-notice');
-            this.calculationNotice.id = 'workbookEditorCalculationNotice';
-            this.calculationNotice.hidden = true;
-            this.calculationNotice.setAttribute('role', 'note');
-            footer.append(this.footerCopy, this.pendingLabel, this.calculationNotice);
+            footer.append(this.footerCopy);
             this.panel.append(titlebar, toolbar, this.motorRegistrationNotice, formulaRow, this.status, this.viewport, footer);
             this.overlay.append(this.panel);
             document.body.append(this.overlay);
@@ -444,8 +439,6 @@
             this.borderLayer.replaceChildren();
             this.imageLayer.replaceChildren();
             this.headersLayer.replaceChildren();
-            this.calculationNotice.hidden = true;
-            this.calculationNotice.textContent = '';
             this.canvas.style.width = this.canvas.style.height = '';
             this.setStatus('');
             this.motorRegistrationNotice.hidden = true;
@@ -593,14 +586,12 @@
             this.viewport.setAttribute('aria-rowcount', this.rowCount);
             this.viewport.setAttribute('aria-colcount', this.colCount);
             const sheet = this.currentSheet();
-            this.footerCopy.textContent = `${sheet?.rows || 0} filas · ${sheet?.columns || 0} columnas · ${this.sheet || ''}`;
+            this.footerCopy.textContent = `${sheet?.rows || 0} filas · ${sheet?.columns || 0} columnas`;
         }
 
         prepareLayout() {
             const layout = this.currentSheet()?.layout || {};
             this.layout = layout;
-            this.calculationNotice.hidden = !layout.has_formulas;
-            this.calculationNotice.textContent = layout.has_formulas ? (layout.calculation_notice || 'Las fórmulas muestran el resultado guardado en Excel y no se recalculan aquí. Después de editar, descargue y recalcule el libro en Excel.') : '';
             this.rowAxis = new DimensionAxis(layout.default_row_height || ROW_HEIGHT, layout.row_heights, layout.hidden_rows);
             this.colAxis = new DimensionAxis(layout.default_column_width || COLUMN_WIDTH, layout.column_widths, layout.hidden_columns);
             this.originX = this.formMode && layout.content_bounds ? this.colAxis.offset(layout.content_bounds.min_col) : 0;
@@ -1011,10 +1002,6 @@
         }
 
         updatePending() {
-            const count = this.pending.size;
-            const draft = this.formulaDirty || (this.activeEdit && this.activeEdit.input.value !== this.activeEdit.originalText);
-            this.pendingLabel.textContent = !this.canEdit ? 'Solo lectura' : count || draft ? `${count + (draft ? 1 : 0)} cambio${count + (draft ? 1 : 0) === 1 ? '' : 's'} sin guardar` : this.pieceUnpublished ? 'Cambios pendientes de Guardar pieza' : 'Sin cambios pendientes';
-            if(!count&&!draft&&this.offlineDraft.size) this.pendingLabel.textContent='Guardado en el dispositivo · pendiente de sincronizar';
             this.saveButton.disabled = !this.canEdit || this.busy || this.staleRevision;
             this.saveMotorButton.disabled = (!this.pieceEdit && Boolean(this.pieceRegistration?.registered)) || this.busy || this.staleRevision;
             this.replacePieceButton.disabled = this.busy || this.staleRevision;

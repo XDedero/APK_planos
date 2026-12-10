@@ -16,8 +16,8 @@ android {
         applicationId = "cl.planos.local"
         minSdk = 26
         targetSdk = 36
-        versionCode = providers.gradleProperty("planosVersionCode").map(String::toInt).getOrElse(14)
-        versionName = providers.gradleProperty("planosVersionName").getOrElse("0.2.11")
+        versionCode = providers.gradleProperty("planosVersionCode").map(String::toInt).getOrElse(15)
+        versionName = providers.gradleProperty("planosVersionName").getOrElse("0.2.12")
         ndk { abiFilters += if (project.hasProperty("emulator")) listOf("x86_64") else listOf("arm64-v8a") }
     }
     signingConfigs {

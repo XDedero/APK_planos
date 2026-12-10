@@ -170,10 +170,7 @@
     box-sizing: border-box;
 }
 textarea.wbe-cell-editor { resize: none; }
-.wbe-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; padding: 7px 12px; border-top: 1px solid var(--company-border, #dce6df); font-size: .69rem; color: var(--company-ink, #54705e); flex-shrink: 0; }
-.wbe-calculation-notice { flex-basis: 100%; margin: 0; padding-top: 3px; line-height: 1.35; color: #6b561d; }
-.wbe-footer-copy { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.wbe-pending { font-weight: 650; white-space: nowrap; color: #146940; }
+.wbe-footer { padding: 3px 8px; border-top: 1px solid var(--company-border, #dce6df); font-size: .69rem; line-height: 1.3; color: var(--company-ink, #54705e); flex-shrink: 0; }
 .wbe-titlebar button:focus-visible, .workbook-editor-panel input:focus-visible, .workbook-editor-panel select:focus-visible, .wbe-toolbar button:focus-visible { outline: 3px solid var(--company-primary, #73c899); outline-offset: 1px; }
 @media (max-width: 600px) {
     .workbook-editor-panel { width: calc(100vw - 8px); height: calc(100dvh - 12px); border-radius: 12px; }
@@ -186,7 +183,5 @@ textarea.wbe-cell-editor { resize: none; }
     .wbe-address-form button { padding: 4px 6px; }
     .wbe-formula-label { display: none; }
     .wbe-status { padding: 5px 8px; font-size: .69rem; }
-    .wbe-footer { padding: 6px 8px; }
-    .wbe-footer-copy { max-width: 65%; }
     .wbe-cell-editor, .wbe-formula-input { font-size: 16px !important; }
 }

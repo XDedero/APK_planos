@@ -67,7 +67,6 @@ jobs:
     env:
       VERSION: ${{ needs.build.outputs.version }}
       VERSION_CODE: ${{ needs.build.outputs.code }}
-      CERTIFICATE_SHA256: c58a9b5902e5c23cbfab9fd280bf3d1da2003c621d3facbb7f876008bd0c4f21
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -108,7 +107,9 @@ jobs:
           unset PLANOS_SIGNING_PASSWORD
           "$tools/zipalign" -c -P 16 4 "$apk"
           certificate="$("$tools/apksigner" verify --print-certs "$apk")"
-          [[ "$(awk -F ': ' '/certificate SHA-256 digest:/ {print $2}' <<< "$certificate")" == "$CERTIFICATE_SHA256" ]]
+          expected_certificate="$(tr -d '[:space:]' < android/release-certificate.sha256)"
+          [[ "$expected_certificate" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$(awk -F ': ' '/certificate SHA-256 digest:/ {print $2}' <<< "$certificate")" == "$expected_certificate" ]]
           metadata="$("$tools/aapt" dump badging "$apk")"
           grep -Fq "package: name='cl.planos.local' versionCode='$VERSION_CODE' versionName='$VERSION'" <<< "$metadata"
           grep -Fxq "native-code: 'arm64-v8a'" <<< "$metadata"

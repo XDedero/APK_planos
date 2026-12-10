@@ -156,7 +156,7 @@ internal object AppUpdates {
         }
         val original = signers(installed)
         if (original.isEmpty() || signers(candidate) != original) {
-            throw IOException("El APK descargado tiene una firma distinta a la app instalada.")
+            throw IOException("Esta actualización usa otro certificado. Para conservar los datos se requiere una APK firmada con el certificado de la app instalada.")
         }
     }
 

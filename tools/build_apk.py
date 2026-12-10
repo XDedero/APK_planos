@@ -5,7 +5,6 @@ import io
 import json
 import os
 import re
-import secrets
 import shutil
 import struct
 import subprocess
@@ -21,6 +20,7 @@ from android_runtime.desktop_crypto import protect
 PRIVATE_NAMES = ('gdrive-token', 'client_secret_', 'conexion-base-datos', 'owner-signing',
                  'owner-release', '.sqlite3', '.dpapi')
 RENDER_HOST = re.compile(rb'onrender\.com|render\.com|RENDER_EXTERNAL|proyectomobile-1', re.I)
+SIGNING_DIGEST = re.compile(r'certificate SHA-256 digest: ([a-f0-9]{64})')
 
 
 def inspect_entry(name, content):
@@ -81,32 +81,43 @@ def inspect_apk(apk):
     return config, destination.hostname, len(native), misaligned
 
 
+def signing_environment(directories, expected_certificate):
+    environment = os.environ.copy()
+    keytool = Path(environment['JAVA_HOME']) / 'bin/keytool.exe'
+    for directory in directories:
+        protected = directory / 'owner-signing.dpapi'
+        signing_file = directory / 'owner-release.p12'
+        if not protected.is_file() or not signing_file.is_file():
+            continue
+        try:
+            password = json.loads(protect(protected.read_bytes(), decrypt=True))['password']
+        except (OSError, ValueError, KeyError):
+            continue
+        candidate = {**environment, 'PLANOS_SIGNING_PASSWORD': password, 'PLANOS_SIGNING_FILE': str(signing_file)}
+        certificate = subprocess.run(
+            [keytool, '-exportcert', '-keystore', signing_file, '-storetype', 'PKCS12', '-alias', 'planos',
+             '-storepass:env', 'PLANOS_SIGNING_PASSWORD'],
+            env=candidate, capture_output=True,
+        )
+        if certificate.returncode == 0 and hashlib.sha256(certificate.stdout).hexdigest() == expected_certificate:
+            return candidate
+    raise RuntimeError('La clave de firma oficial no está disponible. Descarga la APK de GitHub Releases o restaura la clave original.')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--separate-signature', action='store_true',
-                        help='Use a separate release key when the original signing key is unavailable.')
+                        help='Check the existing .signing/separate directory for the official key.')
     parser.add_argument('--signing-dir', type=Path, help='Use a dedicated directory for the signing key and password.')
     args = parser.parse_args()
+    expected_certificate = (ROOT / 'android/release-certificate.sha256').read_text(encoding='ascii').strip()
+    if not re.fullmatch(r'[a-f0-9]{64}', expected_certificate):
+        raise RuntimeError('El certificado de firma oficial no es válido.')
     directory = ROOT / '.signing'
-    if args.separate_signature:
-        directory /= 'separate'
-    directory = args.signing_dir.resolve() if args.signing_dir else directory
-    directory.mkdir(parents=True, exist_ok=True)
-    protected = directory / 'owner-signing.dpapi'
-    signing_file = directory / 'owner-release.p12'
-    if protected.exists() != signing_file.exists():
-        raise RuntimeError('The release signing key or its protected password is missing.')
-    if not protected.exists():
-        protected.write_bytes(protect(json.dumps({'password': secrets.token_urlsafe(40)}).encode()))
-    password = json.loads(protect(protected.read_bytes(), decrypt=True))['password']
-    environment = os.environ.copy()
-    environment.update(PLANOS_SIGNING_PASSWORD=password, PLANOS_SIGNING_FILE=str(signing_file))
-    if not signing_file.exists():
-        subprocess.run([str(Path(environment['JAVA_HOME']) / 'bin/keytool.exe'), '-genkeypair',
-                        '-keystore', str(signing_file), '-storetype', 'PKCS12',
-                        '-storepass:env', 'PLANOS_SIGNING_PASSWORD', '-keypass:env', 'PLANOS_SIGNING_PASSWORD',
-                        '-alias', 'planos', '-keyalg', 'RSA', '-keysize', '3072', '-validity', '10000',
-                        '-dname', 'CN=Planos Local, O=Planos, C=CL'], env=environment, check=True)
+    directories = [directory / 'separate'] if args.separate_signature else [directory, directory / 'separate']
+    if args.signing_dir:
+        directories = [args.signing_dir.resolve()]
+    environment = signing_environment(directories, expected_certificate)
     subprocess.run([str(ROOT / 'android/gradlew.bat'), '--no-daemon', ':app:lintRelease', ':app:assembleRelease'],
                    cwd=ROOT / 'android', env=environment, check=True)
     del environment['PLANOS_SIGNING_PASSWORD']
@@ -118,27 +129,30 @@ def main():
     signer = str(sdk / 'apksigner.bat')
     verification = subprocess.run([signer, 'verify', '--verbose', '--print-certs', str(source)],
                                   capture_output=True, text=True, env=environment, check=True)
+    if SIGNING_DIGEST.findall(verification.stdout) != [expected_certificate]:
+        raise RuntimeError('La APK compilada no tiene la firma oficial de Planos Local.')
     alignment = subprocess.run([str(sdk / 'zipalign.exe'), '-c', '-P', '16', '4', str(source)],
                                capture_output=True, text=True, check=True)
     config, host, native_count, misaligned = inspect_apk(source)
     dist = ROOT / 'dist'
     dist.mkdir(exist_ok=True)
     apk = dist / f"PlanosLocal-{build['versionName']}-arm64.apk"
+    if apk.exists():
+        existing = subprocess.run([signer, 'verify', '--print-certs', str(apk)],
+                                  capture_output=True, text=True, env=environment, check=True)
+        if SIGNING_DIGEST.findall(existing.stdout) != [expected_certificate]:
+            raise RuntimeError(f'Ya existe {apk.name} con otro certificado. Conserva ese archivo y compila una versión nueva.')
     previous_versions = [(tuple(map(int, version.split('.'))), path)
                          for path in dist.glob('PlanosLocal-*-arm64.apk')
                          if (match := re.fullmatch(r'PlanosLocal-(\d+(?:\.\d+)*)-arm64\.apk', path.name))
                          and (version := match[1])]
     current_version = tuple(map(int, build['versionName'].split('.')))
     previous = max((item for item in previous_versions if item[0] < current_version), default=((), None))[1]
-    signing_digest = re.compile(r'certificate SHA-256 digest: (\w+)')
-    [certificate] = signing_digest.findall(verification.stdout)
     matches_previous = False
     if previous is not None:
         old = subprocess.run([signer, 'verify', '--print-certs', str(previous)],
                              capture_output=True, text=True, env=environment, check=True)
-        matches_previous = signing_digest.findall(old.stdout) == [certificate]
-        if not matches_previous and not args.separate_signature:
-            raise RuntimeError('The certificate differs from the previous version.')
+        matches_previous = SIGNING_DIGEST.findall(old.stdout) == [expected_certificate]
     shutil.copy2(source, apk)
     (dist / 'signature-verification.txt').write_text(verification.stdout, encoding='utf-8')
     with apk.open('rb') as stream:

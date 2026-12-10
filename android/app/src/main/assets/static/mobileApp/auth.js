@@ -79,6 +79,7 @@
             switchView(viewLogin);
         } else if (previousId !== user.id || viewLogin.classList.contains('active')) {
             switchView(viewMainMenu);
+            window.projectWorkspace?.restoreAfterPicker?.();
             if (permissions.can_view) window.planWorkflow?.restore?.();
         }
     }

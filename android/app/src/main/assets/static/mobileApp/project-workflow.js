@@ -1142,12 +1142,76 @@
     document.addEventListener('visibilitychange', () => { if (!document.hidden) synchronize(true); });
     setInterval(() => {
         const pending = ['pending', 'uploaded', 'partial'].includes(active?.plan.cloud_status);
-        if (Date.now() - localCheckedAt >= (pending ? 2000 : 15000)) synchronize();
+        const interval = pending ? 2000 : window.planosNative ? 45000 : 15000;
+        if (Date.now() - localCheckedAt >= interval) synchronize();
     }, 1000);
     async function openPlan(kind, plan, options) {
         if (kind === 'pdf') return window.pdfWorkflow.open(plan, options);
         return window.planWorkflow.open(plan, options);
     }
+
+    const PICKER_CONTEXT_KEY = 'planos.android.pickerContext';
+    let pickerRestoreInProgress = false;
+    function base64ToFile(meta) {
+        if (!meta?.base64) return null;
+        const binary = atob(meta.base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+        return new File([bytes], meta.name || 'archivo.xlsx', { type: meta.mime || 'application/octet-stream' });
+    }
+    async function restoreAfterPicker() {
+        if (pickerRestoreInProgress || !appState.user?.id) return false;
+        let raw;
+        try { raw = localStorage.getItem(PICKER_CONTEXT_KEY); } catch (_) { return false; }
+        if (!raw) return false;
+        let context;
+        try { context = JSON.parse(raw); } catch (_) {
+            try { localStorage.removeItem(PICKER_CONTEXT_KEY); } catch (_) {}
+            return false;
+        }
+        if (!context || context.userId !== appState.user.id || Date.now() - Number(context.savedAt || 0) > 600_000) {
+            try { localStorage.removeItem(PICKER_CONTEXT_KEY); } catch (_) {}
+            return false;
+        }
+        pickerRestoreInProgress = true;
+        try {
+            let nativeResult = null;
+            if (window.planosNative) {
+                nativeResult = await window.planosNative.bridge('consume-picked-file').catch(() => null);
+            }
+            const shouldRestore = Boolean(nativeResult?.recreated || nativeResult?.file || (!active && Date.now() - Number(context.savedAt || 0) < 120_000));
+            if (!shouldRestore) return false;
+            try { localStorage.removeItem(PICKER_CONTEXT_KEY); } catch (_) {}
+            if (!active) {
+                let plan;
+                try { plan = await request(context.detailUrl); }
+                catch (error) {
+                    if (error.status !== 404 || !context.publishedDetailUrl) throw error;
+                    plan = await request(context.publishedDetailUrl);
+                }
+                if (appState.user?.id !== context.userId) return false;
+                const opened = await openPlan(context.kind, plan, { versionChecked: true, resumeDraft: Boolean(plan.is_draft) });
+                if (opened === false) return false;
+            }
+            if (active && context.page > 1 && Number(active.viewer?.pageNumber || 1) !== context.page) {
+                await active.viewer?.setPage?.(context.page).catch(() => {});
+            }
+            if (active && context.fullscreen && !full) await enterFullscreen().catch(() => {});
+            if (active && context.selectedMarkerId) {
+                if (active.kind === 'pdf') await window.pdfWorkflow?.select?.(context.selectedMarkerId, false);
+                else window.planWorkflow?.select?.(context.selectedMarkerId);
+            }
+            const file = nativeResult?.cancelled ? null : base64ToFile(nativeResult?.file);
+            if (!nativeResult?.cancelled && window.planExcel?.restorePicker) {
+                await window.planExcel.restorePicker(context, file);
+            }
+            return true;
+        } catch (error) {
+            status(error.message || 'No se pudo recuperar el archivo seleccionado.', true);
+            return false;
+        } finally { pickerRestoreInProgress = false; }
+    }
+    window.addEventListener('planos-picked-file-ready', () => { restoreAfterPicker(); });
 
     async function openDeviceDraft(kind, detailUrl) {
         if (isBusy() || window.planSectors?.editing) {
@@ -1276,7 +1340,7 @@
     document.addEventListener('workbook:saved', dirty);
     window.projectWorkspace = {
         get active() { return active; }, get full() { return full; }, get absolute() { return absolute; }, get selected() { return selectedActions; },
-        preparePlan, resumeOfflineDraft, openDeviceDraft,
+        preparePlan, resumeOfflineDraft, openDeviceDraft, restoreAfterPicker,
         activate, deactivate, selection, dirty, update, saveActive, exportActive, listSaved, showSaved, exitFullscreen, deletePlan, modeChanged, keepOnDevice,
         reportStatus(message, error = false) { status(message, error); },
         reportError(message) { status(message, true); },

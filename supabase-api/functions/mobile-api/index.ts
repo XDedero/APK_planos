@@ -4,6 +4,7 @@ import { createPublications } from "./publications.mjs";
 import { createInbox } from "./inbox.mjs";
 import { createRepairs } from "./repairs.mjs";
 import { createAccountAdministration } from "./accounts.mjs";
+import { createProjects } from "./projects.mjs";
 
 const db = postgres(Deno.env.get("MOBILE_DATABASE_URL") || Deno.env.get("SUPABASE_DB_URL") || "", {
   prepare: false, max: 2, idle_timeout: 20, connect_timeout: 12, ssl: "require",
@@ -227,14 +228,19 @@ async function canEdit(user:any,key:string,owner:string,sectorId?:string) {
   if(grant.level==='sector') return Boolean(grant.sector_id) && grant.sector_id===sectorId;
   return grant.level!==null;
 }
+const credentialsCache=new Map<string,{value:any,expires:number}>();
 async function credentials(user:any) {
+  const cached=credentialsCache.get(user.company_id);
+  if(cached && cached.expires>Date.now()) return cached.value;
   const rows=await q(`SELECT a.account_id,s.decrypted_secret,d.root_id,d.folder_ids FROM ${central('drivestorageaccount')} a
     JOIN vault.decrypted_secrets s ON s.id=a.secret_id AND s.name='planos_drive_account_'||replace(a.id::text,'-','')
     LEFT JOIN ${central('companydriveconnection')} d ON d.company_id=a.company_id WHERE a.company_id=$1::uuid`,[user.company_id]);
   requireValue(rows.length===1,"No está disponible la autorización de almacenamiento de esta empresa.",503);
   const payload=JSON.parse(rows[0].decrypted_secret);
   requireValue(payload.account_id===rows[0].account_id,"La autorización de almacenamiento no coincide.",503);
-  return {oauth:payload,folders:rows[0].folder_ids||{pdf:'1d7sf6i8zPsi52JVQJuaPu-Vv25GHHXoX',excel:'13sc_1Nt_LBWvKNlGPV42LLb6XP6Qd0-s'},root:rows[0].root_id||'root'};
+  const value={oauth:payload,folders:rows[0].folder_ids||{pdf:'1d7sf6i8zPsi52JVQJuaPu-Vv25GHHXoX',excel:'13sc_1Nt_LBWvKNlGPV42LLb6XP6Qd0-s'},root:rows[0].root_id||'root'};
+  credentialsCache.set(user.company_id,{value,expires:Date.now()+60_000});
+  return value;
 }
 const driveTokens=new Map<string,{signature:string,token:string,expires:number}>();
 async function drive(user:any,path:string,options:RequestInit={}) {
@@ -249,40 +255,11 @@ async function drive(user:any,path:string,options:RequestInit={}) {
     driveTokens.set(user.company_id,cached);
   }
   const headers=new Headers(options.headers);headers.set('Authorization','Bearer '+cached.token);
-  return fetch(path.startsWith('https://www.googleapis.com/')?path:'https://www.googleapis.com/drive/v3'+path,{...options,headers});
+  const response=await fetch(path.startsWith('https://www.googleapis.com/')?path:'https://www.googleapis.com/drive/v3'+path,{...options,headers});
+  if(response.status===401) { driveTokens.delete(user.company_id); credentialsCache.delete(user.company_id); }
+  return response;
 }
-async function projects(user:any) {
-  const schema=mirror(user);
-  const rows=await q(`SELECT p.*,w.drive_file_id AS excel_id,w.name AS excel_name,w.updated_at AS excel_date FROM ${table(schema,'pdf_plans')} p LEFT JOIN ${table(schema,'workbook_documents')} w ON w.id=COALESCE(p.workbook_id,p.listing_id) ORDER BY p.imported_at DESC LIMIT 300`);
-  const mobile=await q('SELECT project_key,owner_username FROM app_mobile.projects WHERE company_id=$1::uuid',[user.company_id]);
-  const userRows=await q(`SELECT username,first_name,last_name FROM ${table(tenant(user),'auth_user')} WHERE is_active`);
-  const ownerNames=new Map(userRows.map((u:any)=>[u.username,[u.first_name,u.last_name].filter(Boolean).join(' ')||u.username]));
-  const result:any[]=[];
-  for(const row of rows) {
-    if(!row.excel_id)continue;
-    const original=await q(`SELECT p.owner_username,u.username FROM ${table(tenant(user),'mobileApp_pdfplan')} p LEFT JOIN ${table(tenant(user),'auth_user')} u ON u.id=p.imported_by_id WHERE p.cloud_origin=$1 OR p.cloud_key=$2 LIMIT 1`,[row.drive_file_id,row.association_key]);
-    const owner=original[0]?.owner_username||original[0]?.username||mobile.find((r:any)=>r.project_key===row.association_key)?.owner_username||'';
-    const ownerName=!owner||owner==='remote-owner-unknown'?'':(ownerNames.get(owner)||owner);
-    const grant=await projectEditGrant(user,row.association_key,owner);
-    result.push({id:row.drive_file_id,projectKey:row.association_key,name:row.name,kind:'pdf',date:row.excel_date||row.imported_at,
-      source:row.drive_file_id,workbook:row.excel_id,owner_username:owner,owner_name:ownerName,
-      revision:String(row.excel_date||row.imported_at),can_edit:grant.level!==null,edit_level:grant.level,
-      edit_sector_id:grant.sector_id,size:Number(row.size_bytes)});
-  }
-  return result;
-}
-async function project(user:any,id:string) {
-  const row=(await projects(user)).find((p:any)=>p.id===id||p.projectKey===id);
-  requireValue(row,"El proyecto no existe o no pertenece a esta empresa.",404);
-  const [source,workbook,state]=await Promise.all([
-    publications.metadata(user,row.source),
-    publications.metadata(user,row.workbook),
-    repairs.projectState(user,row.projectKey),
-  ]);
-  requireValue(!source.trashed&&!workbook.trashed,"El proyecto fue eliminado de la nube.",404);
-  requireValue(source.appProperties?.associationKey===row.projectKey&&workbook.appProperties?.associationKey===row.projectKey,"El PDF y el Excel no pertenecen al mismo proyecto.",409);
-  return {...row,...state,legacy_revision:row.revision,revision:await publications.pairRevision(row.projectKey,source,workbook),sourceMetadata:source,workbookMetadata:workbook};
-}
+const {projects,project,permittedFile}=createProjects({q,table,tenant,mirror,requireValue,getPublications:()=>publications,getRepairs:()=>repairs,userId});
 
 async function editGrants(user:any,id:string,req:Request) {
   const item=(await projects(user)).find((candidate:any)=>candidate.id===id||candidate.projectKey===id);
@@ -386,17 +363,6 @@ async function projectMetadata(user:any,id:string) {
   return {name:p.name,display_settings:p.display_settings||{},plan_mode:p.plan_mode||'imported',
     markers,sectors:p.sectors||local[0]?.sectors||[],sheets};
 }
-async function permittedFile(user:any,id:string) {
-  requireValue(/^[A-Za-z0-9_-]{8,128}$/.test(id),'Referencia de archivo no válida.');
-  const rows=await projects(user);
-  const item=rows.find((p:any)=>[p.source,p.workbook,p.archive].includes(id));
-  if(item) return;
-  const catalog=await q('SELECT 1 FROM app_mobile.catalogs WHERE company_id=$1::uuid AND file_id=$2',[user.company_id,id]);
-  if(catalog.length) return;
-  const currentCatalog=await q(`SELECT 1 FROM ${table(mirror(user),'piece_library_registry')} WHERE singleton AND drive_file_id=$1`,[id]);
-  requireValue(currentCatalog.length,'El archivo no pertenece a los proyectos autorizados.',403);
-}
-
 async function pieceCatalog(user:any) {
   const schema=mirror(user);
   const [companyCatalog]=await q(`SELECT drive_file_id FROM ${table(schema,'piece_library_registry')} WHERE singleton`);

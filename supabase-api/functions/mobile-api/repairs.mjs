@@ -19,9 +19,14 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
     return rows.length > 0;
   }
 
+  const knownTables = new Set();
+
   async function hasTable(user, name, tx) {
+    const key = `${tenant(user)}:${name}`;
+    if (knownTables.has(key)) return true;
     const rows = await query(tx, `SELECT 1 FROM information_schema.tables
       WHERE table_schema=$1 AND table_name=$2`, [tenant(user), name]);
+    if (rows.length) knownTables.add(key);
     return rows.length > 0;
   }
 

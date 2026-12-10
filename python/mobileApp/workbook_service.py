@@ -1,16 +1,20 @@
 """Validated, lossless XLSX access for the configurable PDF module."""
 
+from collections import OrderedDict
+from contextlib import contextmanager
+from copy import copy, deepcopy
 from datetime import date, datetime, time, timedelta
-from copy import copy
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import base64
 import colorsys
 from fractions import Fraction
 from functools import lru_cache
+import hashlib
 from io import BytesIO
 import math
 import posixpath
 import re
+import threading
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 from zipfile import ZipFile, ZIP_DEFLATED
@@ -88,15 +92,69 @@ def sheet_dimensions(sheet):
     return {'name': sheet.title, 'rows': min(rows, MAX_ROWS), 'columns': min(columns, MAX_COLUMNS)}
 
 
+_CACHE_LOCK = threading.Lock()
+_WORKBOOK_CACHE = OrderedDict()
+_WORKBOOK_CACHE_MAX = 2
+_WORKBOOK_CACHE_LIMIT = 25 * 1024 * 1024
+_SHEETS_META_CACHE = OrderedDict()
+_SHEETS_META_CACHE_MAX = 8
+
+
+@contextmanager
+def _cached_workbook(raw, *, data_only=False):
+    if len(raw) > _WORKBOOK_CACHE_LIMIT:
+        workbook = load_document(raw, read_only=False, data_only=data_only)
+        try:
+            yield workbook
+        finally:
+            workbook.close()
+        return
+    key = (len(raw), hashlib.sha256(raw).hexdigest(), data_only)
+    evicted = None
+    with _CACHE_LOCK:
+        entry = _WORKBOOK_CACHE.get(key)
+        if entry is not None:
+            _WORKBOOK_CACHE.move_to_end(key)
+    if entry is None:
+        fresh = load_document(raw, read_only=False, data_only=data_only)
+        with _CACHE_LOCK:
+            entry = _WORKBOOK_CACHE.get(key)
+            if entry is not None:
+                _WORKBOOK_CACHE.move_to_end(key)
+                fresh.close()
+            else:
+                entry = (threading.Lock(), fresh)
+                _WORKBOOK_CACHE[key] = entry
+                if len(_WORKBOOK_CACHE) > _WORKBOOK_CACHE_MAX:
+                    _, evicted = _WORKBOOK_CACHE.popitem(last=False)
+    if evicted is not None:
+        evict_lock, evict_wb = evicted
+        with evict_lock:
+            evict_wb.close()
+    entry_lock, workbook = entry
+    with entry_lock:
+        yield workbook
+
+
 def document_sheets(content):
-    workbook = load_document(content, read_only=False)
-    try:
+    raw = bytes(content)
+    if len(raw) <= _WORKBOOK_CACHE_LIMIT:
+        meta_key = (len(raw), hashlib.sha256(raw).hexdigest())
+        with _CACHE_LOCK:
+            cached = _SHEETS_META_CACHE.get(meta_key)
+            if cached is not None:
+                _SHEETS_META_CACHE.move_to_end(meta_key)
+                return deepcopy(cached)
+    with _cached_workbook(raw, data_only=False) as workbook:
         sheets = [sheet_metadata(sheet, workbook) for sheet in workbook.worksheets]
         from .workbook_charts import add_chart_layouts
-        add_chart_layouts(content, workbook, sheets)
-        return sheets
-    finally:
-        workbook.close()
+        add_chart_layouts(raw, workbook, sheets)
+    if len(raw) <= _WORKBOOK_CACHE_LIMIT:
+        with _CACHE_LOCK:
+            _SHEETS_META_CACHE[meta_key] = deepcopy(sheets)
+            if len(_SHEETS_META_CACHE) > _SHEETS_META_CACHE_MAX:
+                _SHEETS_META_CACHE.popitem(last=False)
+    return sheets
 
 
 def _theme_colors(workbook):
@@ -445,49 +503,44 @@ def read_cells(content, sheet_name, row, col, rows, cols):
     positive_integer(cols, 'Cantidad de columnas', MAX_WINDOW_COLUMNS)
     if row + rows - 1 > MAX_ROWS or col + cols - 1 > MAX_COLUMNS:
         raise ValidationError('El rango solicitado supera las dimensiones de Excel.')
-    workbook = load_document(content, read_only=False)
-    cached = None
-    cached_values = {}
-    try:
+    raw = bytes(content)
+    with _cached_workbook(raw, data_only=False) as workbook:
         sheet_name = sheet_name or workbook.sheetnames[0]
         if sheet_name not in workbook.sheetnames:
             raise ValidationError('La hoja solicitada no existe.')
         sheet = workbook[sheet_name]
-        cells = []
+        formula_positions = []
+        raw_cells = []
         # iter_rows creates Cell objects even for every untouched position in a window.
         for row_index in range(row, row + rows):
             for column_index in range(col, col + cols):
                 cell = sheet._cells.get((row_index, column_index))
                 if cell is not None and (cell.value is not None or cell.has_style):
-                    value = cell.value
-                    display_value = value
+                    raw_cells.append((row_index, column_index, cell))
                     if cell.data_type == 'f':
-                        if cached is None:
-                            cached = load_document(content, data_only=True)
-                            cached_values = {
-                                (cached_row, cached_col): cached_value
-                                for cached_row, cached_cells in enumerate(cached[sheet_name].iter_rows(
-                                    min_row=row, max_row=row + rows - 1,
-                                    min_col=col, max_col=col + cols - 1, values_only=True,
-                                ), start=row)
-                                for cached_col, cached_value in enumerate(cached_cells, start=col)
-                            }
-                        display_value = cached_values.get((row_index, column_index))
-                    item = {'row': row_index, 'col': column_index, 'value': cell_value(value), 'display': formatted_value(display_value, cell.number_format, workbook.epoch)}
-                    if cell.data_type == 'f':
-                        item['formula_cached'] = display_value is not None
-                        if display_value is None:
-                            item['display'] = cell_value(value)
-                    if cell.has_style:
-                        item['style'] = cell_style(cell, workbook)
-                    if isinstance(display_value, (int, float)) and not isinstance(display_value, bool):
-                        item.setdefault('style', {})['textAlign'] = item.get('style', {}).get('textAlign', 'right')
-                    cells.append(item)
+                        formula_positions.append((row_index, column_index))
+        cached_values = {}
+        if formula_positions:
+            with _cached_workbook(raw, data_only=True) as cached:
+                cached_sheet = cached[sheet_name]
+                for r_idx, c_idx in formula_positions:
+                    c_cell = cached_sheet._cells.get((r_idx, c_idx))
+                    cached_values[(r_idx, c_idx)] = c_cell.value if c_cell is not None else None
+        cells = []
+        for row_index, column_index, cell in raw_cells:
+            value = cell.value
+            display_value = cached_values.get((row_index, column_index)) if cell.data_type == 'f' else value
+            item = {'row': row_index, 'col': column_index, 'value': cell_value(value), 'display': formatted_value(display_value, cell.number_format, workbook.epoch)}
+            if cell.data_type == 'f':
+                item['formula_cached'] = display_value is not None
+                if display_value is None:
+                    item['display'] = cell_value(value)
+            if cell.has_style:
+                item['style'] = cell_style(cell, workbook)
+            if isinstance(display_value, (int, float)) and not isinstance(display_value, bool):
+                item.setdefault('style', {})['textAlign'] = item.get('style', {}).get('textAlign', 'right')
+            cells.append(item)
         return {'sheet': sheet_name, 'row': row, 'col': col, 'rows': rows, 'cols': cols, 'cells': cells}
-    finally:
-        workbook.close()
-        if cached is not None:
-            cached.close()
 
 
 _XML_PREFIX = r'(?:[A-Za-z_][\w.-]*:)?'

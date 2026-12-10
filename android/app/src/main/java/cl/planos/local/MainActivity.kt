@@ -8,7 +8,9 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.provider.Settings
+import android.util.Base64
 import android.webkit.*
 import android.widget.TextView
 import androidx.activity.ComponentActivity
@@ -22,12 +24,16 @@ import java.util.concurrent.Executors
 
 class MainActivity: ComponentActivity() {
     private lateinit var web: WebView
-    private val executor = Executors.newSingleThreadExecutor()
+    private val executor = Executors.newFixedThreadPool(4)
     private val updatesExecutor = Executors.newSingleThreadExecutor()
+    private val pickerExecutor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private var exportFile: File? = null
     private val origin = "https://appassets.androidplatform.net"
+    @Volatile private var waitingForFilePicker = false
+    @Volatile private var pickerRecreated = false
+    @Volatile private var pendingPickedFile: JSONObject? = null
     private var notificationReply: ((JSONObject) -> Unit)? = null
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         InboxWorker.schedule(applicationContext)
@@ -58,6 +64,9 @@ class MainActivity: ComponentActivity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         waitingForInstallPermission = state?.getBoolean("awaiting-apk-install") ?: false
+        waitingForFilePicker = state?.getBoolean("awaiting-file-picker") ?: false
+        pickerRecreated = state != null && waitingForFilePicker
+        pendingPickedFile = state?.getString("pending-picked-file")?.let { raw -> runCatching { JSONObject(raw) }.getOrNull() }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (!::web.isInitialized) {
@@ -138,6 +147,32 @@ class MainActivity: ComponentActivity() {
             }
             if (value.optString("type") == "install-update") {
                 requestApkUpdate(id, reply)
+                return@addWebMessageListener
+            }
+            if (value.optString("type") == "consume-picked-file") {
+                pickerExecutor.execute {
+                    val result = JSONObject().put("id", id)
+                    val staged = File(filesDir, "pending-picker")
+                    val info = pendingPickedFile
+                    val wasRecreated = pickerRecreated
+                    pendingPickedFile = null
+                    pickerRecreated = false
+                    val payload = JSONObject().put("recreated", wasRecreated || info != null)
+                        .put("cancelled", info?.optBoolean("cancelled", false) == true)
+                    if (info != null && !info.optBoolean("cancelled", false) && staged.isFile) {
+                        runCatching {
+                            val bytes = staged.readBytes()
+                            payload.put("file", JSONObject()
+                                .put("name", info.optString("name", "archivo.xlsx"))
+                                .put("mime", info.optString("mime", "application/octet-stream"))
+                                .put("size", bytes.size)
+                                .put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP)))
+                        }
+                    }
+                    staged.delete()
+                    result.put("result", payload)
+                    main.post { if (!isDestroyed) reply.postMessage(result.toString()) }
+                }
                 return@addWebMessageListener
             }
             if (value.optString("type") == "notifications") {
@@ -235,14 +270,30 @@ class MainActivity: ComponentActivity() {
                     }
                 } catch (_: Exception) { blocked() }
             }
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                if (::web.isInitialized && view == web) {
+                    runCatching { web.destroy() }
+                    main.post { if (!isDestroyed) openWebView(null) }
+                    return true
+                }
+                return super.onRenderProcessGone(view, detail)
+            }
         }
         web.webChromeClient = object: WebChromeClient() {
             override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
                 fileCallback?.onReceiveValue(null)
                 fileCallback = callback
+                waitingForFilePicker = true
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                 intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, params.mode == FileChooserParams.MODE_OPEN_MULTIPLE)
-                startActivityForResult(intent, 31)
+                try {
+                    startActivityForResult(intent, 31)
+                } catch (_: Exception) {
+                    waitingForFilePicker = false
+                    fileCallback?.onReceiveValue(null)
+                    fileCallback = null
+                    return false
+                }
                 return true
             }
         }
@@ -341,6 +392,8 @@ class MainActivity: ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("awaiting-apk-install", waitingForInstallPermission)
+        outState.putBoolean("awaiting-file-picker", fileCallback != null || waitingForFilePicker)
+        pendingPickedFile?.let { outState.putString("pending-picked-file", it.toString()) }
         super.onSaveInstanceState(outState)
     }
 
@@ -395,8 +448,58 @@ class MainActivity: ComponentActivity() {
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
         super.onActivityResult(request,result,data)
         if (request==31) {
+            waitingForFilePicker = false
             val values = if(result==RESULT_OK) data?.clipData?.let { clip -> Array(clip.itemCount) { clip.getItemAt(it).uri } } ?: data?.data?.let { arrayOf(it) } else null
-            fileCallback?.onReceiveValue(values); fileCallback=null
+            val activeCallback = fileCallback
+            fileCallback = null
+            if (activeCallback != null) {
+                pickerRecreated = false
+                pendingPickedFile = null
+                activeCallback.onReceiveValue(values)
+            } else {
+                pickerRecreated = true
+                val chosenUri = values?.firstOrNull()
+                if (result == RESULT_OK && chosenUri != null) {
+                    val staged = File(filesDir, "pending-picker")
+                    pickerExecutor.execute {
+                        val info = runCatching {
+                            val name = contentResolver.query(chosenUri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                                if (cursor.moveToFirst()) cursor.getString(0) else null
+                            } ?: "archivo.xlsx"
+                            val mime = contentResolver.getType(chosenUri) ?: "application/octet-stream"
+                            val maxBytes = 25 * 1024 * 1024L
+                            var total = 0L
+                            contentResolver.openInputStream(chosenUri)?.use { input ->
+                                staged.outputStream().buffered().use { output ->
+                                    val buf = ByteArray(64 * 1024)
+                                    while (true) {
+                                        val read = input.read(buf)
+                                        if (read < 0) break
+                                        total += read
+                                        if (total > maxBytes) throw IOException("File too large")
+                                        output.write(buf, 0, read)
+                                    }
+                                }
+                            } ?: throw IOException("Unavailable")
+                            JSONObject().put("name", name).put("mime", mime).put("size", total)
+                        }.getOrElse {
+                            staged.delete()
+                            JSONObject().put("cancelled", true)
+                        }
+                        pendingPickedFile = info
+                        main.post {
+                            if (::web.isInitialized && !isDestroyed) {
+                                web.evaluateJavascript("window.dispatchEvent(new Event('planos-picked-file-ready'))", null)
+                            }
+                        }
+                    }
+                } else {
+                    pendingPickedFile = JSONObject().put("cancelled", true)
+                    if (::web.isInitialized && !isDestroyed) {
+                        web.evaluateJavascript("window.dispatchEvent(new Event('planos-picked-file-ready'))", null)
+                    }
+                }
+            }
         }
         if(request==32 && result==RESULT_OK) {
             val uri=data?.data; val source=exportFile; exportFile=null
@@ -405,7 +508,9 @@ class MainActivity: ComponentActivity() {
     }
     override fun onConfigurationChanged(config: Configuration) { super.onConfigurationChanged(config) }
     override fun onDestroy() {
+        executor.shutdownNow()
         updatesExecutor.shutdownNow()
+        pickerExecutor.shutdownNow()
         fileCallback?.onReceiveValue(null)
         if (::web.isInitialized) web.destroy()
         super.onDestroy()

@@ -6,7 +6,7 @@ import hashlib
 import math
 from pathlib import Path, PurePosixPath
 from uuid import UUID, uuid4
-from zipfile import ZipFile, ZIP_DEFLATED, BadZipFile
+from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED, BadZipFile
 from zlib import error as ZlibError
 
 from django.conf import settings
@@ -114,10 +114,11 @@ def export_project(kind, plan, *, source=None):
     if len(markers) > MAX_PLAN_BUTTONS or len(manifest_bytes) > 8 * 1024 * 1024 or len(source) + len(content) + len(manifest_bytes) > MAX_PROJECT_UNPACKED:
         raise ValidationError('El proyecto supera el tamaño transportable permitido.')
     output = BytesIO()
-    with ZipFile(output, 'w', compression=ZIP_DEFLATED) as archive:
-        archive.writestr('manifest.json', manifest_bytes)
-        archive.writestr(manifest['source'], source)
-        archive.writestr('workbooks/w1.xlsx', content)
+    with ZipFile(output, 'w', compression=ZIP_DEFLATED, compresslevel=1) as archive:
+        archive.writestr('manifest.json', manifest_bytes, compress_type=ZIP_DEFLATED, compresslevel=1)
+        source_compression = ZIP_STORED if kind == 'pdf' else ZIP_DEFLATED
+        archive.writestr(manifest['source'], source, compress_type=source_compression)
+        archive.writestr('workbooks/w1.xlsx', content, compress_type=ZIP_STORED)
     result = output.getvalue()
     if len(result) > MAX_PROJECT_BYTES:
         raise ValidationError('El proyecto supera el tamaño máximo de 100 MB.')

@@ -4,7 +4,47 @@
     const maintenanceFields = window.buttonMaintenanceForm;
     const { buttonUploadAccept, normalizeButtonUpload } = window.workbookFields;
     let epoch = 0, bookTarget = null, assignment = null, listingTarget = null;
+    const PICKER_CONTEXT_KEY = 'planos.android.pickerContext';
     const active = () => window.projectWorkspace?.active;
+    function savePickerContext(pickerKind, extra = {}) {
+        const current = active();
+        if (!current?.plan || !appState.user?.id) return;
+        try {
+            const buttons = current.kind === 'pdf' ? current.plan.markers : current.plan.motors;
+            const selectedMarker = buttons?.find(item => item.id === extra.markerId) || null;
+            localStorage.setItem(PICKER_CONTEXT_KEY, JSON.stringify({
+                userId: appState.user.id,
+                kind: current.kind,
+                planId: current.plan.id,
+                detailUrl: current.plan.detail_url,
+                publishedDetailUrl: current.plan.published_detail_url || '',
+                isDraft: Boolean(current.plan.is_draft),
+                page: Number(current.viewer?.pageNumber || 1),
+                fullscreen: Boolean(window.projectWorkspace?.full),
+                selectedMarkerId: extra.markerId ?? window.projectWorkspace?.selected?.buttonId ?? null,
+                pickerKind,
+                savedAt: Date.now(),
+                ...extra,
+            }));
+        } catch (_) {}
+    }
+    function clearPickerContext() {
+        try { localStorage.removeItem(PICKER_CONTEXT_KEY); } catch (_) {}
+    }
+    function readNewButtonForm() {
+        return {
+            sector: byId('newButtonSector').value,
+            category: byId('newButtonCategory').value,
+            name: byId('newButtonName').value,
+            color: byId('newButtonColor').value,
+            descriptionEnabled: byId('newButtonDescriptionEnabled').checked,
+            descriptions: [...byId('newButtonDescriptions').children].map(row => ({
+                key: row.querySelector('input')?.value || '',
+                value: row.querySelector('textarea')?.value || '',
+            })),
+            origin: byId('newButtonOrigin').value,
+        };
+    }
     function modal(id, title, body) {
         const element = document.createElement('div');
         element.className = 'modal fade';
@@ -249,12 +289,12 @@
         select.value = sectors.some(sector => sector.id === selected) ? selected : (choose ? '' : 'none');
     }
 
-    async function newButtonOptions(copySource = null) {
+    async function newButtonOptions(copySource = null, restore = null) {
         if (newButton || !(await window.workbookEditor.requestClose())) return null;
         const context = target();
         if (!context) return null;
         const sectors = context.plan.sectors || [];
-        const selection = new Promise(resolve => { newButton = { context, resolve, result: null, copySource }; });
+        const selection = new Promise(resolve => { newButton = { context, resolve, result: null, copySource, recoveredFile: restore?.file || null }; });
         byId('newPlanButtonTitle').textContent = copySource ? (sectors.length ? 'Opciones de la copia' : 'Mantención de la copia') : 'Añadir botón';
         byId('newButtonOptions').hidden = Boolean(copySource);
         byId('newButtonSectorOptions').hidden = !sectors.length;
@@ -291,6 +331,37 @@
                 for (const item of data.button_categories) byId('newButtonCategory').append(maintenanceFields.categoryOption(item));
                 byId('newButtonSheet').replaceChildren(new Option('Elija una hoja', ''), ...data.sheet_options.filter(row => !row.is_listing).map(row => new Option(row.name, row.name)));
                 if (!data.button_categories.length) message(newButtonModal, 'Cree una categoría para añadir botones.', true);
+                if (restore?.form) {
+                    const form = restore.form;
+                    if (form.sector && [...byId('newButtonSector').options].some(o => o.value === form.sector)) byId('newButtonSector').value = form.sector;
+                    if (form.category && [...byId('newButtonCategory').options].some(o => o.value === form.category)) byId('newButtonCategory').value = form.category;
+                    if (form.name) byId('newButtonName').value = form.name;
+                    if (form.color) byId('newButtonColor').value = form.color;
+                    byId('newButtonDescriptionEnabled').checked = Boolean(form.descriptionEnabled);
+                    byId('newButtonDescriptionOptions').hidden = !form.descriptionEnabled;
+                    byId('newButtonDescriptions').replaceChildren();
+                    for (const row of form.descriptions || []) {
+                        byId('btnNewButtonAddDescription').click();
+                        const added = byId('newButtonDescriptions').lastElementChild;
+                        if (added) {
+                            added.querySelector('input').value = row.key || '';
+                            added.querySelector('textarea').value = row.value || '';
+                        }
+                    }
+                    byId('newButtonOrigin').value = form.origin || 'upload';
+                    for (const [id, value] of [['UploadOptions','upload'], ['SheetOptions','sheet'], ['PieceOptions','piece']]) {
+                        byId('newButton' + id).hidden = byId('newButtonOrigin').value !== value;
+                    }
+                    updateNewButtonMaintenance();
+                }
+                if (restore?.file) {
+                    try {
+                        const transfer = new DataTransfer();
+                        transfer.items.add(restore.file);
+                        byId('newButtonFile').files = transfer.files;
+                    } catch (_) {}
+                    message(newButtonModal, `Archivo listo: ${restore.file.name}`);
+                }
             }
         } catch (error) {
             if (newButton?.context === context) message(newButtonModal, error.message, true);
@@ -319,7 +390,7 @@
             return;
         }
         const origin = byId('newButtonOrigin').value;
-        const file = origin === 'upload' ? byId('newButtonFile').files[0] : undefined;
+        const file = origin === 'upload' ? (byId('newButtonFile').files[0] || draft.recoveredFile) : undefined;
         if (!byId('newButtonCategory').value) return message(newButtonModal, 'Seleccione una categoría.', true);
         if (origin === 'upload' && !file) return message(newButtonModal, 'Seleccione un archivo Excel, OpenDocument o CSV.', true);
         if (origin === 'piece' && !byId('newButtonPiece').value) return message(newButtonModal, 'Seleccione una pieza.', true);
@@ -359,8 +430,9 @@
     }
     async function reopen(context, plan, markerId) {
         if (!valid(context)) return null;
-        if (context.kind === 'pdf') await window.pdfWorkflow.open(plan);
-        else await window.planWorkflow.open(plan);
+        const options = { versionChecked: true, resumeDraft: Boolean(plan.is_draft) };
+        if (context.kind === 'pdf') await window.pdfWorkflow.open(plan, options);
+        else await window.planWorkflow.open(plan, options);
         context.plan = active().plan;
         if (markerId) {
             if (context.kind === 'pdf') await window.pdfWorkflow.select(markerId);
@@ -592,8 +664,12 @@
     }
 
     byId('btnPlanExcelTemplate').onclick = () => replaceWorkbook({ action: 'template' });
-    byId('btnPlanExcelImport').onclick = () => byId('planWorkbookInput').click();
-    byId('planWorkbookInput').onchange = event => { const file = event.target.files[0]; event.target.value = ''; if (file) replaceWorkbook(undefined, file); };
+    byId('btnPlanExcelImport').onclick = () => {
+        savePickerContext('plan-workbook');
+        byId('planWorkbookInput').click();
+    };
+    byId('planWorkbookInput').onchange = event => { clearPickerContext(); const file = event.target.files[0]; event.target.value = ''; if (file) replaceWorkbook(undefined, file); };
+    byId('planWorkbookInput').addEventListener('cancel', clearPickerContext);
     byId('btnAssignWorkbookSheet').onclick = () => { const sheet = byId('planMotorSheet').value; if (sheet) linkSheet({ sheet }); else message(sheetModal, 'Elija una hoja.', true); };
     byId('btnAssignBlankSheet').onclick = () => linkSheet({ blank: true });
     byId('btnAssignSavedMotorSheet').onclick = async () => { await hide(sheetModal); window.pieceLibrary.chooseForTarget(); };
@@ -667,13 +743,25 @@
         } catch(error) {if(newButton===draft) message(newButtonModal,error.message,true);}
         finally {if(newButton===draft) busy(newButtonModal,false);}
     };
+    byId('newButtonFile').addEventListener('pointerdown', () => savePickerContext('new-button', { form: readNewButtonForm() }));
+    byId('newButtonFile').addEventListener('click', () => savePickerContext('new-button', { form: readNewButtonForm() }));
+    byId('newButtonFile').addEventListener('change', () => {
+        clearPickerContext();
+        if (newButton && byId('newButtonFile').files[0]) newButton.recoveredFile = null;
+    });
+    byId('newButtonFile').addEventListener('cancel', clearPickerContext);
     byId('btnConfirmNewButton').onclick = chooseNewButtonSource;
-    byId('btnAssignmentImportWorkbook').onclick = () => byId('buttonWorkbookInput').click();
+    byId('btnAssignmentImportWorkbook').onclick = () => {
+        savePickerContext('button-assign', { markerId: assignment?.marker?.id ?? null });
+        byId('buttonWorkbookInput').click();
+    };
     byId('buttonWorkbookInput').onchange = event => {
+        clearPickerContext();
         const file = event.target.files[0];
         event.target.value = '';
         if (file) previewButtonFile(file);
     };
+    byId('buttonWorkbookInput').addEventListener('cancel', clearPickerContext);
     byId('buttonWorkbookSheet').onchange = event => {
         if (assignment?.upload) previewButtonFile(assignment.upload, event.target.value);
     };
@@ -761,8 +849,12 @@
         byId('btnAddPlanListing').hidden = true;
     };
     byId('btnDefaultPlanListing').onclick = () => changeListing({ action: 'add' });
-    byId('btnImportPlanListing').onclick = () => byId('planListingFileInput').click();
-    byId('planListingFileInput').onchange = event => { const file = event.target.files[0]; event.target.value = ''; if (file) previewListing(file); };
+    byId('btnImportPlanListing').onclick = () => {
+        savePickerContext('plan-listing');
+        byId('planListingFileInput').click();
+    };
+    byId('planListingFileInput').onchange = event => { clearPickerContext(); const file = event.target.files[0]; event.target.value = ''; if (file) previewListing(file); };
+    byId('planListingFileInput').addEventListener('cancel', clearPickerContext);
     byId('btnConfirmPlanListing').onclick = () => {
         if (listingTarget?.upload) changeListing({ action: 'import', source_sheet: byId('planListingSourceSheet').value }, listingTarget.upload);
     };
@@ -791,12 +883,47 @@
     fullSheets.type = 'button'; fullSheets.textContent = 'Ver hojas de Excel';
     fullSheets.onclick = () => { byId('btnPlanFullscreenMenu').click(); openWorkbook(); };
     byId('fullscreenPlanMenu').prepend(fullSheets);
-    window.planExcel = { manage, assign, listings, openListings, newButtonOptions, sourceSelected, copySelectedButton,
+    async function restorePicker(context, file) {
+        const current = active();
+        if (!current?.plan || !context) return false;
+        if (context.pickerKind === 'button-assign') {
+            const buttons = current.kind === 'pdf' ? current.plan.markers : current.plan.motors;
+            const marker = buttons?.find(item => item.id === context.markerId) || buttons?.find(item => item.id === context.selectedMarkerId);
+            if (!marker) return false;
+            await assign(current.kind, current.plan, marker);
+            if (file && assignment?.marker?.id === marker.id) await previewButtonFile(file);
+            return true;
+        }
+        if (context.pickerKind === 'new-button') {
+            const optionsPromise = newButtonOptions(null, { form: context.form || null, file });
+            if (current.kind === 'pdf') {
+                const chosen = await optionsPromise;
+                if (chosen && window.pdfWorkflow) {
+                    window.projectWorkspace?.reportStatus('Toca el plano para colocar el botón.');
+                }
+            }
+            return true;
+        }
+        if (context.pickerKind === 'plan-workbook') {
+            await manage();
+            if (file && bookTarget) await replaceWorkbook(undefined, file);
+            return true;
+        }
+        if (context.pickerKind === 'plan-listing') {
+            await listings();
+            if (file && listingTarget) await previewListing(file);
+            return true;
+        }
+        return false;
+    }
+
+    window.planExcel = { manage, assign, listings, openListings, newButtonOptions, restorePicker, sourceSelected, copySelectedButton,
         createButton(url, position, { file, ...options }) {
             const values = Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined));
             return request(url, { ...position, ...values }, file);
         },
         reset() {
+            clearPickerContext();
             epoch++; bookTarget = assignment = listingTarget = null;
             newButton?.resolve(null);
             newButton = null;

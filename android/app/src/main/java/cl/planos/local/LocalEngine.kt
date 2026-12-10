@@ -6,7 +6,7 @@ import com.chaquo.python.PyObject
 import org.json.JSONObject
 
 object LocalEngine {
-    private var module: PyObject? = null
+    @Volatile private var module: PyObject? = null
     @Synchronized fun initialize(context: Context) {
         if (module != null) return
         SessionStore.initialize(context)
@@ -15,9 +15,12 @@ object LocalEngine {
         runtime.callAttr("initialize", context.filesDir.absolutePath, config)
         module = runtime
     }
-    @Synchronized fun call(context: Context, method: String, vararg args: Any): String {
-        initialize(context)
-        return module!!.callAttr(method, *args).toString()
+    fun call(context: Context, method: String, vararg args: Any): String {
+        val runtime = module ?: run {
+            initialize(context)
+            module!!
+        }
+        return runtime.callAttr(method, *args).toString()
     }
     fun response(context: Context, message: String): JSONObject = JSONObject(call(context, "dispatch", message))
     fun synchronize(context: Context): String {

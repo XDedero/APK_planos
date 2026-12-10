@@ -1,5 +1,5 @@
 """Small authenticated HTTPS client. Never reads Vault or PostgreSQL."""
-import json, ssl, time
+import functools, json, ssl, time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
@@ -17,6 +17,7 @@ class SameOriginRedirect(HTTPRedirectHandler):
             raise CloudError('La solicitud intentó salir del servicio autorizado.')
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
+@functools.lru_cache(maxsize=1)
 def tls_context():
     try:
         import certifi

@@ -345,7 +345,7 @@
                         </div>
                     </section>
 
-                    <input type="file" id="excelFileInput" accept=".xlsx" style="display: none;">
+                    <input type="file" id="excelFileInput" style="display: none;">
 
                 </div>
             </div>
@@ -520,7 +520,7 @@
             <select id="pdfWorkbookLibrary" class="form-select mb-2"><option value="">Cargando biblioteca…</option></select>
             <button type="button" id="btnPdfAssignLibrary" class="btn btn-outline-success w-100 mb-2">Vincular pieza guardada</button>
             <button type="button" id="btnPdfAssignDevice" class="btn btn-excel w-100 justify-content-center mb-2"><i class="bi bi-folder2-open"></i> Elegir Excel del dispositivo</button>
-            <input type="file" id="pdfExcelFileInput" accept=".xlsx" hidden>
+            <input type="file" id="pdfExcelFileInput" hidden>
             <p class="small text-muted">Las fichas se incluyen al guardar el plano y pueden reutilizarse en otros botones.</p>
             <p id="pdfMarkerDialogStatus" class="small" role="status" aria-live="polite"></p>
             <div class="d-flex flex-wrap gap-2 border-top pt-3">
@@ -542,9 +542,13 @@
     <script src="{% static 'mobileApp/auth.js' %}?v={{ asset_version }}" defer></script>
     <script src="{% static 'mobileApp/pwa.js' %}?v={{ asset_version }}" defer></script>
     <script src="{% static 'mobileApp/dxf-viewer.js' %}?v={{ asset_version }}" defer></script>
-    <script src="{% static 'mobileApp/workbook-fields.js' %}?v={{ asset_version }}" defer data-zip-url="{% static 'mobileApp/vendor/jszip.min.js' %}?v={{ asset_version }}"></script>
+    <script src="{% static 'mobileApp/workbook-fields.js' %}?v={{ asset_version }}" defer
+        data-zip-url="{% static 'mobileApp/vendor/jszip.min.js' %}?v={{ asset_version }}"
+        data-workbook-worker-url="{% static 'mobileApp/button-workbook-worker.js' %}?v={{ asset_version }}"
+        data-sheetjs-url="{% static 'mobileApp/vendor/xlsx.full.min.js' %}?v=0.20.3"></script>
     <script src="{% static 'mobileApp/plan-workflow.js' %}?v={{ asset_version }}" defer></script>
     <script src="{% static 'mobileApp/pdf-viewer.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/offline-project-editor.js' %}?v={{ asset_version }}" defer></script>
     <script src="{% static 'mobileApp/workbook-editor.js' %}?v={{ asset_version }}" defer></script>
     <script src="{% static 'mobileApp/pdf-workflow.js' %}?v={{ asset_version }}" defer></script>
     <script src="{% static 'mobileApp/plan-display.js' %}?v={{ asset_version }}" defer></script>

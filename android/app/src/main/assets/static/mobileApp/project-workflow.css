@@ -8,9 +8,13 @@
 .absolute-back.is-idle { opacity: 0; pointer-events: none; }
 .absolute-back:focus-visible { opacity: 1; pointer-events: auto; }
 .plan-permission-users { display: grid; gap: 12px; margin-top: 16px; max-height: 50dvh; overflow-y: auto; }
+.plan-permission-user-row { display: grid; gap: 6px; }
 .plan-permission-users label { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; }
 .plan-permission-users label > span { flex: 1 1 10rem; overflow-wrap: anywhere; }
 .plan-permission-users select { width: auto; }
+.plan-permission-sector-choice { display: flex; justify-content: flex-end; }
+.plan-permission-sector-choice select { max-width: 100%; }
+.plan-button-color-dot { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 50%; border: 1px solid rgba(15, 23, 42, .22); vertical-align: middle; flex-shrink: 0; }
 .project-upload-progress { flex: 0 0 auto; width: 100%; padding: 10px 12px; margin-block: 6px; border: 1px solid var(--company-border, #b8cce5); border-radius: 10px; color: var(--company-ink, #163862); background: var(--company-soft, #eff6ff); font-size: .8rem; overflow-wrap: anywhere; }
 .project-upload-progress[hidden] { display: none; }
 .project-upload-progress progress { display: block; width: 100%; height: 12px; margin-block: 6px; accent-color: var(--company-primary, #2563eb); }

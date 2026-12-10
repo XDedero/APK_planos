@@ -274,14 +274,16 @@ def validated_marker(plan, data, *, partial=False):
 @api_permissions(allow_add=True)
 def create_marker(request, plan_id):
     from .maintenance import new_schedule
+    from .plan_drafts import lock_plan_for_button_creation
     from .plan_workbook import initialize_button, new_button_options, WorkbookConflict
-    from .sectors import validate_button_sector
+    from .sectors import SectorPermissionDenied, check_sector_permission, validate_button_sector
 
     try:
         with transaction.atomic():
-            plan = get_object_or_404(PdfPlan.objects.select_for_update(), pk=plan_id)
+            plan = lock_plan_for_button_creation(PdfPlan.objects.all(), plan_id)
             values, category, origin, upload = new_button_options(request, plan)
             data = validated_marker(plan, values)
+            check_sector_permission(request.user, plan, values.get('sector_id'))
             sector_id = validate_button_sector(plan, values.get('sector_id'), data['page'], (data['x'], data['y']))
             marker = PdfMarker.objects.create(plan=plan, category=category, show_description=values.get('show_description', False),
                 button_color=values['button_color'], descriptions=values.get('descriptions'), sector_id=sector_id,
@@ -290,6 +292,8 @@ def create_marker(request, plan_id):
             if marker.maintenance_key and not plan.draft_of_id:
                 from .maintenance_reports import refresh_button_inboxes
                 refresh_button_inboxes(marker)
+    except SectorPermissionDenied as exc:
+        return error_response(exc, status=403)
     except ValidationError as exc:
         return error_response(exc, status=409 if isinstance(exc, WorkbookConflict) else 400)
     return JsonResponse({'marker': marker_data(marker)}, status=201)

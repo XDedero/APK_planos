@@ -48,6 +48,21 @@ test('an existing project reuses its PDF even with no recorded upload state',asy
  assert.deepEqual(await api.uploadStatus(user,id,'workbook'),{offset:0});
  assert.deepEqual(changes,[]);
 });
+test('a publication keeps its authorized sector across reservation and upload',async()=>{
+ const sector='b15c9695-f324-4501-9278-c750152184fc';
+ const existing={id:'pdf',revision:'v1',owner_username:'owner',sourceMetadata:{size:'4',md5Checksum:value.files.source.md5}};
+ let allowed=sector;
+ const {api,changes}=fixture({projects:async()=>[{id:'pdf',projectKey:value.project_key}],project:async()=>existing,
+  canEdit:async(_user,_key,_owner,sectorId)=>sectorId===allowed});
+ const edit={...value,base_revision:'v1',manifest:{...value.manifest,sectors:[{id:sector}]}};
+ await assert.rejects(api.begin(user,edit),e=>e.status===403);
+ await assert.rejects(api.begin(user,{...edit,edit_sector_id:id}),e=>e.status===403);
+ await api.begin(user,{...edit,edit_sector_id:sector});
+ allowed=id;
+ await assert.rejects(api.upload(user,id,'workbook',new Request('https://test.invalid')),e=>e.status===403);
+ await assert.rejects(api.commit(user,{operation_id:id}),e=>e.status===403);
+ assert.deepEqual(changes,[]);
+});
 test('delete restores Drive files if database registration fails',async()=>{
  const item={id:'pdf',projectKey:'project_test',source:'pdf',workbook:'book',revision:'v1',owner_username:'owner'};
  const {api,changes}=fixture({project:async()=>item});

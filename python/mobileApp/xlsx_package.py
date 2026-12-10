@@ -10,6 +10,8 @@ from xml.sax.saxutils import quoteattr
 from zipfile import ZipFile, ZIP_DEFLATED
 
 from django.core.exceptions import ValidationError
+from openpyxl.styles.numbers import BUILTIN_FORMATS, is_datetime
+from openpyxl.utils.datetime import MAC_EPOCH, WINDOWS_EPOCH, from_excel, to_excel
 
 S = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
 R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
@@ -149,6 +151,34 @@ def rename_sheet(content, old, requested):
     return arrange_sheets(content, {old: name}, names), name
 
 
+def formula_rewriter(renames, tables=None):
+    references = {}
+    for old, new in renames.items():
+        if old == new:
+            continue
+        replacement = "'" + new.replace("'", "''") + "'!"
+        references[("'" + old.replace("'", "''") + "'!").casefold()] = replacement
+        if re.fullmatch(r'[\w.]+', old):
+            references[(old + '!').casefold()] = replacement
+    table_names = {old.casefold(): new for old, new in (tables or {}).items() if old != new}
+    if not references and not table_names:
+        return lambda value: value
+    replacements = {**references, **table_names}
+    parts = [r'"(?:[^"]|"")*"']
+    if references:
+        parts.append(r'(?<![\w.\]])(?:' + '|'.join(map(re.escape, references)) + ')')
+    if table_names:
+        parts.append(r'(?<![\w.])(?:' + '|'.join(map(re.escape, table_names)) + r')(?=\[)')
+    pattern = re.compile('|'.join(parts), re.IGNORECASE)
+
+    def rewrite(value):
+        if not value:
+            return value
+        return pattern.sub(lambda match: replacements.get(match[0].casefold(), match[0]), value)
+
+    return rewrite
+
+
 def arrange_sheets(content, renames, order):
     """Change tab names and positions without rebuilding individual sheets."""
     parts = package(content)
@@ -161,19 +191,7 @@ def arrange_sheets(content, renames, order):
         raise ValidationError('El orden del Excel no coincide con sus hojas.')
     if not renames and order == original_order:
         return bytes(content)
-    quotes = {"'" + old.replace("'", "''") + "'" : new for old, new in renames.items()}
-    unquoted = {old: new for old, new in renames.items() if re.fullmatch(r'[\w.]+', old)}
-    references = {value.casefold(): name for value, name in {**quotes, **unquoted}.items()}
-    pattern = (re.compile(r'"(?:[^"]|"")*"|(?<![\w.\]])(' + '|'.join(map(re.escape, references)) + r')!', re.IGNORECASE)
-               if references else None)
-
-    def rewrite(value):
-        if not pattern or not value:
-            return value
-        def substitute(match):
-            name = references.get(match[1].casefold()) if match[1] else None
-            return "'" + name.replace("'", "''") + "'!" if name else match[0]
-        return pattern.sub(substitute, value)
+    rewrite = formula_rewriter(renames)
 
     for part, original in list(parts.items()):
         if not part.endswith('.xml') or not (part == book_path or (renames and part.startswith(('xl/worksheets/', 'xl/charts/', 'xl/tables/')))):
@@ -304,6 +322,11 @@ def _styles(target, source):
     return maps
 
 
+def workbook_epoch(book):
+    properties = book.find('{' + S + '}workbookPr')
+    return MAC_EPOCH if properties is not None and properties.get('date1904') in ('1', 'true') else WINDOWS_EPOCH
+
+
 def append_sheet(content, addition, source_name, requested=None):
     target, source = package(content), package(addition)
     book = ET.fromstring(target['xl/workbook.xml'])
@@ -317,6 +340,14 @@ def append_sheet(content, addition, source_name, requested=None):
     relation = next(item for item in source_rels if item.get('Id') == source_sheet.get('{' + R + '}id'))
     source_part = resolve('xl/workbook.xml', relation.get('Target'))
     style_map = _styles(target, source)
+    source_epoch, target_epoch = workbook_epoch(source_book), workbook_epoch(book)
+    date_styles = set()
+    if source_epoch != target_epoch:
+        styles = ET.fromstring(source['xl/styles.xml'])
+        formats = {**BUILTIN_FORMATS, **{int(item.get('numFmtId')): item.get('formatCode')
+                   for item in styles.findall(f'{{{S}}}numFmts/{{{S}}}numFmt')}}
+        date_styles = {index for index, style in enumerate(styles.find('{' + S + '}cellXfs'))
+                       if is_datetime(formats.get(int(style.get('numFmtId', 0)), '').lower()) in ('date', 'datetime')}
     shared = []
     if 'xl/sharedStrings.xml' in source:
         shared = list(ET.fromstring(source['xl/sharedStrings.xml']))
@@ -342,8 +373,7 @@ def append_sheet(content, addition, source_name, requested=None):
             table_map[old] = (new, table_id)
             table_id += 1
     mapping = {}
-    old_formula = "'" + source_name.replace("'", "''") + "'!"
-    new_formula = "'" + title.replace("'", "''") + "'!"
+    rewrite = formula_rewriter({source_name: title}, {old: new for old, (new, _) in table_map.items()})
     def clone(part):
         if part in mapping:
             return mapping[part]
@@ -360,8 +390,14 @@ def append_sheet(content, addition, source_name, requested=None):
                 root.set('id', str(identifier))
             for item in root.iter():
                 if item.tag == '{' + S + '}c':
-                    if item.get('s') is not None:
-                        item.set('s', str(style_map['cell'][int(item.get('s'))]))
+                    source_style = int(item.get('s', 0))
+                    if item.get('s') is not None or style_map['cell'][source_style]:
+                        item.set('s', str(style_map['cell'][source_style]))
+                    if source_style in date_styles and item.get('t', 'n') == 'n':
+                        value = item.find('{' + S + '}v')
+                        if value is not None and value.text:
+                            serial = from_excel(float(value.text), source_epoch)
+                            value.text = str(to_excel(serial, target_epoch))
                     if item.get('t') == 's':
                         value = item.find('{' + S + '}v')
                         string = deepcopy(shared[int(value.text)])
@@ -378,12 +414,11 @@ def append_sheet(content, addition, source_name, requested=None):
                         item.set(attribute, str(style_map['dxf'][int(value)]))
                 if item.tag == '{' + S + '}tableStyleInfo' and item.get('name') in style_map['table_style']:
                     item.set('name', style_map['table_style'][item.get('name')])
-                if item.tag.split('}')[-1] in ('f', 'formula', 'formula1', 'formula2') and item.text:
-                    item.text = item.text.replace(old_formula, new_formula)
-                    item.text = re.sub(r'(?<![\w\]])' + re.escape(source_name) + r'!', lambda _: new_formula, item.text)
-                    for old, (new, _) in table_map.items():
-                        if old != new:
-                            item.text = re.sub(r'(?<![\w.])' + re.escape(old) + r'(?=\[)', lambda _: new, item.text)
+                local = item.tag.split('}')[-1]
+                if local in ('f', 'formula', 'formula1', 'formula2', 'calculatedColumnFormula', 'totalsRowFormula') and item.text:
+                    item.text = rewrite(item.text)
+                if local == 'hyperlink' and item.get('location'):
+                    item.set('location', rewrite(item.get('location')))
             data = xml(root, source[part])
         target[new] = data
         if part in overrides:
@@ -412,7 +447,7 @@ def append_sheet(content, addition, source_name, requested=None):
     ET.SubElement(relations, '{' + P + '}Relationship', {'Id': relation_id, 'Type': R + '/worksheet', 'Target': posixpath.relpath(new_part, 'xl')})
     next_id = max([0] + [int(item.get('sheetId')) for item in sheets]) + 1
     ET.SubElement(sheets, '{' + S + '}sheet', {'name': title, 'sheetId': str(next_id), '{' + R + '}id': relation_id})
-    # Print areas and titles are worksheet-local defined names.
+    # Preserve names used by the copied sheet without overriding the target workbook's names.
     definitions = source_book.find('{' + S + '}definedNames')
     source_index = list(source_book.find('{' + S + '}sheets')).index(source_sheet)
     if definitions is not None:
@@ -421,13 +456,16 @@ def append_sheet(content, addition, source_name, requested=None):
             dest = ET.Element('{' + S + '}definedNames')
             index = list(book).index(book.find('{' + S + '}calcPr')) if book.find('{' + S + '}calcPr') is not None else len(book)
             book.insert(index, dest)
+        scope = str(source_index)
+        local_names = {item.get('name', '').casefold() for item in definitions if item.get('localSheetId') == scope}
         for item in definitions:
-            if item.get('localSheetId') == str(source_index):
-                item = deepcopy(item)
-                item.set('localSheetId', str(len(sheets) - 1))
-                if item.text:
-                    item.text = item.text.replace(old_formula, new_formula)
-                dest.append(item)
+            item_scope = item.get('localSheetId')
+            if item_scope == scope or (item_scope is None and source_index == 0 and item.get('name', '').casefold() not in local_names):
+                copied = deepcopy(item)
+                copied.set('localSheetId', str(len(sheets) - 1))
+                if copied.text:
+                    copied.text = rewrite(copied.text)
+                dest.append(copied)
     target['xl/workbook.xml'] = xml(book, target['xl/workbook.xml'])
     target['xl/_rels/workbook.xml.rels'] = xml(relations)
     target['[Content_Types].xml'] = xml(types)

@@ -86,3 +86,40 @@
 .pdf-area-ranges output { font-weight: 600; }
 .pdf-area-ranges input[type=range] { display: block; margin-bottom: 0; }
 .plan-fullscreen > .pdf-area-panel { margin: 0; border-radius: 0; }
+.offline-project-editor {
+    width: min(92vw, 65rem);
+}
+
+.offline-project-editor fieldset {
+    display: grid;
+    gap: .65rem;
+    margin-bottom: .5rem;
+}
+
+.offline-project-tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .5rem;
+}
+
+.offline-project-tools input[type="file"] {
+    max-width: min(14rem, 100%);
+}
+
+.offline-project-tools button[aria-pressed="true"] {
+    color: white;
+    background: #2359a0;
+}
+
+.offline-project-viewport {
+    height: clamp(16rem, 50vh, 36rem);
+}
+
+.offline-project-sector {
+    z-index: 1;
+    position: absolute;
+    border: 2px solid #2563eb;
+    background: #2563eb24;
+    pointer-events: none;
+}

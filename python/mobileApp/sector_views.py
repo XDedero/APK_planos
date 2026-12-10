@@ -5,7 +5,7 @@ from django.db import transaction
 from django.http import JsonResponse
 from django.views.decorators.http import require_http_methods
 
-from .authorization import api_permissions, can_edit_plan_fully
+from .authorization import api_permissions, can_create_plan_sectors, can_edit_plan_fully
 from .pdf_views import error_response, json_body
 from .project_views import get_plan
 from .sectors import clean_sectors
@@ -18,6 +18,8 @@ def plan_sectors(request, kind, plan_id):
     plan = get_plan(kind, plan_id)
     if request.method == 'POST':
         plan = type(plan).objects.select_for_update().get(pk=plan.pk)
+        if not can_create_plan_sectors(request.user, plan):
+            return error_response('Tu permiso sobre este plano solo permite agregar botones en el sector asignado.', 403)
         buttons = plan.markers if kind == 'pdf' else plan.motors
         can_edit = can_edit_plan_fully(request.user, plan)
         try:
@@ -52,6 +54,14 @@ def plan_sectors(request, kind, plan_id):
             plan.save(update_fields=['sectors'])
             if action == 'delete':
                 buttons.filter(sector_id=identifier).update(sector_id='')
+                if not plan.draft_of_id:
+                    from .models import PlanEditGrant
+                    from .plan_drafts import PERMISSION_CHANGED
+                    revoked = list(PlanEditGrant.objects.filter(
+                        cloud_key=plan.cloud_key, level=PlanEditGrant.Level.SECTOR, sector_id=identifier,
+                    ).values_list('user_id', flat=True))
+                    if revoked:
+                        plan.drafts.filter(draft_user_id__in=revoked).update(draft_version=PERMISSION_CHANGED)
         except (ValidationError, ValueError, TypeError, AttributeError) as exc:
             return error_response(exc, status=409 if getattr(exc, 'code', '') == 'draft_conflict' else 400)
     return JsonResponse({'sectors': plan.sectors, 'can_edit': can_edit_plan_fully(request.user, plan)})

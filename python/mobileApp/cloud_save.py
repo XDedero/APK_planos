@@ -114,8 +114,40 @@ def added_buttons(base, current):
     return additions
 
 
+def remote_changed_since_base(plan, content=None):
+    from .cloud_projects import CloudUnavailable, drive_pair_checksums, drive_pair_version, shared_publish_target, workbook_version
+
+    if not plan.cloud_origin or not plan.cloud_base_state:
+        return False
+    if content is not None:
+        with ZipFile(BytesIO(content)) as archive:
+            source = archive.read('plan/source.pdf')
+    else:
+        with open_plan_source('pdf', plan) as stream:
+            source = stream.read()
+    try:
+        target = shared_publish_target(plan.pk, plan.cloud_origin, source)
+    except CloudUnavailable:
+        return False
+    if not target.get('excelId'):
+        return False
+    saved_checksums = plan.cloud_base_state.get('drive_checksums')
+    latest_checksums = drive_pair_checksums(target)
+    prior = plan.cloud_base_state.get('drive_pair')
+    if not prior and not saved_checksums and not plan.cloud_workbook_version:
+        return False
+    latest = drive_pair_version(target)
+    if saved_checksums and latest_checksums:
+        unchanged = saved_checksums[3:] == latest_checksums[3:]
+    elif prior and latest:
+        unchanged = prior[3:] == latest[3:]
+    else:
+        unchanged = workbook_version(target) == plan.cloud_workbook_version
+    return not unchanged
+
+
 def merge_only_additions(plan, user, content=None):
-    from .cloud_projects import drive_pair_version, open_cloud_project, shared_publish_target, workbook_version
+    from .cloud_projects import drive_pair_checksums, drive_pair_version, open_cloud_project, shared_publish_target, workbook_version
     from .plan_workbook import EMPTY_SHEET, organize_project_sheets, store
     from .project_views import clear_plan_files
 
@@ -131,10 +163,16 @@ def merge_only_additions(plan, user, content=None):
     target = shared_publish_target(plan.pk, plan.cloud_origin, source)
     if not target.get('excelId'):
         return False
+    saved_checksums = plan.cloud_base_state.get('drive_checksums')
+    latest_checksums = drive_pair_checksums(target)
     prior = plan.cloud_base_state.get('drive_pair')
     latest = drive_pair_version(target)
-    unchanged = (prior[3:] == latest[3:] if prior and latest else
-                 workbook_version(target) == plan.cloud_workbook_version)
+    if saved_checksums and latest_checksums:
+        unchanged = saved_checksums[3:] == latest_checksums[3:]
+    elif prior and latest:
+        unchanged = prior[3:] == latest[3:]
+    else:
+        unchanged = workbook_version(target) == plan.cloud_workbook_version
     if unchanged:
         return False
     existing = set(PdfPlan.objects.values_list('pk', flat=True))

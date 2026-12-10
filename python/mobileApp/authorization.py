@@ -41,8 +41,7 @@ def plan_owner_username(plan):
 
 
 def can_delete_plan(user, plan):
-    return bool(user.is_authenticated and user.is_active and (
-        is_administrator(user) or (can_edit_plan(user, plan) and owns_plan(user, plan))))
+    return can_edit_plan_fully(user, plan) and (is_administrator(user) or owns_plan(user, plan))
 
 
 def roles_for(user):
@@ -56,37 +55,60 @@ def has_role_configuration(user):
 
 def prefetch_plan_edit_keys(user):
     profile = application_profile(user)
-    if profile is not None and profile.role == 'worker':
+    if is_administrator(user) or (profile is not None and profile.role == 'worker'):
         # This instance belongs to the current read request. Grant changes are
         # still checked on the next request and before every write.
-        user._listed_plan_edit_keys = dict(user.plan_edit_grants.values_list('cloud_key', 'level'))
+        user._listed_plan_edit_grants = {
+            key: (level, sector_id)
+            for key, level, sector_id in user.plan_edit_grants.values_list('cloud_key', 'level', 'sector_id')
+        }
+
+
+def plan_edit_grant(user, plan):
+    from .accounts import is_primary_administrator
+
+    if not user.is_authenticated or not user.is_active:
+        return None, ''
+    if getattr(plan, 'draft_of_id', None):
+        return plan_edit_grant(user, plan.draft_of) if plan.draft_user_id == user.pk else (None, '')
+    admin = is_administrator(user)
+    if is_primary_administrator(user):
+        return 'full', ''
+    profile = application_profile(user)
+    if not admin and profile is not None and profile.role != 'worker':
+        return None, ''
+    if owns_plan(user, plan):
+        return 'full', ''
+    if profile is None and not admin:
+        return None, ''
+    grants = getattr(user, '_listed_plan_edit_grants', None)
+    entry = (grants.get(plan.cloud_key) if grants is not None else
+             user.plan_edit_grants.filter(cloud_key=plan.cloud_key).values_list('level', 'sector_id').first())
+    level, sector_id = entry or (None, '')
+    if level == 'sector':
+        sector_ids = {row.get('id') for row in (getattr(plan, 'sectors', None) or []) if isinstance(row, dict)}
+        if not sector_id or sector_id not in sector_ids:
+            return None, ''
+        return 'sector', sector_id
+    if admin:
+        return 'full', ''
+    return level, ''
 
 
 def plan_edit_level(user, plan):
-    if not user.is_authenticated or not user.is_active:
-        return None
-    if getattr(plan, 'draft_of_id', None):
-        return plan_edit_level(user, plan.draft_of) if plan.draft_user_id == user.pk else None
-    if is_administrator(user):
-        return 'full'
-    profile = application_profile(user)
-    if profile is not None and profile.role != 'worker':
-        return None
-    if owns_plan(user, plan):
-        return 'full'
-    if profile is None:
-        return None
-    keys = getattr(user, '_listed_plan_edit_keys', None)
-    return (keys.get(plan.cloud_key) if keys is not None else
-            user.plan_edit_grants.filter(cloud_key=plan.cloud_key).values_list('level', flat=True).first())
+    return plan_edit_grant(user, plan)[0]
 
 
 def can_edit_plan(user, plan):
-    return plan_edit_level(user, plan) in ('add', 'full')
+    return plan_edit_level(user, plan) in ('add', 'sector', 'full')
 
 
 def can_edit_plan_fully(user, plan):
     return plan_edit_level(user, plan) == 'full'
+
+
+def can_create_plan_sectors(user, plan):
+    return plan_edit_level(user, plan) in ('add', 'full')
 
 
 def can_manage_plan_permissions(user, plan):
@@ -150,14 +172,13 @@ def workbook_plans(document):
 def can_edit_workbook(user, document, *, plans=None):
     if not user.is_authenticated or not user.is_active:
         return False
-    if is_administrator(user):
-        return True
     profile = application_profile(user)
-    if profile is not None and profile.role != 'worker':
+    admin = is_administrator(user)
+    if not admin and profile is not None and profile.role != 'worker':
         return False
     if plans is None:
         plans = workbook_plans(document)
-    return all(can_edit_plan_fully(user, plan) for plan in plans) if plans else document.updated_by_id == user.pk
+    return all(can_edit_plan_fully(user, plan) for plan in plans) if plans else admin or document.updated_by_id == user.pk
 
 
 def can_export_workbook(user, plans):
@@ -178,14 +199,17 @@ def capabilities(user, plan=None):
     elif active and not admin:
         roles = roles_for(user)
         create = not has_role_configuration(user) or roles.filter(can_create=True).exists()
-    level = ('full' if create else None) if plan is None else plan_edit_level(user, plan)
-    edit, add = level == 'full', level in ('add', 'full')
+    level, allowed_sector_id = (('full', '') if create else (None, '')) if plan is None else plan_edit_grant(user, plan)
+    edit = level == 'full'
+    add = level in ('add', 'sector', 'full')
+    create_sectors = level in ('add', 'full')
     result = {key: edit for key in (
         'can_assign', 'can_change_excel', 'can_save_plan', 'can_save_pdf_plan',
         'can_change_plan', 'can_delete_plan', 'can_change_pdf_plan', 'can_delete_pdf_plan',
         'can_delete_cad_marker', 'can_delete_pdf_marker')}
     delete = active and (edit if plan is None else can_delete_plan(user, plan))
     result.update(can_assign=add, can_save_plan=add, can_save_pdf_plan=add, can_edit_sectors=edit,
+                  can_create_sectors=bool(create_sectors),
                   can_delete_plan=delete, can_delete_pdf_plan=delete,
                   can_view=active, can_import=active if profile is not None else bool(create),
                   can_create=bool(create), can_administer=admin,
@@ -195,6 +219,7 @@ def capabilities(user, plan=None):
         result['can_export'] = can_access_plan(user, plan, 'can_export')
         result['can_copy_button'] = add
         result['can_manage_plan_permissions'] = can_manage_plan_permissions(user, plan)
+        result['allowed_sector_id'] = allowed_sector_id or None
     return result
 
 

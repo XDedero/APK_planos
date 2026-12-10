@@ -172,6 +172,9 @@ def clean_sectors(value, *, pages=None):
         if type(page) is not int or page < 1 or (pages is not None and page > pages):
             raise ValidationError('La página del sector no existe en este plano.')
         row = dict(id=identifier, name=name.strip(), shape=shape, color=color, page=page)
+        created_by = item.get('created_by')
+        if isinstance(created_by, str) and created_by.strip():
+            row['created_by'] = created_by.strip()[:150]
         for key, lower, upper in [('x', 0, 1000), ('y', 0, 1000), ('width', 1, 2000),
                                   ('height', 1, 2000), ('rotation', -360, 360)]:
             number = item.get(key)

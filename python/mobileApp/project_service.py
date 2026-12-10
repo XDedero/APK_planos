@@ -181,6 +181,9 @@ def create_offline_pdf(upload, user, draft_json, files):
     pages = validate_pdf_source(upload.read())
     upload.seek(0)
     sectors = clean_sectors(draft.get('sectors', []), pages=len(pages))
+    for sector in sectors:
+        if not sector.get('created_by'):
+            sector['created_by'] = user.get_username()
     display_settings = clean_display(draft.get('display_settings', {}))
     plan = PdfPlan(name=name.strip(), size=upload.size, pages=pages, sectors=sectors,
                    display_settings=display_settings, imported_by=user, owner_username=user.get_username())

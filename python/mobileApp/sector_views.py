@@ -5,7 +5,7 @@ from django.db import transaction
 from django.http import JsonResponse
 from django.views.decorators.http import require_http_methods
 
-from .authorization import api_permissions, can_create_plan_sectors, can_edit_plan_fully
+from .authorization import api_permissions, can_create_plan_sectors, can_edit_plan_fully, can_manage_plan_permissions
 from .pdf_views import error_response, json_body
 from .project_views import get_plan
 from .sectors import clean_sectors
@@ -39,6 +39,12 @@ def plan_sectors(request, kind, plan_id):
                     return error_response('Este sector cambió en otra sesión. Cierre y vuelva a abrir Sectores.', 409)
                 if previous and previous['page'] != cleaned['page'] and buttons.filter(sector_id=cleaned['id']).exists():
                     raise ValidationError('El sector tiene botones asignados en su página actual.')
+                if previous is None:
+                    cleaned['created_by'] = request.user.get_username()
+                elif previous.get('created_by'):
+                    cleaned['created_by'] = previous['created_by']
+                else:
+                    cleaned.pop('created_by', None)
                 rows = [row for row in rows if row['id'] != cleaned['id']] + [cleaned]
             elif action == 'delete':
                 if not can_edit:
@@ -64,4 +70,8 @@ def plan_sectors(request, kind, plan_id):
                         plan.drafts.filter(draft_user_id__in=revoked).update(draft_version=PERMISSION_CHANGED)
         except (ValidationError, ValueError, TypeError, AttributeError) as exc:
             return error_response(exc, status=409 if getattr(exc, 'code', '') == 'draft_conflict' else 400)
-    return JsonResponse({'sectors': plan.sectors, 'can_edit': can_edit_plan_fully(request.user, plan)})
+    return JsonResponse({
+        'sectors': plan.sectors,
+        'can_edit': can_edit_plan_fully(request.user, plan),
+        'can_manage_plan_permissions': can_manage_plan_permissions(request.user, plan),
+    })

@@ -64,6 +64,15 @@
         <div class="app-confirm-actions"><button type="button" class="btn btn-light" data-permission-close>Cancelar</button><button type="button" class="btn btn-primary" data-permission-save>Aplicar permisos</button></div>`;
     document.body.append(permissionDialog);
     permissionDialog.querySelector('[data-permission-close]').onclick = () => permissionDialog.close();
+    function permissionUserLabel(account) {
+        const raw = String(account?.name || '').trim();
+        if (raw && raw !== 'company_owner' && !raw.startsWith('company_member_')) return raw;
+        const rut = String(account?.rut || '').trim();
+        if (rut) return rut;
+        const username = String(account?.username || '').trim();
+        if (username && username !== 'company_owner' && !username.startsWith('company_member_')) return username;
+        return 'Usuario';
+    }
     async function managePermissions() {
         if (!active || !rights().can_manage_plan_permissions || isBusy()) return;
         const current = active, user = appState.user?.id;
@@ -75,48 +84,169 @@
         try {
             const data = await request(current.plan.permissions_url);
             if (active !== current || appState.user?.id !== user) { permissionDialog.close(); return; }
-            const sectors = data.supports_sectors === false ? [] : (data.sectors || current.plan.sectors || []);
+            const sectors = data.supports_sectors === false ? [] : (Array.isArray(data.sectors) ? data.sectors : (current.plan.sectors || []));
             const hasSectors = sectors.length > 0;
-            for (const account of data.users) {
-                const row = document.createElement('div');
-                row.className = 'plan-permission-user-row';
-                const label = document.createElement('label'), select = document.createElement('select');
-                const name = document.createElement('span');
-                name.textContent = `${account.name} (${account.username})`;
-                select.className = 'form-select form-select-sm';
-                select.dataset.userId = account.id;
+            const isSectorCreator = data.permission_scope === 'sector_creator';
+            const allowedLevels = new Set(Array.isArray(data.allowed_levels) && data.allowed_levels.length
+                ? data.allowed_levels : (isSectorCreator ? ['sector'] : ['add', 'sector', 'full']));
+            const accounts = Array.isArray(data.users) ? data.users : [];
+            const accountsById = new Map(accounts.map(account => [account.id, account]));
+            const sectorsById = new Map(sectors.map(sector => [sector.id, sector]));
+            const draftGrants = new Map();
+            for (const account of accounts) {
+                if (account.level === 'sector') {
+                    if (hasSectors && sectorsById.has(account.sector_id)) {
+                        draftGrants.set(account.id, {level: 'sector', sector_id: account.sector_id});
+                    }
+                } else if (account.level && allowedLevels.has(account.level)) {
+                    draftGrants.set(account.id, {level: account.level, sector_id: ''});
+                }
+            }
+
+            const userField = document.createElement('label');
+            userField.className = 'plan-permission-field';
+            const userTitle = document.createElement('span');
+            userTitle.textContent = 'Usuario';
+            const userSelect = document.createElement('select');
+            userSelect.className = 'form-select form-select-sm';
+            userSelect.dataset.permissionUserSelect = 'true';
+            userSelect.append(new Option('Selecciona un usuario…', ''));
+            for (const account of accounts) {
+                userSelect.append(new Option(permissionUserLabel(account), String(account.id)));
+            }
+            userSelect.disabled = !accounts.length;
+            userField.append(userTitle, userSelect);
+
+            const controls = document.createElement('div');
+            controls.className = 'plan-permission-controls';
+            controls.dataset.permissionControls = 'true';
+            controls.hidden = true;
+
+            const levelField = document.createElement('label');
+            levelField.className = 'plan-permission-field';
+            const levelTitle = document.createElement('span');
+            levelTitle.textContent = 'Tipo de permiso de edición';
+            const levelSelect = document.createElement('select');
+            levelSelect.className = 'form-select form-select-sm';
+            levelSelect.dataset.permissionLevelSelect = 'true';
+            levelSelect.append(new Option('Sin permiso', ''));
+            if (allowedLevels.has('add')) levelSelect.append(new Option('Solo agregar', 'add'));
+            if (allowedLevels.has('sector')) {
                 const sectorOption = new Option('Solo en sector', 'sector');
                 sectorOption.disabled = !hasSectors;
-                select.append(new Option('Sin permiso', ''), new Option('Solo agregar', 'add'), sectorOption, new Option('Edición total', 'full'));
-
-                const sectorWrapper = document.createElement('div');
-                sectorWrapper.className = 'plan-permission-sector-choice';
-                const sectorSelect = document.createElement('select');
-                sectorSelect.className = 'form-select form-select-sm';
-                sectorSelect.dataset.sectorFor = account.id;
-                sectorSelect.setAttribute('aria-label', `Sector permitido para ${account.name}`);
-                for (const sector of sectors) {
-                    sectorSelect.append(new Option(current.kind === 'pdf' ? `${sector.name} · Pág. ${sector.page || 1}` : sector.name, sector.id));
-                }
-                const validAssignedSector = hasSectors && account.level === 'sector' && sectors.some(sector => sector.id === account.sector_id);
-                select.value = account.level === 'sector' ? (validAssignedSector ? 'sector' : '') : account.level;
-                if (validAssignedSector) sectorSelect.value = account.sector_id;
-                else if (hasSectors) sectorSelect.value = sectors[0].id;
-                const syncSectorChoice = () => {
-                    const sectorMode = select.value === 'sector' && hasSectors;
-                    sectorWrapper.hidden = !sectorMode;
-                    sectorSelect.disabled = !sectorMode;
-                    if (sectorMode && !sectorSelect.value && sectors.length) sectorSelect.value = sectors[0].id;
-                };
-                syncSectorChoice();
-                select.addEventListener('change', syncSectorChoice);
-                sectorWrapper.append(sectorSelect);
-                label.append(name, select);
-                row.append(label, sectorWrapper);
-                list.append(row);
+                levelSelect.append(sectorOption);
             }
-            if (!data.users.length) {
-                feedback.textContent = 'No hay otros trabajadores o administradores activos.';
+            if (allowedLevels.has('full')) levelSelect.append(new Option('Edición total', 'full'));
+            levelField.append(levelTitle, levelSelect);
+
+            const sectorField = document.createElement('label');
+            sectorField.className = 'plan-permission-field plan-permission-sector-choice';
+            const sectorTitle = document.createElement('span');
+            sectorTitle.textContent = 'Sector permitido';
+            const sectorSelect = document.createElement('select');
+            sectorSelect.className = 'form-select form-select-sm';
+            sectorSelect.dataset.permissionSectorSelect = 'true';
+            for (const sector of sectors) {
+                sectorSelect.append(new Option(current.kind === 'pdf' ? `${sector.name} · Pág. ${sector.page || 1}` : sector.name, sector.id));
+            }
+            sectorField.append(sectorTitle, sectorSelect);
+            controls.append(levelField, sectorField);
+
+            const summary = document.createElement('div');
+            summary.className = 'plan-permission-summary';
+            summary.dataset.permissionSummary = 'true';
+
+            function levelDescription(entry) {
+                if (entry.level === 'full') return 'Edición total';
+                if (entry.level === 'add') return 'Solo agregar';
+                const sector = sectorsById.get(entry.sector_id);
+                return sector ? `Solo en sector: ${sector.name}` : 'Solo en sector';
+            }
+
+            function renderSummary() {
+                summary.replaceChildren();
+                if (!draftGrants.size) return;
+                const heading = document.createElement('p');
+                heading.className = 'small text-muted mb-1';
+                heading.textContent = isSectorCreator ? 'Permisos en tus sectores:' : 'Permisos asignados:';
+                summary.append(heading);
+                for (const [uid, entry] of draftGrants.entries()) {
+                    const account = accountsById.get(uid);
+                    if (!account) continue;
+                    const chip = document.createElement('div');
+                    chip.className = 'plan-permission-summary-item';
+                    const selectBtn = document.createElement('button');
+                    selectBtn.type = 'button';
+                    selectBtn.className = 'btn btn-outline-secondary btn-sm text-start plan-permission-summary-pick';
+                    selectBtn.textContent = `${permissionUserLabel(account)} · ${levelDescription(entry)}`;
+                    selectBtn.onclick = () => {
+                        userSelect.value = String(uid);
+                        syncControlsFromUser();
+                    };
+                    const removeBtn = document.createElement('button');
+                    removeBtn.type = 'button';
+                    removeBtn.className = 'btn btn-outline-danger btn-sm';
+                    removeBtn.setAttribute('aria-label', `Quitar permiso a ${permissionUserLabel(account)}`);
+                    removeBtn.textContent = '×';
+                    removeBtn.onclick = () => {
+                        draftGrants.delete(uid);
+                        if (Number(userSelect.value) === uid) syncControlsFromUser();
+                        renderSummary();
+                    };
+                    chip.append(selectBtn, removeBtn);
+                    summary.append(chip);
+                }
+            }
+
+            function syncControlsFromUser() {
+                if (!userSelect.value) {
+                    controls.hidden = true;
+                    return;
+                }
+                const uid = Number(userSelect.value);
+                const entry = draftGrants.get(uid) || {level: '', sector_id: ''};
+                controls.hidden = false;
+                levelSelect.value = entry.level || '';
+                const sectorMode = levelSelect.value === 'sector' && hasSectors;
+                sectorField.hidden = !sectorMode;
+                sectorSelect.disabled = !sectorMode;
+                if (sectorMode) {
+                    sectorSelect.value = sectorsById.has(entry.sector_id) ? entry.sector_id : sectors[0].id;
+                }
+            }
+
+            function commitControlsToDraft() {
+                if (!userSelect.value) return;
+                const uid = Number(userSelect.value);
+                const level = levelSelect.value;
+                const sectorMode = level === 'sector' && hasSectors;
+                sectorField.hidden = !sectorMode;
+                sectorSelect.disabled = !sectorMode;
+                if (!level) {
+                    draftGrants.delete(uid);
+                } else if (level === 'sector') {
+                    if (!hasSectors) {
+                        levelSelect.value = '';
+                        draftGrants.delete(uid);
+                    } else {
+                        if (!sectorSelect.value && sectors.length) sectorSelect.value = sectors[0].id;
+                        draftGrants.set(uid, {level: 'sector', sector_id: sectorSelect.value});
+                    }
+                } else {
+                    draftGrants.set(uid, {level, sector_id: ''});
+                }
+                renderSummary();
+            }
+
+            userSelect.addEventListener('change', syncControlsFromUser);
+            levelSelect.addEventListener('change', commitControlsToDraft);
+            sectorSelect.addEventListener('change', commitControlsToDraft);
+            list.append(userField, controls, summary);
+            renderSummary();
+            syncControlsFromUser();
+
+            if (!accounts.length) {
+                feedback.textContent = 'No hay trabajadores o administradores disponibles para asignar.';
             } else if (data.supports_sectors === false) {
                 feedback.textContent = 'El servicio compartido aún no admite permisos por sector.';
             } else if (!hasSectors) {
@@ -128,14 +258,11 @@
             save.onclick = async () => {
                 save.disabled = true; feedback.textContent = 'Aplicando permisos…';
                 try {
-                    const grants = [...list.querySelectorAll('select[data-user-id]')].filter(select => select.value)
-                        .map(select => {
-                            const entry = {user_id: Number(select.dataset.userId), level: select.value};
-                            if (select.value === 'sector') {
-                                entry.sector_id = list.querySelector(`select[data-sector-for="${select.dataset.userId}"]`)?.value || '';
-                            }
-                            return entry;
-                        });
+                    const grants = Array.from(draftGrants.entries()).map(([uid, entry]) => {
+                        const row = {user_id: uid, level: entry.level};
+                        if (entry.level === 'sector') row.sector_id = entry.sector_id;
+                        return row;
+                    });
                     await post(current.plan.permissions_url, {grants});
                     permissionDialog.close(); status('Permisos de edición actualizados.');
                 } catch (error) { feedback.textContent = error.message; }

@@ -111,9 +111,38 @@ def can_create_plan_sectors(user, plan):
     return plan_edit_level(user, plan) in ('add', 'full')
 
 
-def can_manage_plan_permissions(user, plan):
+def can_manage_all_plan_permissions(user, plan):
     from .accounts import is_primary_administrator
     return bool((owns_plan(user, plan) or is_primary_administrator(user)) and can_edit_plan_fully(user, plan))
+
+
+def manageable_sectors_for_user(user, plan):
+    if not user.is_authenticated or not user.is_active:
+        return []
+    original = plan.draft_of if getattr(plan, 'draft_of_id', None) else plan
+    sectors_by_id = {}
+    for row in (getattr(original, 'sectors', None) or []):
+        if isinstance(row, dict) and isinstance(row.get('id'), str):
+            sectors_by_id[row['id']] = row
+    if getattr(plan, 'draft_of_id', None) and getattr(plan, 'draft_user_id', None) == user.pk:
+        for row in (getattr(plan, 'sectors', None) or []):
+            if isinstance(row, dict) and isinstance(row.get('id'), str) and row['id'] not in sectors_by_id:
+                sectors_by_id[row['id']] = row
+    all_sectors = list(sectors_by_id.values())
+    if can_manage_all_plan_permissions(user, original):
+        return all_sectors
+    profile = application_profile(user)
+    admin = is_administrator(user)
+    if not admin and (profile is None or profile.role != 'worker'):
+        return []
+    if not can_edit_plan(user, original):
+        return []
+    username = user.get_username()
+    return [row for row in all_sectors if row.get('created_by') == username]
+
+
+def can_manage_plan_permissions(user, plan):
+    return can_manage_all_plan_permissions(user, plan) or bool(manageable_sectors_for_user(user, plan))
 
 
 def can_edit_button(user, button):

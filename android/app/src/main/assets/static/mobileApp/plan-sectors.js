@@ -271,6 +271,10 @@
         const data=body&&window.relOffline?await window.relOffline.sectorRequest(context,body,send):await send();
         if(!valid(context)) return null;
         context.plan.sectors=data.sectors;
+        if(typeof data.can_manage_plan_permissions==='boolean'&&context.plan.permissions) {
+            context.plan.permissions.can_manage_plan_permissions=data.can_manage_plan_permissions;
+            window.projectWorkspace?.update?.();
+        }
         if(body?.action==='delete') {
             const buttons=context.kind==='pdf'?context.plan.markers:context.plan.motors;
             for(const button of buttons) if(button.sector_id===body.id) button.sector_id='';
@@ -372,6 +376,7 @@
         await context.setMode('explore');if(!valid(context)||!editable()) return;
         const dims=dimensions();if(!dims) return;
         const draft=clone(sector);
+        delete draft.created_by;
         draft.id=newId();draft.page=dims.page;
         draft.x=Math.max(0,Math.min(dims.width,sector.x+30));
         draft.y=Math.max(0,Math.min(dims.height,sector.y+30));

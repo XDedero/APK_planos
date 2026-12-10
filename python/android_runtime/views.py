@@ -229,9 +229,11 @@ def discard_draft(request, kind, plan_id):
     return JsonResponse({'deleted': True, 'plan_id': plan_id})
 
 
-@api_permissions()
+@api_permissions(allow_add=True)
 def edit_grants(request, kind, plan_id):
-    from mobileApp.authorization import can_manage_plan_permissions
+    from mobileApp.authorization import (
+        can_manage_all_plan_permissions, can_manage_plan_permissions, manageable_sectors_for_user,
+    )
     from mobileApp.plan_permission_views import requested_grants
     from mobileApp.project_views import get_plan
     from .cloud import request as remote
@@ -239,12 +241,14 @@ def edit_grants(request, kind, plan_id):
 
     if request.method not in ('GET', 'POST'):
         return JsonResponse({'error': 'Método no permitido.'}, status=405)
-    plan = get_plan(kind, plan_id)
-    plan = plan.draft_of if plan.draft_of_id else plan
-    if not can_manage_plan_permissions(request.user, plan):
-        return JsonResponse({'error': 'Solo el dueño del plano o el administrador principal puede gestionar estos permisos.'}, status=403)
+    request_plan = get_plan(kind, plan_id)
+    plan = request_plan.draft_of if request_plan.draft_of_id else request_plan
+    if not can_manage_plan_permissions(request.user, request_plan):
+        return JsonResponse({'error': 'Solo el dueño del plano, el administrador principal o el creador de un sector puede gestionar estos permisos.'}, status=403)
     if not RemoteReference.objects.filter(pk=plan.cloud_key).exists():
         return JsonResponse({'error': 'Publica el plano antes de compartir permisos.'}, status=409)
+    full_manager = can_manage_all_plan_permissions(request.user, plan)
+    allowed_levels = None if full_manager else {'sector'}
     try:
         url = '/projects/' + plan.cloud_key + '/permissions'
         reply = remote(url, timeout=12)
@@ -254,12 +258,18 @@ def edit_grants(request, kind, plan_id):
             data = json.loads(request.body)
             if not isinstance(data, dict):
                 raise ValidationError('Seleccione una lista válida de usuarios.')
-            sectors = {row['id']: row for row in (plan.sectors or []) if isinstance(row, dict) and 'id' in row}
-            grants = requested_grants(data, sectors)
+            sectors = {row['id']: row for row in manageable_sectors_for_user(request.user, request_plan)}
+            for row in (reply.get('sectors') or []):
+                if isinstance(row, dict) and row.get('id'):
+                    if full_manager or row.get('created_by') == request.user.get_username():
+                        sectors.setdefault(row['id'], row)
+            grants = requested_grants(data, sectors, allowed_levels=allowed_levels)
             if any(level == 'sector' for level, _ in grants.values()) and not reply.get('supports_sectors'):
                 return JsonResponse({'error': 'El servicio compartido aún no admite permisos por sector.'}, status=503)
             reply = remote(url, data, method='POST', timeout=12)
         reply.setdefault('supports_sectors', False)
+        reply.setdefault('permission_scope', 'full' if full_manager else 'sector_creator')
+        reply.setdefault('allowed_levels', ['add', 'sector', 'full'] if full_manager else ['sector'])
         return JsonResponse(reply)
     except (CloudError, ValidationError, ValueError) as exc:
         return error(exc)

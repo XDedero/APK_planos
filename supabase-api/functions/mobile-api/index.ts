@@ -263,41 +263,68 @@ const {projects,project,permittedFile}=createProjects({q,table,tenant,mirror,req
 
 async function editGrants(user:any,id:string,req:Request) {
   const item=(await projects(user)).find((candidate:any)=>candidate.id===id||candidate.projectKey===id);
-  requireValue(item && ['administrator','worker'].includes(user.role) && (item.owner_username===user.username || user.primary_administrator),
-    'Solo el dueño del plano o el administrador principal puede gestionar estos permisos.',403);
-  const members=(await directory(user)).filter((member:any)=>member.username!==user.username &&
-    member.username!==item.owner_username && !member.primary_administrator && ['administrator','worker'].includes(member.role));
+  requireValue(item && ['administrator','worker'].includes(user.role),
+    'Solo el dueño del plano, el administrador principal o el creador de un sector puede gestionar estos permisos.',403);
   const schema=tenant(user), grants=table(schema,'mobileApp_planeditgrant');
   const columns=await q(`SELECT column_name FROM information_schema.columns
     WHERE table_schema=$1 AND table_name='mobileApp_planeditgrant' AND column_name IN ('level','sector_id')`,[schema]);
   const supportsLevels=columns.some(row=>row.column_name==='level');
   const supportsSectors=supportsLevels&&columns.some(row=>row.column_name==='sector_id');
-  const sectorsById=new Map<string,{id:string,name:string,page:number}>();
-  if(supportsSectors) {
-    const [plan]=await q(`SELECT to_jsonb(p)->'sectors' AS sectors FROM ${table(schema,'mobileApp_pdfplan')} p
-      WHERE (p.cloud_origin=$1 OR p.cloud_key=$2) AND p.draft_of_id IS NULL ORDER BY p.imported_at DESC LIMIT 1`,[item.source,item.projectKey]);
-    const [published]=await q(`SELECT manifest->'sectors' AS sectors FROM app_mobile.projects
-      WHERE company_id=$1::uuid AND project_key=$2 AND deleted_at IS NULL`,[user.company_id,item.projectKey]);
-    for(const sector of [...(Array.isArray(plan?.sectors)?plan.sectors:[]),...(Array.isArray(published?.sectors)?published.sectors:[])]) {
-      if(typeof sector?.id==='string') sectorsById.set(sector.id,{id:sector.id,name:sector.name,page:sector.page||1});
+  const sectorsById=new Map<string,{id:string,name:string,page:number,created_by:string}>();
+  const [plan]=await q(`SELECT to_jsonb(p)->'sectors' AS sectors FROM ${table(schema,'mobileApp_pdfplan')} p
+    WHERE (p.cloud_origin=$1 OR p.cloud_key=$2) AND p.draft_of_id IS NULL ORDER BY p.imported_at DESC LIMIT 1`,[item.source,item.projectKey]);
+  const [published]=await q(`SELECT manifest->'sectors' AS sectors FROM app_mobile.projects
+    WHERE company_id=$1::uuid AND project_key=$2 AND deleted_at IS NULL`,[user.company_id,item.projectKey]);
+  for(const sector of [...(Array.isArray(plan?.sectors)?plan.sectors:[]),...(Array.isArray(published?.sectors)?published.sectors:[])]) {
+    if(typeof sector?.id==='string') {
+      const existing=sectorsById.get(sector.id);
+      const createdBy=typeof sector.created_by==='string'&&sector.created_by?sector.created_by:(existing?.created_by||'');
+      sectorsById.set(sector.id,{id:sector.id,name:sector.name,page:sector.page||1,created_by:createdBy});
     }
   }
+  const isFullManager=item.owner_username===user.username||Boolean(user.primary_administrator);
+  let manageableSectors=sectorsById;
+  if(!isFullManager) {
+    const callerGrant=await projectEditGrant(user,item.projectKey,item.owner_username);
+    const ownSectors=[...sectorsById.values()].filter(sector=>sector.created_by===user.username);
+    requireValue(callerGrant.level!==null&&ownSectors.length>0,
+      'Solo el dueño del plano, el administrador principal o el creador de un sector puede gestionar estos permisos.',403);
+    manageableSectors=new Map(ownSectors.map(sector=>[sector.id,sector]));
+  }
+  const allMembers=await directory(user);
+  const viewerIds=new Set(allMembers.filter((member:any)=>member.role==='viewer').map((member:any)=>String(member.id)));
+  const existingRows=await q(`SELECT user_id,to_jsonb(g)->>'level' AS level,COALESCE(to_jsonb(g)->>'sector_id','') AS sector_id
+    FROM ${grants} g WHERE cloud_key=$1`,[item.projectKey]);
+  const existingByUser=new Map(existingRows.map((grant:any)=>[String(grant.user_id),grant]));
+  const members=allMembers.filter((member:any)=>{
+    if(member.username===user.username||member.username===item.owner_username||member.primary_administrator) return false;
+    if(!['administrator','worker'].includes(member.role)) return false;
+    if(!isFullManager) {
+      if(user.role!=='administrator'&&member.role==='administrator') return false;
+      const grant=existingByUser.get(String(member.id));
+      if(grant && (grant.level!=='sector'||!manageableSectors.has(grant.sector_id))) return false;
+    }
+    return true;
+  });
+  const allowedLevels=isFullManager?['add','sector','full']:['sector'];
   if(req.method==='POST') {
     const value=await body(req);
     requireValue(supportsLevels, 'Los permisos por nivel aún no están disponibles en esta empresa.',503);
     requireValue(value && typeof value==='object' && !Array.isArray(value),'Seleccione una lista válida de usuarios.');
     const permitted=new Set(members.map((member:any)=>String(member.id)));
     const byLevel=Object.hasOwn(value,'grants');
+    requireValue(isFullManager||byLevel,'Indica los permisos por sector usando la lista de concesiones.');
     const entries=byLevel?value.grants:Array.isArray(value.user_ids)?value.user_ids.map((user_id:any)=>({user_id,level:'add'})):null;
     requireValue(Array.isArray(entries)&&entries.length<=1000,'Seleccione una lista válida de usuarios.');
     const requested=new Map<string,{level:string,sector_id:string}>();
     for(const entry of entries) {
       const uid=String(entry?.user_id);
       const level=entry?.level;
-      requireValue(Number.isSafeInteger(entry?.user_id)&&permitted.has(uid)&&!requested.has(uid)&&['add','full','sector'].includes(level),
+      requireValue(!viewerIds.has(uid),'No se pueden otorgar permisos a usuarios visualizadores.');
+      requireValue(Number.isSafeInteger(entry?.user_id)&&permitted.has(uid)&&!requested.has(uid)&&allowedLevels.includes(level),
         'Solo puedes autorizar trabajadores o administradores activos de tu empresa con un nivel válido.');
       const sectorId=level==='sector'?entry.sector_id:'';
-      requireValue(level!=='sector'||(supportsSectors&&sectorsById.has(sectorId)), 'Seleccione un sector publicado del plano.');
+      requireValue(level!=='sector'||(supportsSectors&&manageableSectors.has(sectorId)), 'Seleccione un sector publicado del plano.');
       requested.set(uid,{level,sector_id:sectorId});
     }
     await db.begin(async tx=>{
@@ -315,33 +342,60 @@ async function editGrants(user:any,id:string,req:Request) {
             WHERE draft.draft_of_id=original.id AND original.cloud_key=$1 AND draft.draft_user_id=$2`,[item.projectKey,uid]);
         }
       };
-      for(const grant of previous) {
-        if(!byLevel && requested.has(grant.user_id)) requested.set(grant.user_id,{level:grant.level,sector_id:grant.sector_id});
-        const next=requested.get(grant.user_id);
-        if(!next || rank[next.level]<rank[grant.level] || (next.level==='sector' && next.sector_id!==grant.sector_id))
-          await invalidate(grant.user_id);
-        if(!next) await tx.unsafe(`DELETE FROM ${grants} WHERE cloud_key=$1 AND user_id=$2`,[item.projectKey,grant.user_id]);
-      }
-      for(const [uid,grant] of requested) {
-        if(grant.level==='sector'&&!previousUsers.has(uid)) await invalidate(uid);
-        if(supportsSectors) {
+      if(isFullManager) {
+        for(const grant of previous) {
+          if(!byLevel && requested.has(grant.user_id)) requested.set(grant.user_id,{level:grant.level,sector_id:grant.sector_id});
+          const next=requested.get(grant.user_id);
+          if(!next || rank[next.level]<rank[grant.level] || (next.level==='sector' && next.sector_id!==grant.sector_id))
+            await invalidate(grant.user_id);
+          if(!next) await tx.unsafe(`DELETE FROM ${grants} WHERE cloud_key=$1 AND user_id=$2`,[item.projectKey,grant.user_id]);
+        }
+        for(const [uid,grant] of requested) {
+          if(grant.level==='sector'&&!previousUsers.has(uid)) await invalidate(uid);
+          if(supportsSectors) {
+            await tx.unsafe(`INSERT INTO ${grants}(cloud_key,user_id,level,sector_id) VALUES ($1,$2,$3,$4)
+              ON CONFLICT (cloud_key,user_id) DO UPDATE SET level=EXCLUDED.level,sector_id=EXCLUDED.sector_id`,
+              [item.projectKey,uid,grant.level,grant.sector_id]);
+          } else {
+            await tx.unsafe(`INSERT INTO ${grants}(cloud_key,user_id,level) VALUES ($1,$2,$3)
+              ON CONFLICT (cloud_key,user_id) DO UPDATE SET level=EXCLUDED.level`,[item.projectKey,uid,grant.level]);
+          }
+        }
+      } else {
+        for(const grant of previous) {
+          if(grant.level!=='sector'||!manageableSectors.has(grant.sector_id)) {
+            requireValue(!requested.has(grant.user_id),'No puedes modificar permisos asignados fuera de tus sectores.');
+            continue;
+          }
+          const next=requested.get(grant.user_id);
+          if(!next || next.sector_id!==grant.sector_id) await invalidate(grant.user_id);
+          if(!next) await tx.unsafe(`DELETE FROM ${grants} WHERE cloud_key=$1 AND user_id=$2`,[item.projectKey,grant.user_id]);
+        }
+        for(const [uid,grant] of requested) {
+          const prev=previous.find((row:any)=>row.user_id===uid);
+          if(!prev || prev.sector_id!==grant.sector_id) await invalidate(uid);
           await tx.unsafe(`INSERT INTO ${grants}(cloud_key,user_id,level,sector_id) VALUES ($1,$2,$3,$4)
             ON CONFLICT (cloud_key,user_id) DO UPDATE SET level=EXCLUDED.level,sector_id=EXCLUDED.sector_id`,
             [item.projectKey,uid,grant.level,grant.sector_id]);
-        } else {
-          await tx.unsafe(`INSERT INTO ${grants}(cloud_key,user_id,level) VALUES ($1,$2,$3)
-            ON CONFLICT (cloud_key,user_id) DO UPDATE SET level=EXCLUDED.level`,[item.projectKey,uid,grant.level]);
         }
       }
     });
   }
-  const current = new Map((await q(`SELECT user_id,to_jsonb(g)->>'level' AS level,to_jsonb(g)->>'sector_id' AS sector_id
+  const current = new Map((await q(`SELECT user_id,to_jsonb(g)->>'level' AS level,COALESCE(to_jsonb(g)->>'sector_id','') AS sector_id
     FROM ${grants} g WHERE cloud_key=$1`,[item.projectKey])).map((grant:any)=>[String(grant.user_id),grant]));
-  return {supports_levels:supportsLevels,supports_sectors:supportsSectors,sectors:[...sectorsById.values()],users:members.map((member:any)=>{
-    const grant=current.get(String(member.id));
-    return {id:Number(member.id),name:[member.first_name,member.last_name].filter(Boolean).join(' ')||member.username,
-      username:member.username,can_edit:Boolean(grant),level:grant?.level||(grant?'add':''),sector_id:grant?.sector_id||''};
-  })};
+  const cleanMemberName=(member:any)=>{
+    const full=[member.first_name,member.last_name].filter(Boolean).join(' ').trim();
+    if(full) return full;
+    if(typeof member.rut==='string'&&member.rut.trim()) return member.rut.trim();
+    const uname=typeof member.username==='string'?member.username:'';
+    return uname && uname!=='company_owner' && !uname.startsWith('company_member_') ? uname : 'Usuario';
+  };
+  return {supports_levels:supportsLevels,supports_sectors:supportsSectors,permission_scope:isFullManager?'full':'sector_creator',
+    allowed_levels:allowedLevels,sectors:[...manageableSectors.values()],users:members.map((member:any)=>{
+      const grant=current.get(String(member.id));
+      return {id:Number(member.id),name:cleanMemberName(member),
+        can_edit:Boolean(grant),level:grant?.level||(grant?'add':''),sector_id:grant?.sector_id||''};
+    })};
 }
 async function projectMetadata(user:any,id:string) {
   const item=await project(user,id),schema=mirror(user);

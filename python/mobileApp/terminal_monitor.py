@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from io import BytesIO
 from zipfile import ZipFile
@@ -670,6 +671,26 @@ def _verify_saved_registration(kind, manifest, source, content, pdf_id, excel_id
         return False
 
 
+def publication_lock(saved_pk):
+    """Serialize Drive writes across Django processes sharing a company schema."""
+    from django.db import connection
+
+    if connection.vendor != 'postgresql':
+        yield
+        return
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT hashtextextended(current_schema() || ':plan:' || %s, 0)", [str(saved_pk)])
+        key = cursor.fetchone()[0]
+        cursor.execute('SELECT pg_advisory_lock(%s)', [key])
+        try:
+            yield
+        finally:
+            cursor.execute('SELECT pg_advisory_unlock(%s)', [key])
+
+
+publication_lock = contextmanager(publication_lock)
+
+
 def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference=None):
     """Publish one immutable save, then record its actual remote outcome."""
     if not is_monitor_enabled():
@@ -707,7 +728,7 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
     queued_at = time.perf_counter()
 
     def publish():
-        state, error = 'error', 'No se pudo almacenar el proyecto completo en la nube. Vuelva a pulsar Guardar plano.'
+        state, error = 'error', 'No se pudo almacenar el proyecto completo en la nube. Se reintentará la sincronización automáticamente.'
         completed = 5
         timings = []
         stage, started = 'queued', queued_at
@@ -725,6 +746,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             completed = value
             SavedProject.objects.filter(**target).update(cloud_stage=name, cloud_progress=value)
         try:
+            if not SavedProject.objects.filter(**target).exists():
+                return
             # Queued saves retain only a small immutable reference, not every
             # multi-megabyte archive or its loaded model instances in RAM.
             with ZipFile(BytesIO(read_content(content_reference))) as archive:
@@ -831,7 +854,11 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             SavedProject.objects.filter(**target).update(cloud_status=state, cloud_error=error,
                 cloud_stage='done' if state == 'synced' else state, cloud_progress=100 if state == 'synced' else completed)
 
-    transaction.on_commit(lambda: enqueue_sync_task(publish))
+    def publish_in_order():
+        with publication_lock(saved_pk):
+            publish()
+
+    transaction.on_commit(lambda: enqueue_sync_task(publish_in_order))
 
 
 _REGISTRATION_RETRIES = {}
@@ -872,11 +899,14 @@ def retry_cloud_registrations(project_ids=None):
                         cloud_workbook_version=receipt.get('workbook_version', ''),
                         saved_project__saved_at=stamp,
                     ).update(cloud_base_state=updated_base)
-        enqueue_sync_task(resume)
+        def resume_in_order(callback=resume, pk=saved.pk):
+            with publication_lock(pk):
+                callback()
+        enqueue_sync_task(resume_in_order)
 
     cutoff = timezone.now() - timedelta(seconds=90)
     stale_pending = SavedProject.objects.filter(
-        cloud_status='pending', saved_at__lte=cutoff,
+        cloud_status__in=['pending', 'error'], saved_at__lte=cutoff,
     ).select_related('pdf_plan__workbook', 'cad_plan__workbook')
     if project_ids is not None:
         stale_pending = stale_pending.filter(pk__in=project_ids)
@@ -896,7 +926,7 @@ def retry_cloud_registrations(project_ids=None):
         except OSError:
             SavedProject.objects.filter(pk=saved.pk, saved_at=saved.saved_at, cloud_status='pending').update(
                 cloud_status='error',
-                cloud_error='No se pudo reanudar la subida pendiente a la nube. Vuelve a pulsar Guardar plano.',
+                cloud_error='No se pudo reanudar la subida pendiente a la nube. Se reintentará la sincronización automáticamente.',
                 cloud_stage='error',
             )
 

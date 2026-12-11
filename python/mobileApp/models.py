@@ -186,6 +186,7 @@ class RegistrationRequest(models.Model):
 
 
 class Plan(models.Model):
+    auto_save = models.BooleanField(default=False)
     draft_dirty = models.BooleanField(default=False)
     draft_of = models.ForeignKey('self', null=True, blank=True, on_delete=models.CASCADE, related_name='drafts')
     draft_user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.CASCADE, related_name='+')
@@ -323,6 +324,7 @@ class Motor(ButtonSource):
 
 
 class PdfPlan(models.Model):
+    auto_save = models.BooleanField(default=False)
     draft_dirty = models.BooleanField(default=False)
     draft_of = models.ForeignKey('self', null=True, blank=True, on_delete=models.CASCADE, related_name='drafts')
     draft_user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.CASCADE, related_name='+')
@@ -594,6 +596,14 @@ class SavedProject(models.Model):
     class Meta:
         ordering = ['-saved_at']
         constraints = [models.CheckConstraint(condition=(models.Q(cad_plan__isnull=False, pdf_plan__isnull=True) | models.Q(cad_plan__isnull=True, pdf_plan__isnull=False)), name='saved_project_exactly_one_plan')]
+
+
+class LivePlanState(models.Model):
+    pdf_plan = models.OneToOneField(PdfPlan, null=True, on_delete=models.CASCADE, related_name='live_state')
+    cad_plan = models.OneToOneField(Plan, null=True, on_delete=models.CASCADE, related_name='live_state')
+    revision = models.PositiveBigIntegerField(default=0)
+    archived_revision = models.PositiveBigIntegerField(default=0)
+    editor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
 
 
 class ProjectSyncReceipt(models.Model):

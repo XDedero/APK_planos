@@ -178,4 +178,92 @@ test('project(versionOnly) skips repairs state and auth_user lookup', async () =
   assert.equal(result.revision, `rev:${row.association_key}`);
   assert.equal(result.legacy_revision, row.excel_date);
   assert.equal(result.can_edit, true);
+  assert.equal(result.auto_save, false);
+});
+
+test('projects(), liveState(), and setAutoSave() handle auto_save and mobileApp_liveplanstate schema', async () => {
+  const row = {
+    drive_file_id: 'drive_pdf_9',
+    association_key: `project_${'9'.padStart(32, '0')}`,
+    name: 'Plano 9.pdf',
+    imported_at: '2026-12-10T10:00:00Z',
+    excel_id: 'drive_xls_9',
+    excel_name: 'Plano 9.xlsx',
+    excel_date: '2026-12-10T11:00:00Z',
+    size_bytes: 555,
+  };
+  let localPlan = { id: 42, plan_id: 42, cloud_origin: row.drive_file_id, cloud_key: row.association_key, owner_username: 'owner_1', username: 'owner_1', auto_save: 'false' };
+  let appProject = { company_id: 'comp-1', project_key: row.association_key, owner_username: 'owner_1', app_revision: 'rev-1', auto_save: 'false', manifest: {} };
+  let liveStateRow = { pdf_plan_id: 42, revision: '1', archived_revision: '1', editor_id: 7 };
+  const queries = [];
+
+  const execSql = async (sql, args = []) => {
+    queries.push({ sql, args });
+    const s = sql.replace(/\s+/g, ' ').trim();
+    if (s.includes('FROM "public"."pdf_plans" p')) return [row];
+    if (s.includes('FROM "tenant_a"."mobileApp_pdfplan"')) return [localPlan];
+    if (s.includes('FROM app_mobile.projects')) return [appProject];
+    if (s.includes('FROM "tenant_a"."auth_user"')) return [{ username: 'owner_1', first_name: 'Owner', last_name: 'Uno' }];
+    if (s.includes('information_schema.tables') && s.includes('mobileApp_liveplanstate')) return [{ ok: 1 }];
+    if (s.includes('information_schema.columns') && s.includes("column_name='auto_save'")) return [{ column_name: 'auto_save' }];
+    if (s.includes('FROM "tenant_a"."mobileApp_liveplanstate"')) return [liveStateRow];
+    if (s.startsWith('UPDATE "tenant_a"."mobileApp_pdfplan" SET auto_save=')) {
+      localPlan.auto_save = String(args[1]);
+      return [{ id: localPlan.id }];
+    }
+    if (s.startsWith('UPDATE app_mobile.projects SET manifest=')) {
+      appProject.auto_save = String(args[2]);
+      appProject.app_revision = args[3];
+      return [];
+    }
+    if (s.includes('INSERT INTO "tenant_a"."mobileApp_liveplanstate"')) {
+      assert.ok(s.includes('pdf_plan_id'));
+      assert.equal(s.includes('cloud_key'), false);
+      const next = String(Number(liveStateRow.revision) + 1);
+      liveStateRow.revision = next;
+      liveStateRow.archived_revision = next;
+      liveStateRow.editor_id = args[1];
+      return [];
+    }
+    return [];
+  };
+
+  const api = createProjects({
+    db: { begin: async fn => fn({ unsafe: execSql }) },
+    q: execSql,
+    table: (s, t) => `"${s}"."${t}"`,
+    tenant: () => 'tenant_a',
+    mirror: () => 'public',
+    requireValue: (cond, msg, status = 400) => {
+      if (!cond) {
+        const err = new Error(msg);
+        err.status = status;
+        throw err;
+      }
+    },
+    getPublications: () => ({ metadata: async () => ({}), pairRevision: async () => 'rev' }),
+    getRepairs: () => ({ projectState: async () => ({}) }),
+    userId: async () => 7,
+  });
+
+  const owner = { company_id: 'comp-1', username: 'owner_1', role: 'worker', primary_administrator: false };
+  const viewer = { company_id: 'comp-1', username: 'viewer_1', role: 'viewer', primary_administrator: false };
+
+  const beforeLive = await api.liveState(owner, 'drive_pdf_9');
+  assert.equal(beforeLive.auto_save, false);
+  assert.match(beforeLive.revision, /^0:1:/);
+
+  await assert.rejects(api.setAutoSave(viewer, 'drive_pdf_9', { auto_save: true }), err => err.status === 403);
+  await assert.rejects(api.setAutoSave(owner, 'drive_pdf_9', { auto_save: 'yes' }), err => err.status === 400);
+
+  const toggled = await api.setAutoSave(owner, 'drive_pdf_9', { auto_save: true });
+  assert.equal(toggled.auto_save, true);
+  assert.equal(liveStateRow.revision, '2');
+
+  const afterLive = await api.liveState(owner, 'drive_pdf_9');
+  assert.equal(afterLive.auto_save, true);
+  assert.match(afterLive.revision, /^1:2:/);
+
+  const listed = await api.projects(owner);
+  assert.equal(listed[0].auto_save, true);
 });

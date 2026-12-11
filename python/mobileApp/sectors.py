@@ -105,7 +105,7 @@ def check_sector_permission(user, plan, sector_id):
         return
     if level != 'sector':
         raise SectorPermissionDenied('Tu permiso sobre este plano no incluye esta acción.')
-    if not plan.draft_of_id:
+    if not plan.draft_of_id and not plan.auto_save:
         raise SectorPermissionDenied('Abre el plano en edición para agregar botones en tu sector.')
     from .plan_drafts import PERMISSION_CHANGED
     if plan.draft_version == PERMISSION_CHANGED:
@@ -115,7 +115,8 @@ def check_sector_permission(user, plan, sector_id):
     except (ValueError, TypeError, AttributeError):
         requested = ''
     if requested != allowed:
-        sector = next((row for row in (plan.draft_of.sectors or []) if row.get('id') == allowed), None)
+        sectors = (plan.draft_of.sectors if plan.draft_of_id else plan.sectors) or []
+        sector = next((row for row in sectors if row.get('id') == allowed), None)
         name = sector['name'] if sector else allowed
         raise SectorPermissionDenied(f'Solo tienes permiso para agregar botones en el sector «{name}».')
 

@@ -439,10 +439,14 @@ def workbook_save(request, workbook_id):
         document = get_object_or_404(WorkbookDocument, pk=workbook_id)
         if SavedMotor.objects.filter(workbook_id=document.pk).exists():
             return error_response('Los motores guardados son registros originales. Asigne una copia a un botón para editar sus datos.', status=403)
-        if document.revision != revision:
-            return error_response('Otro usuario modificó este Excel. Recargue el libro antes de guardar.', status=409)
         edits, operations = data.get('edits', []), data.get('operations', [])
-        content, sheets = edited_document(document.content, edits, operations)
+        rebase = document.revision != revision
+        if rebase:
+            if (not request.headers.get('X-Live-Plan') or operations or not isinstance(edits, list) or not edits
+                    or not all(isinstance(edit, dict) and 'previous' in edit for edit in edits)):
+                return error_response('Otro usuario modificó este Excel. Recargue el libro antes de guardar.', status=409)
+            revision = document.revision
+        content, sheets = edited_document(document.content, edits, operations, compare_previous=rebase)
         from .plan_workbook import MAX_WORKBOOK_BYTES
         limit = MAX_WORKBOOK_BYTES if document.plan_mode else settings.PLAN_UPLOAD_MAX_BYTES
         if len(content) > limit:

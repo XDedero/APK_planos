@@ -39,6 +39,8 @@ urlpatterns=[
     path('api/pdf/plans/<int:plan_id>/delete/',views.delete_local_plan,{'kind':'pdf'}),
     path('api/plans/<int:plan_id>/delete/',views.delete_local_plan,{'kind':'dxf'}),
     path('api/projects/<str:kind>/<int:plan_id>/version/',views.project_version),
+    path('api/projects/<str:kind>/<int:plan_id>/auto-save/',views.toggle_auto_save),
+    path('api/projects/<str:kind>/<int:plan_id>/changes/',views.live_plan_changes),
     path('api/projects/<str:kind>/<int:plan_id>/permissions/',views.edit_grants),
     path('api/projects/<str:kind>/<int:plan_id>/refresh/',views.refresh_project),
     path('',include('mobileApp.urls')),

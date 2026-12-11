@@ -7,7 +7,7 @@
   window.relOffline={
     nativeFetch:window.fetch.bind(window),
     // The local engine remains reachable when the Internet connection is lost.
-    get offline(){return false;},get unavailable(){return false;},get syncing(){return busy;},
+    get offline(){return false;},get unavailable(){return false;},get syncing(){return busy;},get liveSending(){return false;},
     state,
     sectorRequest:(_context,_body,send)=>send(),
     workbookRequest:(_metadata,_body,send)=>send(),

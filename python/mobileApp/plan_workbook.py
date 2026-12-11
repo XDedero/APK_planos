@@ -212,6 +212,10 @@ def _cached_sheet_names(document):
         return sheet_names(document.content)
     storage_id = id(getattr(default_storage, '_wrapped', default_storage))
     cache_key = (str(getattr(settings, 'MEDIA_ROOT', '')), storage_id, file_ref)
+    if not default_storage.exists(file_ref):
+        with _SHEET_ORDER_LOCK:
+            _SHEET_ORDER_CACHE.pop(cache_key, None)
+        raise FileNotFoundError(file_ref)
     with _SHEET_ORDER_LOCK:
         cached = _SHEET_ORDER_CACHE.get(cache_key)
         if cached is not None:

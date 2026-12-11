@@ -104,6 +104,7 @@
     const controls = ['Edit', 'EditMaintenance', 'ClearMaintenance', 'Save', 'Cancel', 'Add', 'Assign', 'Excel'];
     const defectRows = byId('DefectRows');
     const urgencyFormat = new Intl.NumberFormat('es-CL', { minimumFractionDigits: 1, maximumFractionDigits: 16 });
+    const isLiveAutoSave = () => Boolean(window.projectWorkspace?.active?.plan?.auto_save && !window.projectWorkspace?.active?.plan?.is_draft);
     let current = null;
 
     function status(message, error = false) {
@@ -162,7 +163,7 @@
             const remove = document.createElement('button');
             remove.type = 'button'; remove.className = 'btn btn-outline-danger btn-sm'; remove.textContent = 'Quitar';
             remove.setAttribute('aria-label', 'Quitar descripción ' + (index + 1));
-            remove.onclick = () => { context.draft.splice(index, 1); render(context); };
+            remove.onclick = () => { context.draft.splice(index, 1); render(context); if (isLiveAutoSave()) saveDetails(false); };
             entry.append(key, value, remove);
             container.append(entry);
         }
@@ -349,10 +350,11 @@
         if (current.mode !== 'description') { modal.hide(); return; }
         current.editing = false; render(current); status('');
     };
-    byId('Save').onclick = async () => {
+    async function saveDetails(finish = true) {
         const context = current;
-        if (!context?.editing || context.saving) return;
-        const data = { name: context.data.name, color: context.data.color, show_description: context.data.show_description };
+        if (!context?.editing) return;
+        if (context.saving) { context.repeatSave = true; return; }
+        const data = {};
         if (context.mode === 'name') data.name = byId('Name').value;
         if (context.mode === 'appearance') data.color = byId('CustomColor').checked ? byId('Color').value : '';
         if (context.mode === 'description') {
@@ -369,25 +371,42 @@
             catch (error) { status(error.message, true); return; }
         }
         context.saving = true;
-        render(context);
+        if (finish) render(context);
         status('Guardando…');
         try {
             const result = await request(context.button.details_url, data);
             if (!isCurrent(context)) return;
             context.data = result;
-            context.editing = false;
+            context.editing = !finish;
             context.options.onSaved(result.button);
-            status('Cambios guardados. Pulsa «Guardar plano» para publicarlos.');
+            status(isLiveAutoSave() ? 'Cambios guardados.' : 'Cambios guardados. Pulsa «Guardar plano» para publicarlos.');
         } catch (error) { if (isCurrent(context)) status(error.message, true); }
         finally {
             context.saving = false;
             if (isCurrent(context)) {
-                render(context);
+                if (finish) render(context);
+                if (context.repeatSave) { context.repeatSave = false; if (isLiveAutoSave()) saveDetails(false); }
                 if (!context.editing && ['name', 'appearance'].includes(context.mode)) modal.hide();
             }
         }
-    };
+    }
+    async function refreshLive(plan) {
+        const context = current;
+        if (!context || context.editing || context.saving || !dialog.classList.contains('show')) return;
+        const buttons = (context.options.kind === 'pdf' ? plan.markers : plan.motors) || [];
+        const updated = buttons.find(item => item.id === context.button.id);
+        if (!updated) { modal.hide(); return; }
+        Object.assign(context.button, updated);
+        try {
+            const fresh = await request(context.button.details_url);
+            if (!isCurrent(context) || context.editing || context.saving) return;
+            context.data = fresh;
+            render(context);
+        } catch (_) {}
+    }
+    byId('Save').onclick = () => saveDetails();
+    dialog.addEventListener('change', () => { if (current?.editing && isLiveAutoSave()) saveDetails(false); });
     dialog.addEventListener('hide.bs.modal', event => { if (current?.saving) event.preventDefault(); });
     dialog.addEventListener('hidden.bs.modal', () => { current = null; });
-    window.buttonDetails = { open };
+    window.buttonDetails = { open, refreshLive };
 })();

@@ -638,7 +638,9 @@
                 byId('planListingRename').hidden = true;
                 delete byId('planListingRename').dataset.listingId;
             }
-            message(listingsModal, values?.action === 'rename' ? 'Nombre actualizado. Pulsa «Guardar plano» para conservarlo.' : 'Listados actualizados.');
+            message(listingsModal, values?.action === 'rename'
+                ? (context.plan.auto_save ? 'Nombre actualizado.' : 'Nombre actualizado. Pulsa «Guardar plano» para conservarlo.')
+                : 'Listados actualizados.');
             if (values?.action === 'add' || file) {
                 await hide(listingsModal);
                 await openListings(data.listings.at(-1)?.name);
@@ -782,7 +784,8 @@
             if (!valid(context)) return;
             Object.assign(context.marker, result.button);
             window.projectWorkspace.dirty();
-            message(sheetModal, (enabled ? 'Descripción activada.' : 'Descripción desactivada. Sus datos se conservan.') + ' Pulsa «Guardar plano» para publicarlo.');
+            message(sheetModal, (enabled ? 'Descripción activada.' : 'Descripción desactivada. Sus datos se conservan.')
+                + (context.plan.auto_save ? '' : ' Pulsa «Guardar plano» para publicarlo.'));
         } catch (error) {
             if (valid(context)) {
                 event.target.checked = context.marker.show_description === true;

@@ -14,9 +14,12 @@ from . import sector_views
 from . import accounts_views
 from . import company_brand
 from . import company_access
+from . import live_plans
 from . import pwa
 
 urlpatterns = [
+    path('api/projects/<str:kind>/<int:plan_id>/auto-save/', live_plans.toggle_auto_save, name='plan_auto_save'),
+    path('api/projects/<str:kind>/<int:plan_id>/changes/', live_plans.changes, name='live_plan_changes'),
     path('api/projects/<str:kind>/<int:plan_id>/draft/', plan_permission_views.edit_plan_draft, name='edit_plan_draft'),
     path('api/projects/<str:kind>/<int:plan_id>/permissions/', plan_permission_views.plan_edit_permissions, name='plan_edit_permissions'),
     path('manifest.webmanifest', pwa.manifest, name='pwa_manifest'),

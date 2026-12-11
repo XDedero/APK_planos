@@ -615,18 +615,21 @@
         areaPanel.scrollIntoView({ block: 'nearest' });
     }
 
-    async function saveAreaControls() {
+    async function saveAreaControls(close = true) {
         if (areaPanel.hidden) return true;
         if (areaMarkerId !== selectedId || busy || !getPermissions().can_change_pdf_plan) return false;
         const saved = await markerAction(marker => updateMarkerWithOfflineFallback(marker, {
             has_area: areaEnabled.checked, area_radius_x: Number(radiusX.value) / 100, area_radius_y: Number(radiusY.value) / 100,
         }), 'Radio actualizado en el plano.');
-        if (saved) closeAreaControls();
+        if (saved && close) closeAreaControls();
         return Boolean(saved);
     }
 
     areaToggle.addEventListener('click', openAreaControls);
     areaEnabled.addEventListener('change', previewArea);
+    for (const control of [areaEnabled, radiusX, radiusY]) control.addEventListener('change', () => {
+        if (plan?.auto_save && !plan.is_draft) saveAreaControls(false);
+    });
     lockRadius.addEventListener('change', () => {
         if (lockRadius.checked) radiusY.value = radiusX.value;
         previewArea();
@@ -638,7 +641,7 @@
         });
     }
     byId('btnPdfCancelMarkerArea').addEventListener('click', closeAreaControls);
-    byId('btnPdfSaveMarkerArea').addEventListener('click', saveAreaControls);
+    byId('btnPdfSaveMarkerArea').addEventListener('click', () => saveAreaControls(true));
     byId('btnPdfAssignLibrary').addEventListener('click', () => {
         const id = library.value;
         if (!id) { byId('pdfMarkerDialogStatus').textContent = 'Seleccione un Excel de la biblioteca.'; return; }
@@ -722,6 +725,16 @@
             reset({ closeEditor });
         },
         permissionsChanged: updatePermissions,
+        swapPlan(nextPlan) {
+            if (!nextPlan) return;
+            closeAreaControls();
+            hideDialog();
+            plan = nextPlan;
+            if (!plan.markers.some(marker => marker.id === selectedId)) selectedId = null;
+            setMode('explore');
+            refreshLive();
+            activateProject();
+        },
         canLeave() { return editor.requestClose(); },
         async open(nextPlan, options) {
             switchView(view);
@@ -729,10 +742,18 @@
         },
     };
 
+    function refreshLive() {
+        if (!plan) return;
+        byId('pdfPlanName').textContent = plan.name;
+        if (selectedId && !plan.markers.some(marker => marker.id === selectedId)) selectedId = null;
+        updateMarkers();
+        updatePermissions();
+    }
+
     function activateProject() {
         if (plan && view.classList.contains('active')) {
             window.projectWorkspace?.activate({ kind: 'pdf', plan, viewport, viewer, setMode, moveButton: moveMarker,
-                areaPanel, applyArea: saveAreaControls, refresh: updateMarkers, isBusy: () => busy });
+                areaPanel, applyArea: () => saveAreaControls(true), refresh: refreshLive, isBusy: () => busy });
             updateSelection();
         }
     }

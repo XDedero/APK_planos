@@ -44,6 +44,10 @@ def can_delete_plan(user, plan):
     return can_edit_plan_fully(user, plan) and (is_administrator(user) or owns_plan(user, plan))
 
 
+def can_toggle_auto_save(user, plan):
+    return bool(can_edit_plan_fully(user, plan) and (is_administrator(user) or owns_plan(user, plan)))
+
+
 def roles_for(user):
     from .models import PlanRole
     return PlanRole.objects.filter(Q(users=user) | Q(role_groups__users=user)).distinct()
@@ -248,6 +252,7 @@ def capabilities(user, plan=None):
         result['can_export'] = can_access_plan(user, plan, 'can_export')
         result['can_copy_button'] = add
         result['can_manage_plan_permissions'] = can_manage_plan_permissions(user, plan)
+        result['can_toggle_auto_save'] = can_toggle_auto_save(user, plan)
         result['allowed_sector_id'] = allowed_sector_id or None
     return result
 
@@ -314,7 +319,8 @@ def api_permissions(*permissions, allow_add=False):
             response = view(request, *args, **kwargs)
             if (plan is not None and plan.draft_of_id) or any(p.draft_of_id for p in plans) or view.__name__ == 'edit_plan_draft':
                 response['X-Reloncavi-Transient'] = '1'
-            if mutation and response.status_code < 300 and view.__name__ not in ('save_project', 'edit_plan_draft', 'plan_edit_permissions', 'refresh_project'):
+            if mutation and response.status_code < 300 and view.__name__ not in (
+                    'save_project', 'edit_plan_draft', 'plan_edit_permissions', 'refresh_project', 'toggle_auto_save'):
                 for changed_plan in ([plan] if plan is not None else plans):
                     if changed_plan.draft_of_id:
                         type(changed_plan).objects.filter(pk=changed_plan.pk).update(draft_dirty=True)
@@ -349,5 +355,12 @@ def api_permissions(*permissions, allow_add=False):
                 attach(data, plan is not None and can_edit_plan_fully(request.user, plan), plan)
                 response.content = json.dumps(data, ensure_ascii=False).encode('utf-8')
             return response
-        return wrapped
+        @wraps(view)
+        def dispatch(request, *args, **kwargs):
+            from .live_plans import EDIT_VIEWS, edit
+            if (request.method == 'POST'
+                    and view.__name__ in EDIT_VIEWS and request.user.is_authenticated):
+                return edit(request, wrapped, args, kwargs)
+            return wrapped(request, *args, **kwargs)
+        return dispatch
     return decorate

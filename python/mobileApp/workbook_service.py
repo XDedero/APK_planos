@@ -753,7 +753,7 @@ def _lossless_structural(content, operations, edits, workbook):
     return output.getvalue()
 
 
-def edited_document(content, edits, operations):
+def edited_document(content, edits, operations, *, compare_previous=False):
     if not isinstance(edits, list) or len(edits) > 5000:
         raise ValidationError('Guarde como máximo 5.000 celdas por operación.')
     if not isinstance(operations, list) or len(operations) > 100:
@@ -845,6 +845,8 @@ def edited_document(content, edits, operations):
             if isinstance(value, str) and (len(value) > 32767 or ILLEGAL_CHARACTERS_RE.search(value)):
                 raise ValidationError('El texto contiene caracteres no válidos o supera 32.767 caracteres.')
             cell = workbook[edit['sheet']].cell(row, col)
+            if compare_previous and cell_value(cell.value) not in (edit['previous'], value):
+                raise ValidationError('Otro usuario modificó la misma celda. Revisa el cambio pendiente.', code='draft_conflict')
             if cell.__class__.__name__ == 'MergedCell':
                 raise ValidationError('Edite la celda superior izquierda de la combinación de celdas.')
             cell.value = value

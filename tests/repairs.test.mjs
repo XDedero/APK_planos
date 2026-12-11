@@ -41,6 +41,7 @@ function createHarness() {
     ],
     pdfplans: [],
     pdfmarkers: [],
+    liveStates: new Map(),
     repairs: [],
     resolved: new Set(),
     evidences: [],
@@ -63,7 +64,12 @@ function createHarness() {
   const q = async (sql, args = []) => {
     const s = sql.replace(/\s+/g, ' ').trim();
     if (s.includes('information_schema.tables')) return [{ok: 1}];
-    if (s.includes('information_schema.columns')) return [{column_name: 'sector_id'}, {column_name: 'maintenance_defects'}];
+    if (s.includes('information_schema.columns')) {
+      if (s.includes("table_name='mobileApp_pdfplan'") && s.includes("column_name='auto_save'")) {
+        return state.hasPlanAutoSave ? [{column_name: 'auto_save'}] : [];
+      }
+      return [{column_name: 'sector_id'}, {column_name: 'maintenance_defects'}];
+    }
     if (s.startsWith('SELECT to_char(') && s.includes('AS today')) return [{today: '2026-12-07'}];
     if (s.startsWith('SELECT id FROM') && s.includes('auth_user')) {
       const u = state.users.find(row => row.username === args[0] && row.is_active);
@@ -77,17 +83,30 @@ function createHarness() {
       return state.pdfmarkers.filter(m => m.plan_id === args[0]);
     }
     if (s.startsWith('INSERT INTO') && s.includes('mobileApp_pdfplan"')) {
+      const hasAutoSave = s.includes('auto_save');
       const p = {
         id: ++state.nextId, name: args[0], size: args[1], pages: args[2], imported_by_id: args[3],
         cloud_key: args[4], cloud_origin: args[5], cloud_workbook_version: args[6],
-        owner_username: args[7], display_settings: args[8], sectors: args[9], draft_of_id: null,
+        owner_username: args[7], display_settings: args[8], sectors: args[9],
+        auto_save: hasAutoSave ? Boolean(args[10]) : false,
+        draft_of_id: null,
       };
       state.pdfplans.push(p);
       return [{id: p.id}];
     }
+    if (s.startsWith('INSERT INTO') && s.includes('mobileApp_liveplanstate"')) {
+      const planId = args[0];
+      const prev = state.liveStates.get(planId);
+      const nextRev = prev ? prev.revision + 1 : 1;
+      state.liveStates.set(planId, {pdf_plan_id: planId, revision: nextRev, archived_revision: nextRev, editor_id: args[1]});
+      return [];
+    }
     if (s.startsWith('UPDATE') && s.includes('mobileApp_pdfplan"')) {
       const p = state.pdfplans.find(row => row.id === args[0]);
-      if (p) Object.assign(p, {cloud_key: args[1], cloud_origin: args[2], name: args[4], owner_username: args[5]});
+      if (p) Object.assign(p, {
+        cloud_key: args[1], cloud_origin: args[2], name: args[4], owner_username: args[5],
+        ...(s.includes('auto_save=') ? {auto_save: Boolean(args[10])} : {}),
+      });
       return [];
     }
     if (s.startsWith('DELETE FROM') && s.includes('mobileApp_pdfmarker"')) {
@@ -499,4 +518,22 @@ test('declining assigned repair unlocks defect and notifies assigner', async () 
   assert.equal(state.pdfmarkers[0].maintenance_defects[0].repair_id, undefined);
   assert.equal(state.projects[0].manifest.markers[0].maintenance_defects[0].repair_id, undefined);
   assert.ok(state.notifications.some(n => n.kind === 'general' && n.recipient_id === 1 && n.title === 'Solicitud de arreglo eliminada'));
+});
+
+test('syncPublishedProject writes auto_save and bumps mobileApp_liveplanstate when auto_save column exists', async () => {
+  const {state, db, repairs} = createHarness();
+  state.hasPlanAutoSave = true;
+  const manifest = {
+    format: 'motor-plan-project', version: 3, kind: 'pdf', name: 'Planta Live',
+    owner_username: 'company_owner', auto_save: true, sectors: [], display_settings: {}, markers: [],
+  };
+  const op = {entity: 'project_live', payload: {name: 'Planta Live', owner_username: 'company_owner', manifest, pages: [{width: 600, height: 800}], files: {source: {size: 100}}}};
+  await db.begin(tx => repairs.syncPublishedProject(ownerUser, tx, op, {source: {id: 'pdf_l'}, workbook: {id: 'wb_l'}}, 'rev_l'));
+  assert.equal(state.pdfplans[0].auto_save, true);
+  assert.equal(state.liveStates.get(state.pdfplans[0].id).revision, 1);
+
+  manifest.auto_save = false;
+  await db.begin(tx => repairs.syncPublishedProject(ownerUser, tx, op, {source: {id: 'pdf_l'}, workbook: {id: 'wb_l'}}, 'rev_l2'));
+  assert.equal(state.pdfplans[0].auto_save, false);
+  assert.equal(state.liveStates.get(state.pdfplans[0].id).revision, 2);
 });

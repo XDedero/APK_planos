@@ -1,5 +1,5 @@
 /** Direct batched project queries without N+1 per-project SQL loops. */
-export function createProjects({ q, table, tenant, mirror, requireValue, getPublications, getRepairs, userId }) {
+export function createProjects({ db, q, table, tenant, mirror, requireValue, getPublications, getRepairs, userId }) {
   function resolveGrant(user, owner, grantRow) {
     if (!['administrator', 'worker'].includes(user.role)) return { level: null, sector_id: '' };
     if (user.primary_administrator || owner === user.username) return { level: 'full', sector_id: '' };
@@ -36,10 +36,10 @@ export function createProjects({ q, table, tenant, mirror, requireValue, getPubl
     const keys = valid.map(row => row.association_key).filter(Boolean);
     const needsGrants = ['administrator', 'worker'].includes(user.role) && !user.primary_administrator;
     const [mobile, userRows, localRows, uid] = await Promise.all([
-      q('SELECT project_key, owner_username FROM app_mobile.projects WHERE company_id=$1::uuid', [user.company_id]),
+      q("SELECT project_key, owner_username, (manifest->>'auto_save') AS auto_save FROM app_mobile.projects WHERE company_id=$1::uuid AND deleted_at IS NULL", [user.company_id]),
       q(`SELECT username, first_name, last_name FROM ${table(tenantSchema, 'auth_user')} WHERE is_active`),
       q(
-        `SELECT p.cloud_origin, p.cloud_key, p.owner_username, u.username
+        `SELECT p.cloud_origin, p.cloud_key, p.owner_username, u.username, (to_jsonb(p)->>'auto_save') AS auto_save
          FROM ${table(tenantSchema, 'mobileApp_pdfplan')} p
          LEFT JOIN ${table(tenantSchema, 'auth_user')} u ON u.id=p.imported_by_id
          WHERE (p.cloud_origin = ANY($1) OR p.cloud_key = ANY($2)) AND p.draft_of_id IS NULL`,
@@ -55,7 +55,7 @@ export function createProjects({ q, table, tenant, mirror, requireValue, getPubl
       )
       : [];
     const grantMap = new Map(grantRows.map(row => [row.cloud_key, row]));
-    const mobileMap = new Map(mobile.map(row => [row.project_key, row.owner_username]));
+    const mobileMap = new Map(mobile.map(row => [row.project_key, row]));
     const byOrigin = new Map();
     const byKey = new Map();
     for (const local of localRows) {
@@ -71,9 +71,11 @@ export function createProjects({ q, table, tenant, mirror, requireValue, getPubl
       if (row.drive_file_id) seenIds.add(row.drive_file_id);
       if (row.association_key) seenKeys.add(row.association_key);
       const local = byOrigin.get(row.drive_file_id) || byKey.get(row.association_key);
-      const owner = local?.owner_username || local?.username || mobileMap.get(row.association_key) || '';
+      const mobileRow = mobileMap.get(row.association_key);
+      const owner = local?.owner_username || local?.username || mobileRow?.owner_username || '';
       const ownerName = !owner || owner === 'remote-owner-unknown' ? '' : (ownerNames.get(owner) || owner);
       const grant = resolveGrant(user, owner, grantMap.get(row.association_key));
+      const rawAutoSave = local?.auto_save ?? mobileRow?.auto_save ?? null;
       result.push({
         id: row.drive_file_id,
         projectKey: row.association_key,
@@ -84,6 +86,7 @@ export function createProjects({ q, table, tenant, mirror, requireValue, getPubl
         workbook: row.excel_id,
         owner_username: owner,
         owner_name: ownerName,
+        auto_save: rawAutoSave === 'true' || rawAutoSave === true,
         revision: String(row.excel_date || row.imported_at),
         can_edit: grant.level !== null,
         edit_level: grant.level,
@@ -110,13 +113,13 @@ export function createProjects({ q, table, tenant, mirror, requireValue, getPubl
     const repairs = getRepairs();
     const [localRows, mobileRows, source, workbook, state] = await Promise.all([
       q(
-        `SELECT p.owner_username, u.username
+        `SELECT p.owner_username, u.username, (to_jsonb(p)->>'auto_save') AS auto_save
          FROM ${table(tenantSchema, 'mobileApp_pdfplan')} p
          LEFT JOIN ${table(tenantSchema, 'auth_user')} u ON u.id=p.imported_by_id
          WHERE (p.cloud_origin=$1 OR p.cloud_key=$2) AND p.draft_of_id IS NULL LIMIT 1`,
         [row.drive_file_id, row.association_key],
       ),
-      q('SELECT owner_username FROM app_mobile.projects WHERE company_id=$1::uuid AND project_key=$2 LIMIT 1', [user.company_id, row.association_key]),
+      q("SELECT owner_username, (manifest->>'auto_save') AS auto_save FROM app_mobile.projects WHERE company_id=$1::uuid AND project_key=$2 AND deleted_at IS NULL LIMIT 1", [user.company_id, row.association_key]),
       publications.metadata(user, row.drive_file_id),
       publications.metadata(user, row.excel_id),
       versionOnly ? Promise.resolve({}) : repairs.projectState(user, row.association_key),
@@ -134,6 +137,7 @@ export function createProjects({ q, table, tenant, mirror, requireValue, getPubl
       ownerName = u ? ([u.first_name, u.last_name].filter(Boolean).join(' ') || owner) : owner;
     }
     const grant = await editGrantFor(user, row.association_key, owner);
+    const rawAutoSave = localRows[0]?.auto_save ?? mobileRows[0]?.auto_save ?? null;
     const baseRow = {
       id: row.drive_file_id,
       projectKey: row.association_key,
@@ -144,6 +148,7 @@ export function createProjects({ q, table, tenant, mirror, requireValue, getPubl
       workbook: row.excel_id,
       owner_username: owner,
       owner_name: ownerName,
+      auto_save: rawAutoSave === 'true' || rawAutoSave === true,
       revision: String(row.excel_date || row.imported_at),
       can_edit: grant.level !== null,
       edit_level: grant.level,
@@ -180,5 +185,135 @@ export function createProjects({ q, table, tenant, mirror, requireValue, getPubl
     requireValue(currentCatalog.length, 'El archivo no pertenece a los proyectos autorizados.', 403);
   }
 
-  return { projects, project, permittedFile };
+  async function resolveBaseProject(user, id) {
+    const schema = mirror(user);
+    const tenantSchema = tenant(user);
+    const [row] = await q(
+      `SELECT p.drive_file_id, p.association_key, p.name, p.imported_at, p.size_bytes, w.drive_file_id AS excel_id, w.name AS excel_name, w.updated_at AS excel_date
+       FROM ${table(schema, 'pdf_plans')} p
+       LEFT JOIN ${table(schema, 'workbook_documents')} w ON w.id=COALESCE(p.workbook_id, p.listing_id)
+       WHERE p.drive_file_id=$1 OR p.association_key=$1
+       ORDER BY p.imported_at DESC LIMIT 1`,
+      [id],
+    );
+    requireValue(row && row.excel_id, 'El proyecto no existe o no pertenece a esta empresa.', 404);
+    const [localRows, mobileRows] = await Promise.all([
+      q(
+        `SELECT p.id AS plan_id, p.owner_username, u.username, (to_jsonb(p)->>'auto_save') AS auto_save
+         FROM ${table(tenantSchema, 'mobileApp_pdfplan')} p
+         LEFT JOIN ${table(tenantSchema, 'auth_user')} u ON u.id=p.imported_by_id
+         WHERE (p.cloud_origin=$1 OR p.cloud_key=$2) AND p.draft_of_id IS NULL LIMIT 1`,
+        [row.drive_file_id, row.association_key],
+      ),
+      q(
+        "SELECT owner_username, revision::text AS app_revision, (manifest->>'auto_save') AS auto_save FROM app_mobile.projects WHERE company_id=$1::uuid AND project_key=$2 AND deleted_at IS NULL LIMIT 1",
+        [user.company_id, row.association_key],
+      ),
+    ]);
+    const owner = localRows[0]?.owner_username || localRows[0]?.username || mobileRows[0]?.owner_username || '';
+    const rawAutoSave = localRows[0]?.auto_save ?? mobileRows[0]?.auto_save ?? null;
+    const autoSave = rawAutoSave === 'true' || rawAutoSave === true;
+    const appRevision = mobileRows[0]?.app_revision || String(row.excel_date || row.imported_at || '');
+    return { schema, tenantSchema, row, owner, autoSave, appRevision, planId: localRows[0]?.plan_id ?? null };
+  }
+
+  async function liveState(user, id) {
+    const { tenantSchema, row, owner, autoSave, appRevision, planId } = await resolveBaseProject(user, id);
+    const grant = await editGrantFor(user, row.association_key, owner);
+    let liveRevision = '';
+    let archivedRevision = '';
+    if (planId != null) {
+      const [liveTable] = await q(
+        "SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_liveplanstate'",
+        [tenantSchema],
+      );
+      if (liveTable) {
+        const [liveRow] = await q(
+          `SELECT revision::text AS revision, archived_revision::text AS archived_revision
+           FROM ${table(tenantSchema, 'mobileApp_liveplanstate')} WHERE pdf_plan_id=$1 LIMIT 1`,
+          [planId],
+        );
+        liveRevision = liveRow?.revision || '';
+        archivedRevision = liveRow?.archived_revision || '';
+      }
+    }
+    const contentRevision = `${row.drive_file_id}:${row.excel_id}:${appRevision}:${row.excel_date || ''}:${archivedRevision}`;
+    const combinedRevision = `${autoSave ? 1 : 0}:${liveRevision || appRevision}:${contentRevision}`;
+    return {
+      id: row.drive_file_id,
+      projectKey: row.association_key,
+      name: row.name,
+      auto_save: autoSave,
+      revision: combinedRevision,
+      content_revision: contentRevision,
+      source: row.drive_file_id,
+      workbook: row.excel_id,
+      date: row.excel_date || row.imported_at,
+      can_edit: grant.level !== null,
+      edit_level: grant.level,
+      edit_sector_id: grant.sector_id,
+    };
+  }
+
+  async function setAutoSave(user, id, value) {
+    requireValue(typeof value?.auto_save === 'boolean', 'Indique si desea activar o desactivar el auto guardado.', 400);
+    const enabled = value.auto_save;
+    const { tenantSchema, row, owner, planId } = await resolveBaseProject(user, id);
+    const allowed = user.role === 'administrator' || user.primary_administrator || (owner && owner === user.username);
+    requireValue(allowed, 'Solo el propietario o un administrador puede cambiar el auto guardado.', 403);
+    const uid = await userId(user);
+    const nextRevision = crypto.randomUUID();
+    const run = async tx => {
+      const cols = await tx.unsafe(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema=$1 AND table_name='mobileApp_pdfplan' AND column_name='auto_save'",
+        [tenantSchema],
+      );
+      let planIds = [];
+      if (cols.some(col => col.column_name === 'auto_save')) {
+        const updatedPlans = await tx.unsafe(
+          `UPDATE ${table(tenantSchema, 'mobileApp_pdfplan')} SET auto_save=$2 WHERE (cloud_key=$1 OR cloud_origin=$3) AND draft_of_id IS NULL RETURNING id`,
+          [row.association_key, enabled, row.drive_file_id],
+        );
+        planIds = updatedPlans.map(r => r.id).filter(v => v != null);
+      }
+      if (!planIds.length && planId != null) planIds = [planId];
+      if (enabled && planIds.length) {
+        await tx.unsafe(
+          `UPDATE ${table(tenantSchema, 'mobileApp_pdfplan')} SET draft_version='permission_changed' WHERE draft_of_id = ANY($1::bigint[])`,
+          [planIds],
+        );
+      }
+      await tx.unsafe(
+        `UPDATE app_mobile.projects
+         SET manifest=jsonb_set(COALESCE(manifest,'{}'::jsonb), '{auto_save}', to_jsonb($3::boolean), true),
+             revision=$4::uuid, updated_at=now()
+         WHERE company_id=$1::uuid AND project_key=$2 AND deleted_at IS NULL`,
+        [user.company_id, row.association_key, enabled, nextRevision],
+      );
+      const targetPlanId = planIds[0] ?? null;
+      if (targetPlanId != null) {
+        const liveTable = await tx.unsafe(
+          "SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_liveplanstate'",
+          [tenantSchema],
+        );
+        if (liveTable.length) {
+          const livePlanTable = table(tenantSchema, 'mobileApp_liveplanstate');
+          await tx.unsafe(
+            `INSERT INTO ${livePlanTable}(pdf_plan_id, cad_plan_id, revision, archived_revision, editor_id)
+             VALUES($1, NULL, 1, 1, $2)
+             ON CONFLICT (pdf_plan_id) DO UPDATE
+             SET revision = ${livePlanTable}.revision + 1,
+                 archived_revision = ${livePlanTable}.revision + 1,
+                 editor_id = COALESCE(EXCLUDED.editor_id, ${livePlanTable}.editor_id)`,
+            [targetPlanId, uid ?? null],
+          );
+        }
+      }
+    };
+    if (db?.begin) await db.begin(run);
+    else await run({ unsafe: q });
+    return { auto_save: enabled, id: row.drive_file_id, projectKey: row.association_key, revision: nextRevision };
+  }
+
+  return { projects, project, liveState, setAutoSave, permittedFile };
 }

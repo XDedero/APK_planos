@@ -1,8 +1,9 @@
-import base64, hashlib, json, re, threading, time
+import base64, hashlib, json, logging, re, threading, time
 from pathlib import Path
 from uuid import UUID, uuid4
-from django.db.models import Q
-from django.http import JsonResponse, FileResponse
+from django.db import close_old_connections, transaction
+from django.db.models import F, Q
+from django.http import HttpResponse, JsonResponse, FileResponse
 from django.views.decorators.http import require_GET, require_POST
 from django.views.decorators.csrf import csrf_exempt
 from django.urls import reverse
@@ -11,8 +12,12 @@ from mobileApp.authorization import api_permissions
 from .cloud import CloudError
 
 _CLOUD_PROJECTS_TTL = 60.0
+_LIVE_POLL_INTERVAL = 1.2
 _open_project_locks_guard = threading.Lock()
 _open_project_locks = {}
+_live_poll_lock = threading.Lock()
+_live_poll_inflight = set()
+_live_poll_last = {}
 
 
 def _open_project_lock(key):
@@ -502,6 +507,11 @@ def sync_project_repair_state(item, plan=None):
             if owner_username and plan.owner_username in ('', 'remote-owner-unknown') and owner_username != plan.owner_username:
                 plan.owner_username = owner_username
                 plan.save(update_fields=['owner_username'])
+            if 'auto_save' in item and bool(plan.auto_save) != bool(item.get('auto_save')):
+                plan.auto_save = bool(item.get('auto_save'))
+                plan.save(update_fields=['auto_save'])
+                if plan.auto_save:
+                    plan.drafts.filter(draft_dirty=False).delete()
             latest_map = {
                 row.maintenance_key: row.performed_on
                 for row in LatestMaintenance.objects.all()
@@ -615,9 +625,17 @@ def open_project(request,pdf_id):
                     plan.cloud_key=item['projectKey']
                     if hasattr(plan,'cloud_origin'):
                         plan.cloud_origin=item['id']
+                    plan.auto_save = bool(item['auto_save']) if 'auto_save' in item else bool(manifest.get('auto_save', False))
                     plan.owner_username=item.get('owner_username') or manifest.get('owner_username') or 'remote-owner-unknown'
                     plan.save()
                     RemoteReference.objects.update_or_create(pk=plan.cloud_key,defaults={'revision':item['revision'],'metadata':item})
+                    if plan.auto_save:
+                        from mobileApp import live_plans
+                        from mobileApp.models import LivePlanState
+                        live_state, _ = LivePlanState.objects.get_or_create(**live_plans.target(plan))
+                        LivePlanState.objects.filter(pk=live_state.pk).update(
+                            revision=F('revision') + 1, archived_revision=F('revision') + 1, editor=user,
+                        )
                     if previous:
                         from mobileApp.project_views import clear_plan_files
                         clear_plan_files(kind,previous)
@@ -722,18 +740,27 @@ def project_version(request,kind,plan_id):
     saved=SavedProject.objects.filter(**{'pdf_plan_id' if kind=='pdf' else 'cad_plan_id':plan.pk}).first()
     current=saved.saved_at.isoformat() if saved else ''
     result={'stale':bool(request.GET.get('version') and current and request.GET['version']!=current),
-            'remote':False,'latest_version':current,'refresh_url':reverse('refresh_project',args=[kind,plan.pk]),'verified':True}
+            'remote':False,'latest_version':current,'auto_save':bool(plan.auto_save),
+            'refresh_url':reverse('refresh_project',args=[kind,plan.pk]),'verified':True}
     has_pending=PendingOperation.objects.filter(entity=plan.cloud_key).exclude(state__in=['done','conflict']).exists()
     if kind=='pdf' and plan.cloud_origin:
         try:
             item=remote('/projects/'+plan.cloud_origin+'?meta=version',timeout=6)
             cache_project_grant(item, request.user, plan)
+            if 'auto_save' in item and not has_pending and bool(item['auto_save']) != bool(plan.auto_save):
+                plan.auto_save = bool(item['auto_save'])
+                plan.save(update_fields=['auto_save'])
+                if plan.auto_save:
+                    plan.drafts.filter(draft_dirty=False).delete()
+                result['auto_save'] = bool(plan.auto_save)
             if not has_pending:
                 previous=RemoteReference.objects.filter(pk=plan.cloud_key).first()
                 result['remote']=bool(previous and previous.revision not in (item['revision'],item.get('legacy_revision')))
-                result['stale']=result['stale'] or result['remote']
+                result['stale']=result['remote'] if (request.GET.get('live') == '1' and plan.auto_save) else (result['stale'] or result['remote'])
         except CloudError as exc:
             result.update(verified=False,warning=str(exc))
+    elif request.GET.get('live') == '1' and plan.auto_save:
+        result['stale'] = False
     return JsonResponse(result)
 
 @require_POST
@@ -765,3 +792,335 @@ def refresh_project(request,kind,plan_id):
     from mobileApp.authorization import capabilities
     data=pdf_data(plan) if kind=='pdf' else plan_data(plan,detail=True);data['permissions']=capabilities(request.user,plan)
     return JsonResponse({'plan':data,'warning':''})
+
+
+def _apply_remote_live_snapshot(plan, item, manifest, source_bytes, book_bytes, user, live_info=None):
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from django.utils import timezone
+    from mobileApp import live_plans
+    from mobileApp.button_descriptions import imported_details
+    from mobileApp.display_settings import clean_display
+    from mobileApp.maintenance import import_schedule, keep_approved_date
+    from mobileApp.models import (
+        ButtonCategory, LatestMaintenance, LivePlanState, PdfMarker, PdfPlan, PlanWorkbookSheet, WorkbookDocument,
+    )
+    from mobileApp.project_service import MAX_PROJECT_BYTES, validate_pdf_source
+    from mobileApp.sectors import button_sector, clean_sectors
+    from mobileApp.views import validate_excel
+    from .models import RemoteReference
+
+    if not isinstance(manifest, dict) or manifest.get('format') != 'motor-plan-project' or not isinstance(manifest.get('markers'), list):
+        raise ValidationError('El archivo no es un proyecto compatible de esta aplicación.')
+    key = manifest.get('workbook')
+    specs = manifest.get('sheets')
+    book_specs = manifest.get('workbooks') or []
+    book_name = next((row.get('name') for row in book_specs if isinstance(row, dict) and row.get('key') == key), None) or (
+        plan.workbook.name if plan.workbook_id else 'workbook.xlsx'
+    )
+    validated_sheets = None
+    if book_bytes is not None:
+        validated_sheets = validate_excel(SimpleUploadedFile(book_name, book_bytes), max_bytes=MAX_PROJECT_BYTES, fast=True)
+        if not isinstance(specs, list) or not specs or len(specs) != len(validated_sheets):
+            raise ValidationError('Las hojas del proyecto no coinciden con su Excel.')
+        if any(not isinstance(row, dict) or row.get('name') not in validated_sheets for row in specs):
+            raise ValidationError('Una hoja del proyecto no existe.')
+
+    with transaction.atomic():
+        plan = PdfPlan.objects.select_for_update().get(pk=plan.pk)
+        for marker_item in manifest.get('markers', []):
+            identifier, name = marker_item.get('category_id'), marker_item.get('category_name')
+            if identifier and name:
+                try:
+                    parsed = UUID(str(identifier))
+                except (ValueError, TypeError, AttributeError):
+                    continue
+                if isinstance(name, str) and 1 <= len(name) <= 80:
+                    if not ButtonCategory.objects.filter(pk=parsed).exists() and not ButtonCategory.objects.filter(name__iexact=name).exists():
+                        ButtonCategory.objects.create(pk=parsed, name=name)
+
+        document = plan.workbook or plan.listing
+        if book_bytes is not None:
+            mode = manifest.get('workbook_mode') or (document.plan_mode if document else 'imported')
+            if document is not None:
+                WorkbookDocument.objects.filter(pk=document.pk).update(
+                    name=book_name, content=book_bytes, plan_mode=mode,
+                    revision=F('revision') + 1, updated_by=user, updated_at=timezone.now(),
+                )
+                document.refresh_from_db()
+            else:
+                document = WorkbookDocument.objects.create(
+                    name=book_name, content=book_bytes, plan_mode=mode, updated_by=user,
+                )
+            PlanWorkbookSheet.objects.filter(workbook=document).delete()
+            PlanWorkbookSheet.objects.bulk_create([
+                PlanWorkbookSheet(
+                    workbook=document, name=row['name'], is_listing=bool(row.get('is_listing')),
+                    is_primary=bool(row.get('is_primary')), listing_order=int(row.get('listing_order') or 0),
+                    is_protected=bool(row.get('is_protected', row.get('is_primary'))),
+                    origin_uuid=row.get('origin_uuid'), created_by=user,
+                )
+                for row in specs
+            ])
+
+        if source_bytes and len(source_bytes) != plan.size:
+            plan.pages = validate_pdf_source(source_bytes)
+            plan.size = len(source_bytes)
+            plan.source.save('plan.pdf', SimpleUploadedFile('plan.pdf', source_bytes), save=False)
+
+        plan.name = (manifest.get('name') or plan.name)[:255]
+        plan.sectors = clean_sectors(manifest.get('sectors', []), pages=len(plan.pages or []))
+        plan.display_settings = clean_display(manifest.get('display_settings', {}))
+        if 'auto_save' in item:
+            plan.auto_save = bool(item['auto_save'])
+        elif isinstance(manifest.get('auto_save'), bool):
+            plan.auto_save = manifest['auto_save']
+        owner_username = item.get('owner_username') or manifest.get('owner_username') or ''
+        if owner_username:
+            plan.owner_username = owner_username
+        plan.workbook = plan.listing = document
+        plan.save()
+
+        categories = list(ButtonCategory.objects.values_list('id', 'name'))
+        category_ids = {str(identifier): identifier for identifier, _ in categories}
+        category_names = {name.casefold(): identifier for identifier, name in categories}
+
+        marker_entries = []
+        for marker_item in manifest.get('markers', []):
+            sector_id = marker_item.get('sector_id')
+            sector = button_sector(plan.sectors, sector_id, marker_item['page'])
+            details = imported_details(marker_item)
+            schedule = import_schedule(marker_item, user, restore=True)
+            marker_entries.append((marker_item, {
+                'sector_id': sector['id'] if sector else sector_id,
+                **details,
+                **schedule,
+            }))
+
+        latest = LatestMaintenance.objects.in_bulk({entry['maintenance_key'] for _, entry in marker_entries} - {None})
+        for _, entry in marker_entries:
+            approved = latest.get(entry['maintenance_key'])
+            if approved:
+                keep_approved_date(entry, approved.performed_on)
+
+        unmatched = list(plan.markers.order_by('id'))
+        def take_match(marker_item, sched):
+            mkey = sched.get('maintenance_key')
+            if mkey:
+                for idx, row in enumerate(unmatched):
+                    if row.maintenance_key == mkey:
+                        return unmatched.pop(idx)
+            target_tuple = (marker_item['page'], marker_item.get('sheet', '') or '', marker_item.get('label', '') or '')
+            for idx, row in enumerate(unmatched):
+                if (row.page, row.sheet_name or '', row.label or '') == target_tuple:
+                    return unmatched.pop(idx)
+            for idx, row in enumerate(unmatched):
+                if row.page == marker_item['page'] and row.x == marker_item['x'] and row.y == marker_item['y']:
+                    return unmatched.pop(idx)
+            return None
+
+        for marker_item, detail in marker_entries:
+            fields = {
+                'page': marker_item['page'],
+                'x': marker_item['x'],
+                'y': marker_item['y'],
+                'label': marker_item.get('label', ''),
+                'has_area': marker_item.get('has_area', False),
+                'area_radius_x': marker_item.get('area_radius_x'),
+                'area_radius_y': marker_item.get('area_radius_y'),
+                'area_color': marker_item.get('area_color', 'rgba(59, 130, 246, 0.25)'),
+                'workbook': document,
+                'sheet_name': marker_item.get('sheet', ''),
+                'category_id': category_ids.get(str(marker_item.get('category_id') or '')) or category_names.get((marker_item.get('category_name') or '').casefold()),
+                **detail,
+            }
+            existing = take_match(marker_item, detail)
+            if existing is not None:
+                for field_name, field_value in fields.items():
+                    setattr(existing, field_name, field_value)
+                existing.plan = plan
+                existing.save()
+            else:
+                PdfMarker.objects.create(plan=plan, **fields)
+
+        if unmatched:
+            PdfMarker.objects.filter(pk__in=[row.pk for row in unmatched]).delete()
+
+        if plan.auto_save:
+            plan.drafts.filter(draft_dirty=False).delete()
+
+        live_state, _ = LivePlanState.objects.get_or_create(**live_plans.target(plan))
+        LivePlanState.objects.filter(pk=live_state.pk).update(
+            revision=F('revision') + 1, archived_revision=F('revision') + 1, editor=user,
+        )
+        metadata = {**item}
+        if live_info:
+            metadata['live_revision'] = live_info.get('revision', '')
+            metadata['content_revision'] = live_info.get('content_revision', '')
+        RemoteReference.objects.update_or_create(
+            pk=plan.cloud_key,
+            defaults={'revision': item.get('revision', ''), 'metadata': metadata},
+        )
+    return plan
+
+
+def _poll_remote_live_once(plan_id, cloud_id, cloud_key):
+    from tempfile import TemporaryDirectory
+    from zipfile import BadZipFile, ZipFile
+    from mobileApp import live_plans
+    from mobileApp.models import LivePlanState, PdfPlan
+    from .cloud import request as remote
+    from .engine import current_user
+    from .models import PendingOperation, RemoteReference
+
+    if PendingOperation.objects.filter(entity=cloud_key).exclude(state='done').exists():
+        return
+    if LivePlanState.objects.filter(pdf_plan_id=plan_id, revision__gt=F('archived_revision')).exists():
+        return
+    info = remote('/projects/' + cloud_id + '/live', timeout=8)
+    reference = RemoteReference.objects.filter(pk=cloud_key).first()
+    meta = (reference.metadata or {}) if reference else {}
+    if meta.get('live_revision') == info.get('revision'):
+        return
+    plan = PdfPlan.objects.filter(pk=plan_id, draft_of__isnull=True).first()
+    user = current_user()
+    if not plan or not user:
+        return
+    cache_project_grant(info, user, plan)
+    if (meta.get('content_revision') and meta.get('content_revision') == info.get('content_revision')
+            and bool(info.get('auto_save')) != bool(plan.auto_save)):
+        with _open_project_lock(cloud_key), transaction.atomic():
+            if PendingOperation.objects.filter(entity=cloud_key).exclude(state='done').exists():
+                return
+            locked = PdfPlan.objects.select_for_update().filter(pk=plan_id, draft_of__isnull=True).first()
+            if not locked:
+                return
+            locked.auto_save = bool(info.get('auto_save'))
+            locked.save(update_fields=['auto_save'])
+            if locked.auto_save:
+                locked.drafts.filter(draft_dirty=False).delete()
+            live_state, _ = LivePlanState.objects.get_or_create(**live_plans.target(locked))
+            LivePlanState.objects.filter(pk=live_state.pk).update(
+                revision=F('revision') + 1, archived_revision=F('revision') + 1, editor=user,
+            )
+            if reference:
+                updated_meta = {**meta, 'auto_save': locked.auto_save, 'live_revision': info.get('revision', '')}
+                RemoteReference.objects.filter(pk=cloud_key).update(metadata=updated_meta)
+        return
+
+    item = remote('/projects/' + cloud_id, timeout=12)
+    cache_project_grant(item, user, plan)
+    with TemporaryDirectory() as temporary:
+        manifest = None
+        source_bytes = None
+        book_bytes = None
+        if item.get('archive'):
+            archive = Path(temporary) / 'project.planproj'
+            remote('/files/' + item['archive'], output=archive, timeout=20)
+            try:
+                with ZipFile(archive) as package:
+                    manifest = json.loads(package.read('manifest.json'))
+                    source_bytes = package.read(manifest['source'])
+                    specs = manifest.get('workbooks') or []
+                    if specs:
+                        book_bytes = package.read(specs[0]['path'])
+            except (BadZipFile, KeyError, UnicodeError, ValueError):
+                return
+        else:
+            from .sync import download_project_files
+            manifest, source_bytes, book_bytes = download_project_files(item, temporary)
+        sync_project_repair_state(item)
+        with _open_project_lock(cloud_key):
+            if PendingOperation.objects.filter(entity=cloud_key).exclude(state='done').exists():
+                return
+            if LivePlanState.objects.filter(pdf_plan_id=plan_id, revision__gt=F('archived_revision')).exists():
+                return
+            fresh_plan = PdfPlan.objects.filter(pk=plan_id, draft_of__isnull=True).first()
+            if not fresh_plan:
+                return
+            _apply_remote_live_snapshot(fresh_plan, item, manifest, source_bytes, book_bytes, user, live_info=info)
+
+
+def _schedule_remote_live_poll(plan_id, cloud_id, cloud_key):
+    from .engine import active_directory
+
+    now = time.monotonic()
+    directory = str(active_directory) if active_directory else None
+    key = (directory, cloud_key)
+    with _live_poll_lock:
+        if key in _live_poll_inflight or now - _live_poll_last.get(key, 0.0) < _LIVE_POLL_INTERVAL:
+            return
+        _live_poll_inflight.add(key)
+        _live_poll_last[key] = now
+
+    def worker():
+        close_old_connections()
+        try:
+            current_dir = str(active_directory) if active_directory else None
+            if current_dir == directory:
+                _poll_remote_live_once(plan_id, cloud_id, cloud_key)
+        except Exception:
+            logging.getLogger(__name__).debug('Remote live poll failed for %s', cloud_key, exc_info=True)
+        finally:
+            close_old_connections()
+            with _live_poll_lock:
+                _live_poll_inflight.discard(key)
+                _live_poll_last[key] = time.monotonic()
+
+    threading.Thread(target=worker, daemon=True, name='live-plan-poll').start()
+
+
+@require_POST
+@api_permissions()
+def toggle_auto_save(request, kind, plan_id):
+    from mobileApp import live_plans
+    from mobileApp.authorization import can_toggle_auto_save
+    from mobileApp.pdf_views import error_response, json_body
+    from mobileApp.project_views import get_plan
+    from . import hooks
+    from .cloud import request as remote
+    from .models import RemoteReference
+
+    target_plan = get_plan(kind, plan_id)
+    original = target_plan.draft_of if target_plan.draft_of_id else target_plan
+    if not can_toggle_auto_save(request.user, original):
+        return error_response('Solo un administrador o el dueño del plano puede cambiar el auto guardado.', status=403)
+    try:
+        enabled = json_body(request).get('auto_save')
+        if type(enabled) is not bool:
+            raise ValidationError('Indique si desea activar o desactivar el auto guardado.')
+    except ValidationError as exc:
+        return error(exc)
+    cloud_id = getattr(original, 'cloud_origin', '') or original.cloud_key
+    is_remote = kind == 'pdf' and (
+        bool(getattr(original, 'cloud_origin', '')) or RemoteReference.objects.filter(pk=original.cloud_key).exists()
+    )
+    if is_remote:
+        try:
+            remote('/projects/' + cloud_id + '/auto-save', {'auto_save': enabled}, method='POST', timeout=10)
+        except CloudError as exc:
+            return error(exc)
+    hooks.cancel_live_backup(original)
+    response = live_plans.toggle_auto_save(request, kind, plan_id)
+    if response.status_code < 300 and is_remote:
+        reference = RemoteReference.objects.filter(pk=original.cloud_key).first()
+        if reference:
+            meta = dict(reference.metadata or {})
+            meta['auto_save'] = enabled
+            RemoteReference.objects.filter(pk=original.cloud_key).update(metadata=meta)
+        invalidate_cloud_cache()
+    return response
+
+
+@require_GET
+def live_plan_changes(request, kind, plan_id):
+    from mobileApp import live_plans
+    from mobileApp.models import PdfPlan
+    from .models import RemoteReference
+
+    if kind == 'pdf' and request.user.is_authenticated:
+        plan = PdfPlan.objects.only('id', 'cloud_key', 'cloud_origin', 'auto_save', 'draft_of_id').filter(
+            pk=plan_id, draft_of__isnull=True,
+        ).first()
+        if plan and (plan.cloud_origin or RemoteReference.objects.filter(pk=plan.cloud_key).exists()):
+            _schedule_remote_live_poll(plan.pk, plan.cloud_origin or plan.cloud_key, plan.cloud_key)
+    return live_plans.changes(request, kind, plan_id)

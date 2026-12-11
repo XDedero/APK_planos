@@ -259,7 +259,7 @@ async function drive(user:any,path:string,options:RequestInit={}) {
   if(response.status===401) { driveTokens.delete(user.company_id); credentialsCache.delete(user.company_id); }
   return response;
 }
-const {projects,project,permittedFile}=createProjects({q,table,tenant,mirror,requireValue,getPublications:()=>publications,getRepairs:()=>repairs,userId});
+const {projects,project,liveState,setAutoSave,permittedFile}=createProjects({db,q,table,tenant,mirror,requireValue,getPublications:()=>publications,getRepairs:()=>repairs,userId});
 
 async function editGrants(user:any,id:string,req:Request) {
   const item=(await projects(user)).find((candidate:any)=>candidate.id===id||candidate.projectKey===id);
@@ -505,7 +505,7 @@ Deno.serve(async(req:Request)=>{
   try {
     const url = new URL(req.url);
     const pathname=url.pathname.replace(/^.*\/mobile-api(?:-v2)?(?=\/|$)/,'').replace(/\/$/,'')||'/';
-    if(pathname==='/health') return response({status:'ok',protocol:2,features:['inbox','maintenance-reports','account-administration','plan-edit-levels','plan-edit-sectors','maintenance-defects','defect-repairs']});
+    if(pathname==='/health') return response({status:'ok',protocol:2,features:['inbox','maintenance-reports','account-administration','plan-edit-levels','plan-edit-sectors','maintenance-defects','defect-repairs','live-auto-save']});
     if(pathname==='/auth/login'&&req.method==='POST') {
       const data=await body(req);
       requireValue(typeof data.identifier==='string'&&typeof data.password==='string'&&data.password.length<=256,'Ingresa usuario y contraseña.');
@@ -601,6 +601,10 @@ Deno.serve(async(req:Request)=>{
     if(edit&&['GET','POST'].includes(req.method)) return response(await editGrants(user,edit[1],req));
     const metadata=/^\/projects\/([A-Za-z0-9_-]+)\/metadata$/.exec(pathname);
     if(metadata&&req.method==='GET')return response(await projectMetadata(user,metadata[1]));
+    const live=/^\/projects\/([A-Za-z0-9_-]+)\/live$/.exec(pathname);
+    if(live&&req.method==='GET')return response(await liveState(user,live[1]));
+    const autoSaveRoute=/^\/projects\/([A-Za-z0-9_-]+)\/auto-save$/.exec(pathname);
+    if(autoSaveRoute&&req.method==='POST')return response(await setAutoSave(user,autoSaveRoute[1],await body(req)));
     if(/^\/projects\/[A-Za-z0-9_-]+$/.test(pathname)&&req.method==='GET') return response(await project(user,pathname.split('/')[2],{versionOnly:url.searchParams.get('meta')==='version'}));
     if(/^\/projects\/[A-Za-z0-9_-]+$/.test(pathname)&&req.method==='DELETE') return response(await publications.remove(user,pathname.split('/')[2],await body(req)));
     if(pathname.startsWith('/files/')&&req.method==='GET') {

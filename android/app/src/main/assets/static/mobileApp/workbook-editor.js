@@ -414,6 +414,7 @@
             if (!force && (this.hasUnsavedChanges || this.pieceUnpublished)) return false;
             this.visible = false;
             this.epoch += 1;
+            clearTimeout(this.autoSaveTimer);
             this.selectionRevision += 1;
             this.cancelCellEditor();
             this.overlay.hidden = true;
@@ -996,8 +997,19 @@
             const key = this.cellKey(sheet, row, col);
             const original = this.offlineDraft.get(key)?.value ?? this.tiles.get(this.tileInfo(row, col, sheet).key)?.get(`${row}:${col}`)?.value ?? null;
             if (Object.is(original, value)) this.pending.delete(key);
-            else this.pending.set(key, { sheet, row, col, value });
+            else this.pending.set(key, { sheet, row, col, value, previous: original });
             if (this.pieceEdit) this.pieceUnpublished = true;
+            clearTimeout(this.autoSaveTimer);
+            const liveAutoSave = window.projectWorkspace?.active?.plan?.auto_save === true && !this.metadata?.is_draft;
+            if (!this.pieceEdit && this.context !== 'piece-import' && liveAutoSave) {
+                const epoch = this.epoch;
+                const flush = () => {
+                    if (!this.visible || epoch !== this.epoch || !this.pending.size || this.staleRevision) return;
+                    if (this.busy || this.activeEdit || this.formulaDirty) this.autoSaveTimer = setTimeout(flush, 180);
+                    else this.save();
+                };
+                this.autoSaveTimer = setTimeout(flush, 120);
+            }
             this.updatePending();
         }
 
@@ -1059,7 +1071,9 @@
                 }
                 const plan = window.projectWorkspace?.active?.plan;
                 const savedForPlan = this.metadata.id === plan?.workbook?.id || this.context === 'button-source';
-                this.setStatus(savedForPlan ? 'Cambios de Excel guardados. Usa «Guardar plano» para almacenarlos en la nube.' : 'Cambios de Excel guardados.', 'success');
+                this.setStatus(savedForPlan && !plan?.auto_save
+                    ? 'Cambios de Excel guardados. Usa «Guardar plano» para almacenarlos en la nube.'
+                    : 'Cambios de Excel guardados.', 'success');
                 this.updateCanvasSize();
                 if(result.offline_pending) this.setStatus('Cambios guardados en este dispositivo. Pendientes de sincronizar con el servidor.', 'success');
                 this.updateSelectionInputs();
@@ -1133,6 +1147,13 @@
             this.formula.readOnly = true;
             if (this.activeEdit) this.activeEdit.input.readOnly = true;
             this.updatePending();
+        }
+
+        refreshLive(plan) {
+            if (!this.visible || this.busy || this.hasUnsavedChanges || this.activeEdit || this.formulaDirty || this.pieceEdit || this.context === 'piece-import') return;
+            const books = [plan.workbook, plan.listing, ...(plan.markers || plan.motors || []).map(button => button.workbook || button.excel)];
+            const book = books.find(item => item?.id === this.metadata?.id);
+            if (book && book.revision !== this.metadata.revision) this.reload();
         }
 
         async reload() {

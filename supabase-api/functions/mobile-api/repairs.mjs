@@ -37,6 +37,20 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
     return new Set(rows.map(row => row.column_name));
   }
 
+  const autoSaveColumns = new Set();
+
+  async function hasPlanAutoSave(user, tx) {
+    const schema = tenant(user);
+    if (autoSaveColumns.has(schema)) return true;
+    const rows = await query(tx, `SELECT column_name FROM information_schema.columns
+      WHERE table_schema=$1 AND table_name='mobileApp_pdfplan' AND column_name='auto_save'`, [schema]);
+    if (rows.some(r => r.column_name === 'auto_save')) {
+      autoSaveColumns.add(schema);
+      return true;
+    }
+    return false;
+  }
+
   function nextDate(isoDate, interval, unit) {
     const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate || '');
     if (!match || !Number.isInteger(interval) || interval < 1) return null;
@@ -155,6 +169,8 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
     const cols = await markerColumns(user, tx);
     const hasSector = cols.has('sector_id');
     const hasDefects = cols.has('maintenance_defects');
+    const hasAutoSave = await hasPlanAutoSave(user, tx);
+    const autoSave = Boolean(m.auto_save);
     const tablesReady = await hasTables(user, tx);
 
     const [existingPlan] = await tx.unsafe(`SELECT id, cloud_key FROM ${model(user, 'pdfplan')}
@@ -178,23 +194,44 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
     const workbookVersion = `${files.workbook.id}:${revision}`;
     let planId;
     if (existingPlan) {
-      await tx.unsafe(`UPDATE ${model(user, 'pdfplan')}
-        SET cloud_key=$2, cloud_origin=$3, cloud_workbook_version=$4, name=$5, owner_username=$6, size=$7,
-            pages=$8::jsonb, sectors=$9::jsonb, display_settings=$10::jsonb, cloud_snapshot=NULL
-        WHERE id=$1`,
-        [existingPlan.id, op.entity, files.source.id, workbookVersion, op.payload.name, op.payload.owner_username || '',
-         op.payload.files.source.size, db.json(op.payload.pages), db.json(m.sectors || []), db.json(m.display_settings || {})]);
+      if (hasAutoSave) {
+        await tx.unsafe(`UPDATE ${model(user, 'pdfplan')}
+          SET cloud_key=$2, cloud_origin=$3, cloud_workbook_version=$4, name=$5, owner_username=$6, size=$7,
+              pages=$8::jsonb, sectors=$9::jsonb, display_settings=$10::jsonb, auto_save=$11, cloud_snapshot=NULL
+          WHERE id=$1`,
+          [existingPlan.id, op.entity, files.source.id, workbookVersion, op.payload.name, op.payload.owner_username || '',
+           op.payload.files.source.size, db.json(op.payload.pages), db.json(m.sectors || []), db.json(m.display_settings || {}), autoSave]);
+      } else {
+        await tx.unsafe(`UPDATE ${model(user, 'pdfplan')}
+          SET cloud_key=$2, cloud_origin=$3, cloud_workbook_version=$4, name=$5, owner_username=$6, size=$7,
+              pages=$8::jsonb, sectors=$9::jsonb, display_settings=$10::jsonb, cloud_snapshot=NULL
+          WHERE id=$1`,
+          [existingPlan.id, op.entity, files.source.id, workbookVersion, op.payload.name, op.payload.owner_username || '',
+           op.payload.files.source.size, db.json(op.payload.pages), db.json(m.sectors || []), db.json(m.display_settings || {})]);
+      }
       planId = existingPlan.id;
     } else {
-      const [inserted] = await tx.unsafe(`INSERT INTO ${model(user, 'pdfplan')}
-        (name, source, size, imported_at, pages, imported_by_id, listing_id, workbook_id, cloud_snapshot,
-         cloud_key, cloud_origin, cloud_workbook_version, owner_username, cloud_base_state, display_settings, sectors,
-         draft_dirty, draft_markers, draft_of_id, draft_user_id, draft_version)
-        VALUES ($1, '', $2, now(), $3::jsonb, $4, NULL, NULL, NULL, $5, $6, $7, $8, NULL, $9::jsonb, $10::jsonb,
-                false, '{}'::jsonb, NULL, NULL, '') RETURNING id`,
-        [op.payload.name, op.payload.files.source.size, db.json(op.payload.pages), ownerUid, op.entity, files.source.id,
-         workbookVersion, op.payload.owner_username || '', db.json(m.display_settings || {}), db.json(m.sectors || [])]);
-      planId = inserted.id;
+      if (hasAutoSave) {
+        const [inserted] = await tx.unsafe(`INSERT INTO ${model(user, 'pdfplan')}
+          (name, source, size, imported_at, pages, imported_by_id, listing_id, workbook_id, cloud_snapshot,
+           cloud_key, cloud_origin, cloud_workbook_version, owner_username, cloud_base_state, display_settings, sectors, auto_save,
+           draft_dirty, draft_markers, draft_of_id, draft_user_id, draft_version)
+          VALUES ($1, '', $2, now(), $3::jsonb, $4, NULL, NULL, NULL, $5, $6, $7, $8, NULL, $9::jsonb, $10::jsonb, $11,
+                  false, '{}'::jsonb, NULL, NULL, '') RETURNING id`,
+          [op.payload.name, op.payload.files.source.size, db.json(op.payload.pages), ownerUid, op.entity, files.source.id,
+           workbookVersion, op.payload.owner_username || '', db.json(m.display_settings || {}), db.json(m.sectors || []), autoSave]);
+        planId = inserted.id;
+      } else {
+        const [inserted] = await tx.unsafe(`INSERT INTO ${model(user, 'pdfplan')}
+          (name, source, size, imported_at, pages, imported_by_id, listing_id, workbook_id, cloud_snapshot,
+           cloud_key, cloud_origin, cloud_workbook_version, owner_username, cloud_base_state, display_settings, sectors,
+           draft_dirty, draft_markers, draft_of_id, draft_user_id, draft_version)
+          VALUES ($1, '', $2, now(), $3::jsonb, $4, NULL, NULL, NULL, $5, $6, $7, $8, NULL, $9::jsonb, $10::jsonb,
+                  false, '{}'::jsonb, NULL, NULL, '') RETURNING id`,
+          [op.payload.name, op.payload.files.source.size, db.json(op.payload.pages), ownerUid, op.entity, files.source.id,
+           workbookVersion, op.payload.owner_username || '', db.json(m.display_settings || {}), db.json(m.sectors || [])]);
+        planId = inserted.id;
+      }
     }
 
     const resolvedIds = tablesReady
@@ -304,6 +341,17 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
 
     if (tablesReady && defectChanges.length) {
       await notifyDefects(user, tx, defectChanges);
+    }
+
+    if (planId != null && await hasTable(user, 'mobileApp_liveplanstate', tx)) {
+      const livePlanTable = model(user, 'liveplanstate');
+      await tx.unsafe(`INSERT INTO ${livePlanTable}(pdf_plan_id, cad_plan_id, revision, archived_revision, editor_id)
+        VALUES ($1, NULL, 1, 1, $2)
+        ON CONFLICT (pdf_plan_id) DO UPDATE
+        SET revision=${livePlanTable}.revision + 1,
+            archived_revision=${livePlanTable}.revision + 1,
+            editor_id=COALESCE(EXCLUDED.editor_id, ${livePlanTable}.editor_id)`,
+        [planId, ownerUid]);
     }
   }
 

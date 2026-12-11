@@ -1,10 +1,66 @@
-import json, re
+import json, logging, re, threading
 from time import monotonic
-from django.db import transaction
+from django.db import close_old_connections, transaction
 from django.db.models.signals import post_save
 
+_live_timers_lock = threading.Lock()
+_live_timers = {}
+
+
+def _live_timer_key(state_id):
+    from .engine import active_directory
+    return (str(active_directory) if active_directory else None, state_id)
+
+
+def android_queue_backup(state_id):
+    from mobileApp import live_plans
+    from .engine import active_directory
+
+    directory_key, _ = key = _live_timer_key(state_id)
+
+    def run():
+        with _live_timers_lock:
+            if _live_timers.get(key) is not timer:
+                return
+            _live_timers.pop(key, None)
+        current_dir = str(active_directory) if active_directory else None
+        if current_dir != directory_key:
+            return
+        close_old_connections()
+        try:
+            live_plans.backup(state_id)
+        except Exception:
+            logging.getLogger(__name__).exception('Pending Android live backup %s', state_id)
+        finally:
+            close_old_connections()
+
+    timer = threading.Timer(1.2, run)
+    timer.daemon = True
+    with _live_timers_lock:
+        previous = _live_timers.pop(key, None)
+        if previous is not None:
+            previous.cancel()
+        _live_timers[key] = timer
+    timer.start()
+
+
+def cancel_live_backup(plan):
+    from mobileApp import live_plans
+    from mobileApp.models import LivePlanState
+
+    state_id = LivePlanState.objects.filter(**live_plans.target(plan)).values_list('pk', flat=True).first()
+    if state_id is None:
+        return
+    key = _live_timer_key(state_id)
+    with _live_timers_lock:
+        previous = _live_timers.pop(key, None)
+        if previous is not None:
+            previous.cancel()
+
+
 def install():
-    from mobileApp import terminal_monitor, piece_service, company_brand, tenant_runtime, maintenance_assignments
+    from mobileApp import terminal_monitor, piece_service, company_brand, tenant_runtime, maintenance_assignments, live_plans
+    live_plans.queue_backup = android_queue_backup
     def interface_identity(request):
         from .engine import principal
         if not request.user.is_authenticated:
@@ -236,13 +292,26 @@ def saved_project(sender, instance, **kwargs):
         from mobileApp.authorization import plan_edit_grant
         _, sector_id = plan_edit_grant(instance.saved_by, plan)
     # Immutable content reference and operation UUID survive process death.
-    PendingOperation.objects.create(entity=key,kind='project',payload={
-        'saved_id':instance.pk,'content':instance.__dict__['content'],'saved_at':instance.saved_at.isoformat(),
-        'kind':'pdf' if instance.pdf_plan_id else 'dxf','plan_id':plan.pk,'name':plan.name,
+    payload = {
+        'saved_id': instance.pk, 'content': instance.__dict__['content'], 'saved_at': instance.saved_at.isoformat(),
+        'kind': 'pdf' if instance.pdf_plan_id else 'dxf', 'plan_id': plan.pk, 'name': plan.name,
         **({'edit_sector_id': sector_id} if sector_id else {}),
-        'base_revision':reference.revision if reference else '',
-        'company_id':principal['user']['company_id'],'principal_id':principal['user']['principal_id']})
-    sender.objects.filter(pk=instance.pk).update(cloud_status='pending',cloud_stage='local',cloud_progress=0,cloud_error='')
+        'base_revision': reference.revision if reference else '',
+        'company_id': principal['user']['company_id'], 'principal_id': principal['user']['principal_id'],
+    }
+    if getattr(plan, 'auto_save', False):
+        queued = PendingOperation.objects.filter(
+            entity=key, kind='project', state='pending', attempts=0,
+        ).order_by('-created_at').first()
+        if queued is not None:
+            queued.payload = payload
+            queued.error = ''
+            queued.save(update_fields=['payload', 'error'])
+        else:
+            PendingOperation.objects.create(entity=key, kind='project', payload=payload)
+    else:
+        PendingOperation.objects.create(entity=key, kind='project', payload=payload)
+    sender.objects.filter(pk=instance.pk).update(cloud_status='pending', cloud_stage='local', cloud_progress=0, cloud_error='')
     from .publication import schedule
     transaction.on_commit(schedule)
 

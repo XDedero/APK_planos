@@ -36,6 +36,10 @@
 .plan-primary-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex-basis: 100%; padding: 10px; margin-bottom: 3px; border: 1px solid var(--company-border, #dbe4ef); border-radius: 12px; background: var(--company-surface, #f8fafc); }
 .plan-primary-actions .btn { font-size: .8rem; }
 .plan-primary-actions > .btn-outline-danger { margin-left: auto; }
+.plan-autosave-toggle { display: inline-flex; align-items: center; gap: 6px; padding-left: 2.4em; margin-right: 4px; font-size: .78rem; font-weight: 600; color: var(--company-ink, #17324d); cursor: pointer; user-select: none; }
+.plan-autosave-toggle[hidden] { display: none !important; }
+.plan-autosave-toggle .form-check-input { margin-top: 0; cursor: pointer; }
+#fullscreenAutoSave[aria-pressed="true"] { background: #dcfce7; color: #166534; font-weight: 600; }
 .plan-save-badge { font-size: .7rem; color: #15803d; }
 .plan-save-badge.has-changes { color: #92400e; }
 .marker-selection-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }

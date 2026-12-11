@@ -42,15 +42,36 @@
         current.focus?.focus(); current.resolve(value);
     }
     async function beforeOpen(plan) {
-        if(window.relOffline?.offline) return plan;
-        if (!plan.version_url) return plan;
+        if (window.relOffline?.offline) return plan;
+        if (!plan?.version_url) return plan;
         const user = appState.user?.id;
         const current = plan.project_version || '';
         const cached = remembered(plan) || '';
         const known = current || cached;
-        const url = new URL(plan.version_url, location.href); url.searchParams.set('version', known);
+        const url = new URL(plan.version_url, location.href);
+        url.searchParams.set('version', known);
+        if (plan.auto_save) url.searchParams.set('live', '1');
         const result = await request(url);
         if (appState.user?.id !== user) return null;
+        const autoSave = result.auto_save === true || (plan.auto_save === true && result.auto_save !== false);
+        if (autoSave) {
+            if (pending) finish(null);
+            if (!result.stale && result.auto_save === Boolean(plan.auto_save)) {
+                remember(plan);
+                return plan;
+            }
+            try {
+                const target = result.remote ? result.refresh_url : (plan.published_detail_url || plan.detail_url);
+                const data = await request(target, Boolean(result.remote));
+                if (appState.user?.id !== user) return null;
+                const fresh = data.plan || data;
+                remember(fresh);
+                return fresh;
+            } catch (_) {
+                remember(plan);
+                return plan;
+            }
+        }
         const staleKey = key(plan) + '.stale';
         const staleClearedByNewVersion = Boolean(current && cached && current !== cached && current === result.latest_version);
         if (!result.remote && current && result.latest_version && current === result.latest_version) {

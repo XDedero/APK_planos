@@ -191,7 +191,7 @@ def working_copy(original, user):
     original = type(original).objects.select_for_update().get(pk=original.pk)
     if not can_edit_plan(user, original):
         raise PermissionError('El permiso de edición de este plano ya no está disponible.')
-    excluded = {'id', 'cloud_key', 'cloud_snapshot', 'imported_at', 'workbook', 'listing',
+    excluded = {'id', 'auto_save', 'cloud_key', 'cloud_snapshot', 'imported_at', 'workbook', 'listing',
                 'draft_of', 'draft_user', 'draft_version', 'draft_markers', 'draft_dirty'}
     values = {f.attname: deepcopy(getattr(original, f.attname)) for f in original._meta.concrete_fields
               if f.name not in excluded}

@@ -436,10 +436,24 @@
         } catch (error) { showError(error.message); }
         finally { setBusy(false); }
     }
+    function refreshLive() {
+        if (!appState.currentPlan) return;
+        if (appState.selectedMotorId && !appState.currentPlan.motors.some(motor => motor.id === appState.selectedMotorId)) {
+            appState.selectedMotorId = null;
+        }
+        for (const pin of viewer.pins.values()) pin.group.remove();
+        viewer.pins.clear();
+        for (const motor of appState.currentPlan.motors) viewer.addMotor(motor);
+        viewer.select(appState.selectedMotorId);
+        viewer.update();
+        updatePlanCardUI();
+        updateActions();
+        updateMotorCard();
+    }
     function activateProject() {
         if (appState.currentPlan && viewImportAutoCAD.classList.contains('active')) {
             window.projectWorkspace?.activate({ kind: 'dxf', plan: appState.currentPlan, viewport: viewer.container,
-                viewer, setMode, moveButton: moveMotor, refresh: updateMotorCard, isBusy: () => busy });
+                viewer, setMode, moveButton: moveMotor, refresh: refreshLive, isBusy: () => busy });
             updateMotorCard();
         }
     }
@@ -453,6 +467,7 @@
             const data = await request(plan.update_url, null, { name });
             plan.name = data.name;
             updatePlanCardUI();
+            window.projectWorkspace?.dirty();
         } catch (error) { showError(error.message); }
         finally { setBusy(false); }
     });
@@ -507,6 +522,15 @@
     }
 
     window.planWorkflow = { close, listSaved, restore, permissionsChanged, activate: activateProject,
+        swapPlan(nextPlan) {
+            if (!nextPlan) return;
+            appState.currentPlan = nextPlan;
+            if (!nextPlan.motors.some(motor => motor.id === appState.selectedMotorId)) appState.selectedMotorId = null;
+            setMode('explore');
+            refreshLive();
+            activateProject();
+            remember(nextPlan.id);
+        },
         get currentPlan() { return appState.currentPlan; },
         select: selectMotor,
         deselect: deselectMotor,

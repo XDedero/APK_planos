@@ -95,6 +95,7 @@ def export_project(kind, plan, *, source=None):
                        for item in plan.motors.select_related('category')]
     manifest = {
         'format': 'motor-plan-project', 'version': 3, 'kind': kind, 'name': plan.name,
+        'auto_save': bool(plan.auto_save),
         'display_settings': clean_display(plan.display_settings),
         'sectors': plan.sectors,
         'owner_username': plan_owner_username(plan),
@@ -215,6 +216,8 @@ def create_offline_pdf(upload, user, draft_json, files):
 
 def import_shared_project(plan, source, markers, books, manifest, user, *, restore_maintenance=False):
     from .sectors import button_sector, clean_sectors
+    if restore_maintenance and isinstance(manifest.get('auto_save'), bool):
+        plan.auto_save = manifest['auto_save']
     plan.sectors = clean_sectors(manifest.get('sectors', []), pages=len(plan.pages))
     from .button_descriptions import imported_details
     from .display_settings import clean_display

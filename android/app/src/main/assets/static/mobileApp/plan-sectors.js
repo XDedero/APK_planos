@@ -59,6 +59,7 @@
     legend.className='plan-sector-legend';legend.hidden=true;
     legend.setAttribute('aria-label','Leyenda de sectores');
     let current=null,layer=null,selecting=false,editing=null,gesture=null,vertexTap=null,saving=false,paint=false,memberSector=null,configTarget=null;
+    const isLiveAutoSave=()=>Boolean(editing?.context?.plan?.auto_save && !editing?.context?.plan?.is_draft);
     const canAdd=()=>Boolean(current?.plan.permissions?.can_create_sectors ?? current?.plan.permissions?.can_assign);
     const editable=()=>Boolean(current?.plan.permissions?.can_edit_sectors);
     const selectable=()=>selecting && editable() && !editing && !saving && !current.isBusy?.() &&
@@ -283,10 +284,12 @@
     }
     async function openList() {
         if(!current||editing||!(await window.workbookEditor.requestClose())) return;
-        const context=current;memberSector=null;status(list,'Cargando sectores…');
+        const context=current;memberSector=null;status(list,'');
         byId('planSectorRows').replaceChildren();byId('planSectorMembers').hidden=true;
         byId('planSectorRows').hidden=false;byId('btnSectorBack').hidden=true;
         byId('btnCreatePlanSector').hidden=!canAdd();list.modal.show();
+        if (Array.isArray(context.plan.sectors)) {renderList();return;}
+        status(list,'Cargando sectores…');
         try {if(await request(context)) {renderList();status(list,'');}}
         catch(error) {if(valid(context)) status(list,error.message);}
     }
@@ -327,19 +330,26 @@
         }
         return SectorGeometry.containsPoint(sector,planPoint(position))?'':`Coloca el botón dentro del sector «${sector.name}».`;
     }
-    async function showMembers(sector) {
-        // Selecting a button from the list opens its page in the viewer.
+    function showMembers(sector) {
+        // Selecting a button or action opens its page in the viewer.
         const context=current;
-        if(context.kind==='pdf' && context.viewer.pageNumber!==sector.page) await context.viewer.setPage(sector.page);
         if(!valid(context)) return;
         memberSector=sector;
+        const onSectorPage = action => async () => {
+            try {
+                if (context.kind === 'pdf' && context.viewer.pageNumber !== sector.page) {
+                    await context.viewer.setPage(sector.page);
+                }
+                if (valid(context) && memberSector === sector && list.node.classList.contains('show')) await action();
+            } catch (error) { if (valid(context)) status(list,error.message); }
+        };
         byId('planSectorRows').hidden=true;byId('btnSectorBack').hidden=false;
         const body=byId('planSectorMembers');body.hidden=false;body.replaceChildren();
         const title=document.createElement('h3');title.className='h6 text-break';title.textContent=sector.name;body.append(title);
         if(editable()) {
             const actions=document.createElement('div');actions.className='d-flex gap-2 mb-3';
-            const edit=document.createElement('button');edit.type='button';edit.className='btn btn-outline-primary btn-sm';edit.textContent='Editar sector';edit.onclick=()=>configure(sector);
-            const copy=document.createElement('button');copy.type='button';copy.id='btnCopyPlanSector';copy.className='btn btn-outline-primary btn-sm';copy.textContent='Copiar sector';copy.onclick=()=>copySector(sector);
+            const edit=document.createElement('button');edit.type='button';edit.className='btn btn-outline-primary btn-sm';edit.textContent='Editar sector';edit.onclick=onSectorPage(()=>configure(sector));
+            const copy=document.createElement('button');copy.type='button';copy.id='btnCopyPlanSector';copy.className='btn btn-outline-primary btn-sm';copy.textContent='Copiar sector';copy.onclick=onSectorPage(()=>copySector(sector));
             const remove=document.createElement('button');remove.type='button';remove.className='btn btn-outline-danger btn-sm';remove.textContent='Eliminar sector';
             remove.onclick=async()=>{
                 if(saving || !confirm(`¿Eliminar el sector «${sector.name}»? Sus botones se conservarán.`)) return;
@@ -361,10 +371,10 @@
             count++;
             const row=document.createElement('button');row.type='button';row.className='btn btn-outline-secondary text-start';
             row.textContent=[button.label||button.name||`Botón ${index+1}`,button.category_name,button.sheet_name||button.source_sheet||'Sin hoja'].filter(Boolean).join(' · ');
-            row.onclick=async()=>{await hide(list);if(!valid(context))return;
+            row.onclick=onSectorPage(async()=>{await hide(list);if(!valid(context))return;
                 if(context.kind==='pdf') window.pdfWorkflow.select(button.id,false);
                 else window.planWorkflow.select(button.id,true);
-            };rows.append(row);
+            });rows.append(row);
         }
         const total=document.createElement('p');total.className='small text-muted';total.textContent=`${count} ${count===1?'botón pertenece':'botones pertenecen'} a este sector.`;title.after(total);
         if(!count) rows.textContent='Este sector no tiene botones.';
@@ -381,7 +391,12 @@
         draft.x=Math.max(0,Math.min(dims.width,sector.x+30));
         draft.y=Math.max(0,Math.min(dims.height,sector.y+30));
         beginEditing(draft,null,{transform:true});
-        byId('sectorDrawingHint').textContent='Copia del sector: arrástrala hasta su nueva ubicación. Conserva el nombre, color y leyenda del original. Guardar sector confirma la copia; Cancelar la descarta.';
+        if (isLiveAutoSave()) {
+            await saveSector(false);
+            byId('sectorDrawingHint').textContent='Copia del sector: arrástrala hasta su nueva ubicación. Conserva el nombre, color y leyenda del original.';
+        } else {
+            byId('sectorDrawingHint').textContent='Copia del sector: arrástrala hasta su nueva ubicación. Conserva el nombre, color y leyenda del original. Guardar sector confirma la copia; Cancelar la descarta.';
+        }
         byId('btnSectorSave').focus();
     }
     async function configure(sector=null) {
@@ -416,11 +431,12 @@
         if(shape==='rectangle' && !previous) draft.height=draft.width*.6;
         Object.assign(draft,{shape,name,color});
         beginEditing(draft,previous);
+        if (isLiveAutoSave() && !editing.vertices && (shape !== 'brush' || draft.strokes?.length)) await saveSector(false);
     };
     byId('btnCreatePlanSector').onclick=()=>configure();
     byId('btnSectorBack').onclick=()=>{memberSector=null;byId('planSectorMembers').hidden=true;byId('planSectorRows').hidden=false;byId('btnSectorBack').hidden=true;renderList();status(list,'');};
     byId('btnSectorCancel').onclick=()=>{if(!saving)stopEditing();};
-    byId('btnSectorSave').onclick=async()=>{
+    async function saveSector(finish = true) {
         const draft=editing;if(!draft||saving||gesture) return;
         if(!(draft.previous?editable():canAdd())||!valid(draft.context)) return;
         if(draft.draft.shape==='brush'&&!draft.draft.strokes?.length) {byId('sectorDrawingHint').textContent='Dibuja al menos un trazo antes de guardar.';return;}
@@ -429,20 +445,24 @@
         saving=true;dock.querySelectorAll('button,input,select').forEach(node=>{node.disabled=true;});
         try {
             if(await request(draft.context,{action:'save',sector,previous:draft.previous})) {
-                window.projectWorkspace.dirty();stopEditing();
+                window.projectWorkspace.dirty();
+                if (finish) stopEditing();
+                else if (editing === draft) draft.previous = clone(sector);
             }
         }catch(error){byId('sectorDrawingHint').textContent=error.message;}
         finally{saving=false;dock.querySelectorAll('button,input,select').forEach(node=>{node.disabled=false;});draw();}
     };
+    byId('btnSectorSave').onclick=()=>saveSector();
+    byId('sectorEditColor').onchange=()=>{if(isLiveAutoSave()) saveSector(false);};
     byId('btnSectorPaint').onclick=()=>{paint=true;syncFields();draw();};
     byId('btnSectorTransform').onclick=()=>{paint=false;syncFields();draw();};
-    byId('btnSectorUndo').onclick=()=>{editing?.draft.strokes?.pop();draw();};
+    byId('btnSectorUndo').onclick=()=>{editing?.draft.strokes?.pop();draw();if(isLiveAutoSave()&&editing?.draft.strokes?.length)saveSector(false);};
     byId('btnSectorUndoPoint').onclick=()=>{editing?.vertices?.pop();syncFields();draw();};
     byId('sectorEditShape').onchange=()=>{
         if(!editing||saving||editing.draft.shape==='brush') return;
         editing.draft.shape=byId('sectorEditShape').value;
         if(['circle','square'].includes(editing.draft.shape)) editing.draft.height=editing.draft.width;
-        syncFields();draw();
+        syncFields();draw();if(isLiveAutoSave()) saveSector(false);
     };
     byId('sectorEditColor').oninput = event => {
         if(!editing||saving) return;
@@ -514,14 +534,17 @@
             const p=point(event),d=dimensions();
             if(!p||!d||p.x<0||p.x>d.width||p.y<0||p.y>d.height) return;
             points.push([p.x,p.y]);syncFields();draw();
+            if (isLiveAutoSave() && tracedPolygon()) saveSector(false);
             return;
         }
         if(!gesture||event.pointerId!==gesture.id) return;
         event.preventDefault();event.stopImmediatePropagation();
+        const moved = JSON.stringify(editing.draft) !== JSON.stringify(gesture.before);
         if(event.type==='pointercancel') editing.draft=gesture.before;
         gesture=null;
         if(current.viewport.hasPointerCapture(event.pointerId))current.viewport.releasePointerCapture(event.pointerId);
         draw();syncFields();
+        if (isLiveAutoSave() && moved && event.type === 'pointerup') saveSector(false);
     }
     const bound=new WeakSet();
     function render(context) {
@@ -556,6 +579,15 @@
             context.viewport.addEventListener('plan-view-changed',()=>{if(current?.viewport===context.viewport)draw();});
         }
         if(editing && dimensions()?.page!==editing.draft.page) stopEditing();
+        if(list.node.classList.contains('show')) {
+            if(memberSector) {
+                const refreshed=context.plan.sectors?.find(row=>row.id===memberSector.id);
+                if(refreshed) showMembers(refreshed);
+                else byId('btnSectorBack').click();
+            } else {
+                renderList();
+            }
+        }
         draw();
     }
     for(const prefix of ['Pdf','Cad']) {

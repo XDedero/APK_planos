@@ -1,7 +1,7 @@
 import base64, hashlib, json, logging, re, threading, time
 from pathlib import Path
 from uuid import UUID, uuid4
-from django.db import close_old_connections, transaction
+from django.db import connections, transaction
 from django.db.models import F, Q
 from django.http import HttpResponse, JsonResponse, FileResponse
 from django.views.decorators.http import require_GET, require_POST
@@ -120,7 +120,9 @@ def auth_login(request):
 def auth_logout(request):
     from . import engine,cloud
     from .models import PendingOperation
-    if PendingOperation.objects.publishable().exclude(kind='inbox_dismiss').filter(state__in=['pending','uploading','conflict']).exists():
+    from mobileApp.models import LivePlanState
+    if (PendingOperation.objects.publishable().exclude(kind='inbox_dismiss').filter(state__in=['pending','uploading','conflict']).exists()
+            or LivePlanState.objects.filter(revision__gt=F('archived_revision')).exists()):
         return JsonResponse({'error':'Hay cambios pendientes. Sincroniza antes de cerrar sesión.'},status=409)
     try:
         if engine.principal:
@@ -378,13 +380,13 @@ def copies(request):
 
 @require_POST
 def clear_copy(request,kind,plan_id):
-    from .models import PendingOperation
     from mobileApp.project_views import get_plan
-    plan=get_plan(kind,plan_id)
-    if PendingOperation.objects.filter(entity=plan.cloud_key).exclude(state='done').exists():
-        return JsonResponse({'error':'Esta copia tiene cambios pendientes. Sincronízala antes de retirarla.'},status=409)
-    plan._keep_cloud=True
-    plan.delete()
+    with transaction.atomic():
+        plan=get_plan(kind,plan_id)
+        if _has_unsynced_project_changes(plan.draft_of or plan):
+            return JsonResponse({'error':'Esta copia tiene cambios pendientes. Sincronízala antes de retirarla.'},status=409)
+        plan._keep_cloud=True
+        plan.delete()
     return JsonResponse({'deleted':True,'local_only':True})
 
 @require_POST
@@ -457,7 +459,8 @@ def sync_project_repair_state(item, plan=None):
         resolved_ids = item.get('resolved_defects') or []
         if resolved_ids:
             ResolvedDefect.objects.bulk_create([ResolvedDefect(pk=pk) for pk in resolved_ids], ignore_conflicts=True)
-        has_pending = PendingOperation.objects.filter(entity=item['projectKey']).exclude(state='done').exists()
+        has_pending = (_has_unsynced_project_changes(plan) if plan is not None
+                       else PendingOperation.objects.filter(entity=item['projectKey']).exclude(state='done').exists())
         if 'active_repairs' in item and not has_pending:
             active_repairs = item['active_repairs'] or []
             active_ids = {str(row['id']) for row in active_repairs}
@@ -534,6 +537,18 @@ def sync_project_repair_state(item, plan=None):
                     marker.save(update_fields=changed_fields)
 
 
+def _has_unsynced_project_changes(plan):
+    from mobileApp.live_plans import target
+    from mobileApp.models import LivePlanState
+    from .models import PendingOperation
+
+    return (
+        plan.drafts.filter(draft_dirty=True).exists()
+        or LivePlanState.objects.filter(**target(plan), revision__gt=F('archived_revision')).exists()
+        or PendingOperation.objects.filter(entity=plan.cloud_key).exclude(state='done').exists()
+    )
+
+
 @require_POST
 def open_project(request,pdf_id):
     from tempfile import TemporaryDirectory
@@ -563,16 +578,15 @@ def open_project(request,pdf_id):
                 button['can_edit'] = full_edit
             return JsonResponse({'plan':data,'warning':warning})
         model=PdfPlan if item['kind']=='pdf' else Plan
+        pending_warning = 'Hay una nueva versión en la nube. Se conserva tu copia con cambios locales para evitar sobrescribirlos.'
         with _open_project_lock(item['projectKey']):
             previous=model.objects.filter(cloud_key=item['projectKey'],draft_of__isnull=True).first()
             reference=RemoteReference.objects.filter(pk=item['projectKey']).first()
             if previous and reference and reference.revision==item['revision']:
                 sync_project_repair_state(item, previous)
                 return result(item['kind'],previous)
-            from .models import PendingOperation
-            if previous and (model.objects.filter(draft_of=previous,draft_dirty=True).exists()
-                             or PendingOperation.objects.filter(entity=previous.cloud_key).exclude(state='done').exists()):
-                return result(item['kind'],previous,'Hay una nueva versión en la nube. Se conserva tu copia con cambios locales para evitar sobrescribirlos.')
+            if previous and _has_unsynced_project_changes(previous):
+                return result(item['kind'], previous, pending_warning)
             with TemporaryDirectory() as temporary:
                 archive=None
                 manifest=None
@@ -599,6 +613,8 @@ def open_project(request,pdf_id):
                 from django.db import transaction
                 from mobileApp.models import ButtonCategory
                 with transaction.atomic():
+                    if previous and _has_unsynced_project_changes(previous):
+                        return result(item['kind'], previous, pending_warning)
                     # Referenced category tags are a device-local cache of this
                     # authorized company's published project, never a cloud write.
                     for marker in manifest.get('markers',[]):
@@ -646,9 +662,7 @@ def open_project(request,pdf_id):
                         for orphan in orphans:
                             if orphan.cloud_key in known_remote_keys:
                                 continue
-                            if PdfPlan.objects.filter(draft_of=orphan, draft_dirty=True).exists():
-                                continue
-                            if PendingOperation.objects.filter(entity=orphan.cloud_key).exclude(state='done').exists():
+                            if _has_unsynced_project_changes(orphan):
                                 continue
                             clear_plan_files('pdf', orphan)
             return result(kind,plan)
@@ -747,12 +761,14 @@ def project_version(request,kind,plan_id):
         try:
             item=remote('/projects/'+plan.cloud_origin+'?meta=version',timeout=6)
             cache_project_grant(item, request.user, plan)
-            if 'auto_save' in item and not has_pending and bool(item['auto_save']) != bool(plan.auto_save):
-                plan.auto_save = bool(item['auto_save'])
-                plan.save(update_fields=['auto_save'])
-                if plan.auto_save:
-                    plan.drafts.filter(draft_dirty=False).delete()
-                result['auto_save'] = bool(plan.auto_save)
+            if 'auto_save' in item and bool(item['auto_save']) != bool(plan.auto_save):
+                with transaction.atomic():
+                    if not _has_unsynced_project_changes(plan):
+                        plan.auto_save = bool(item['auto_save'])
+                        plan.save(update_fields=['auto_save'])
+                        if plan.auto_save:
+                            plan.drafts.filter(draft_dirty=False).delete()
+                        result['auto_save'] = plan.auto_save
             if not has_pending:
                 previous=RemoteReference.objects.filter(pk=plan.cloud_key).first()
                 result['remote']=bool(previous and previous.revision not in (item['revision'],item.get('legacy_revision')))
@@ -826,7 +842,9 @@ def _apply_remote_live_snapshot(plan, item, manifest, source_bytes, book_bytes, 
             raise ValidationError('Una hoja del proyecto no existe.')
 
     with transaction.atomic():
-        plan = PdfPlan.objects.select_for_update().get(pk=plan.pk)
+        plan = PdfPlan.objects.select_for_update().filter(pk=plan.pk).first()
+        if plan is None or _has_unsynced_project_changes(plan):
+            return
         for marker_item in manifest.get('markers', []):
             identifier, name = marker_item.get('category_id'), marker_item.get('category_name')
             if identifier and name:
@@ -963,52 +981,56 @@ def _apply_remote_live_snapshot(plan, item, manifest, source_bytes, book_bytes, 
     return plan
 
 
-def _poll_remote_live_once(plan_id, cloud_id, cloud_key):
+def _poll_remote_live_once(directory, plan_id, cloud_id, cloud_key):
     from tempfile import TemporaryDirectory
     from zipfile import BadZipFile, ZipFile
     from mobileApp import live_plans
     from mobileApp.models import LivePlanState, PdfPlan
-    from .cloud import request as remote
-    from .engine import current_user
-    from .models import PendingOperation, RemoteReference
+    from . import engine
+    from .cloud import SessionClient
+    from .models import RemoteReference
 
-    if PendingOperation.objects.filter(entity=cloud_key).exclude(state='done').exists():
-        return
-    if LivePlanState.objects.filter(pdf_plan_id=plan_id, revision__gt=F('archived_revision')).exists():
-        return
+    queryset = PdfPlan.objects.filter(pk=plan_id, cloud_key=cloud_key, draft_of__isnull=True)
+    with engine.account_scope(directory) as active:
+        if not active or not engine.principal:
+            return
+        plan = queryset.first()
+        if not plan or _has_unsynced_project_changes(plan):
+            return
+        reference = RemoteReference.objects.filter(pk=cloud_key).first()
+        meta = (reference.metadata or {}) if reference else {}
+        base_revision = reference.revision if reference else None
+        remote = SessionClient(engine.principal).request
     info = remote('/projects/' + cloud_id + '/live', timeout=8)
-    reference = RemoteReference.objects.filter(pk=cloud_key).first()
-    meta = (reference.metadata or {}) if reference else {}
     if meta.get('live_revision') == info.get('revision'):
         return
-    plan = PdfPlan.objects.filter(pk=plan_id, draft_of__isnull=True).first()
-    user = current_user()
-    if not plan or not user:
-        return
-    cache_project_grant(info, user, plan)
-    if (meta.get('content_revision') and meta.get('content_revision') == info.get('content_revision')
-            and bool(info.get('auto_save')) != bool(plan.auto_save)):
-        with _open_project_lock(cloud_key), transaction.atomic():
-            if PendingOperation.objects.filter(entity=cloud_key).exclude(state='done').exists():
+    if meta.get('content_revision') and meta.get('content_revision') == info.get('content_revision'):
+        with engine.account_scope(directory) as active:
+            if not active:
                 return
-            locked = PdfPlan.objects.select_for_update().filter(pk=plan_id, draft_of__isnull=True).first()
-            if not locked:
-                return
-            locked.auto_save = bool(info.get('auto_save'))
-            locked.save(update_fields=['auto_save'])
-            if locked.auto_save:
-                locked.drafts.filter(draft_dirty=False).delete()
-            live_state, _ = LivePlanState.objects.get_or_create(**live_plans.target(locked))
-            LivePlanState.objects.filter(pk=live_state.pk).update(
-                revision=F('revision') + 1, archived_revision=F('revision') + 1, editor=user,
-            )
-            if reference:
-                updated_meta = {**meta, 'auto_save': locked.auto_save, 'live_revision': info.get('revision', '')}
-                RemoteReference.objects.filter(pk=cloud_key).update(metadata=updated_meta)
+            with _open_project_lock(cloud_key), transaction.atomic():
+                locked = queryset.select_for_update().first()
+                user = engine.current_user()
+                if not locked or not user or _has_unsynced_project_changes(locked):
+                    return
+                reference = RemoteReference.objects.filter(pk=cloud_key, revision=base_revision).first()
+                if not reference:
+                    return
+                cache_project_grant(info, user, locked)
+                if locked.auto_save != bool(info.get('auto_save')):
+                    locked.auto_save = bool(info.get('auto_save'))
+                    locked.save(update_fields=['auto_save'])
+                    if locked.auto_save:
+                        locked.drafts.filter(draft_dirty=False).delete()
+                    live_state, _ = LivePlanState.objects.get_or_create(**live_plans.target(locked))
+                    LivePlanState.objects.filter(pk=live_state.pk).update(
+                        revision=F('revision') + 1, archived_revision=F('revision') + 1, editor=user,
+                    )
+                reference.metadata = {**reference.metadata, 'auto_save': locked.auto_save, 'live_revision': info.get('revision', '')}
+                reference.save(update_fields=['metadata'])
         return
 
     item = remote('/projects/' + cloud_id, timeout=12)
-    cache_project_grant(item, user, plan)
     with TemporaryDirectory() as temporary:
         manifest = None
         source_bytes = None
@@ -1020,31 +1042,36 @@ def _poll_remote_live_once(plan_id, cloud_id, cloud_key):
                 with ZipFile(archive) as package:
                     manifest = json.loads(package.read('manifest.json'))
                     source_bytes = package.read(manifest['source'])
-                    specs = manifest.get('workbooks') or []
-                    if specs:
-                        book_bytes = package.read(specs[0]['path'])
+                    book_key = manifest.get('workbook') or manifest.get('listing')
+                    book = next((row for row in manifest.get('workbooks', []) if row.get('key') == book_key), None)
+                    if book:
+                        book_bytes = package.read(book['path'])
             except (BadZipFile, KeyError, UnicodeError, ValueError):
                 return
         else:
             from .sync import download_project_files
-            manifest, source_bytes, book_bytes = download_project_files(item, temporary)
-        sync_project_repair_state(item)
-        with _open_project_lock(cloud_key):
-            if PendingOperation.objects.filter(entity=cloud_key).exclude(state='done').exists():
+            manifest, source_bytes, book_bytes = download_project_files(item, temporary, client=remote)
+        with engine.account_scope(directory) as active:
+            if not active:
                 return
-            if LivePlanState.objects.filter(pdf_plan_id=plan_id, revision__gt=F('archived_revision')).exists():
-                return
-            fresh_plan = PdfPlan.objects.filter(pk=plan_id, draft_of__isnull=True).first()
-            if not fresh_plan:
-                return
-            _apply_remote_live_snapshot(fresh_plan, item, manifest, source_bytes, book_bytes, user, live_info=info)
+            with _open_project_lock(cloud_key), transaction.atomic():
+                fresh_plan = queryset.first()
+                user = engine.current_user()
+                if not fresh_plan or not user or _has_unsynced_project_changes(fresh_plan):
+                    return
+                current_revision = RemoteReference.objects.filter(pk=cloud_key).values_list('revision', flat=True).first()
+                if current_revision != base_revision:
+                    return
+                sync_project_repair_state(item)
+                cache_project_grant(item, user, fresh_plan)
+                _apply_remote_live_snapshot(fresh_plan, item, manifest, source_bytes, book_bytes, user, live_info=info)
 
 
 def _schedule_remote_live_poll(plan_id, cloud_id, cloud_key):
     from .engine import active_directory
 
     now = time.monotonic()
-    directory = str(active_directory) if active_directory else None
+    directory = active_directory
     key = (directory, cloud_key)
     with _live_poll_lock:
         if key in _live_poll_inflight or now - _live_poll_last.get(key, 0.0) < _LIVE_POLL_INTERVAL:
@@ -1053,15 +1080,12 @@ def _schedule_remote_live_poll(plan_id, cloud_id, cloud_key):
         _live_poll_last[key] = now
 
     def worker():
-        close_old_connections()
         try:
-            current_dir = str(active_directory) if active_directory else None
-            if current_dir == directory:
-                _poll_remote_live_once(plan_id, cloud_id, cloud_key)
+            _poll_remote_live_once(directory, plan_id, cloud_id, cloud_key)
         except Exception:
             logging.getLogger(__name__).debug('Remote live poll failed for %s', cloud_key, exc_info=True)
         finally:
-            close_old_connections()
+            connections.close_all()
             with _live_poll_lock:
                 _live_poll_inflight.discard(key)
                 _live_poll_last[key] = time.monotonic()
@@ -1114,6 +1138,7 @@ def toggle_auto_save(request, kind, plan_id):
 @require_GET
 def live_plan_changes(request, kind, plan_id):
     from mobileApp import live_plans
+    from mobileApp.authorization import can_access_plan
     from mobileApp.models import PdfPlan
     from .models import RemoteReference
 
@@ -1121,6 +1146,7 @@ def live_plan_changes(request, kind, plan_id):
         plan = PdfPlan.objects.only('id', 'cloud_key', 'cloud_origin', 'auto_save', 'draft_of_id').filter(
             pk=plan_id, draft_of__isnull=True,
         ).first()
-        if plan and (plan.cloud_origin or RemoteReference.objects.filter(pk=plan.cloud_key).exists()):
+        if plan and can_access_plan(request.user, plan) and (
+                plan.cloud_origin or RemoteReference.objects.filter(pk=plan.cloud_key).exists()):
             _schedule_remote_live_poll(plan.pk, plan.cloud_origin or plan.cloud_key, plan.cloud_key)
     return live_plans.changes(request, kind, plan_id)

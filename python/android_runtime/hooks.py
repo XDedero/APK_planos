@@ -1,6 +1,6 @@
 import json, logging, re, threading
 from time import monotonic
-from django.db import close_old_connections, transaction
+from django.db import connections, transaction
 from django.db.models.signals import post_save
 
 _live_timers_lock = threading.Lock()
@@ -9,37 +9,34 @@ _live_timers = {}
 
 def _live_timer_key(state_id):
     from .engine import active_directory
-    return (str(active_directory) if active_directory else None, state_id)
+    return active_directory, state_id
 
 
 def android_queue_backup(state_id):
     from mobileApp import live_plans
-    from .engine import active_directory
+    from .engine import account_scope
 
-    directory_key, _ = key = _live_timer_key(state_id)
+    directory, _ = key = _live_timer_key(state_id)
 
     def run():
         with _live_timers_lock:
             if _live_timers.get(key) is not timer:
                 return
             _live_timers.pop(key, None)
-        current_dir = str(active_directory) if active_directory else None
-        if current_dir != directory_key:
-            return
-        close_old_connections()
         try:
-            live_plans.backup(state_id)
+            with account_scope(directory) as active:
+                if active:
+                    live_plans.backup(state_id)
         except Exception:
             logging.getLogger(__name__).exception('Pending Android live backup %s', state_id)
         finally:
-            close_old_connections()
+            connections.close_all()
 
-    timer = threading.Timer(1.2, run)
-    timer.daemon = True
     with _live_timers_lock:
-        previous = _live_timers.pop(key, None)
-        if previous is not None:
-            previous.cancel()
+        if key in _live_timers:
+            return
+        timer = threading.Timer(1.2, run)
+        timer.daemon = True
         _live_timers[key] = timer
     timer.start()
 

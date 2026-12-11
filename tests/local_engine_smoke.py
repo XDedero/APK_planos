@@ -1,5 +1,5 @@
 """Exercise the real copied endpoints without any production credentials."""
-import io, json, sys, tempfile, base64,time
+import io, json, sys, tempfile, base64, hashlib, time
 from pathlib import Path
 from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[1]
@@ -46,6 +46,30 @@ with tempfile.TemporaryDirectory(prefix='planos-android-smoke-', ignore_cleanup_
     assert call(copied_draft['discard_url'], {})['plan_id'] == archive_plan['id']
     saved=call(f"/api/projects/pdf/{plan['id']}/save/",{})
     assert saved['saved']['cloud_status']=='pending'
+
+    # Installed versions with bytecode-only migrations stamped just the Django version.
+    # Simulate updating an existing account and preserve its saved files and outbox.
+    import django
+    from django.db import connection
+    from django.db.migrations.executor import MigrationExecutor
+    session_on_device = engine.principal
+    MigrationExecutor(connection).migrate([('mobileApp', '0058_plan_edit_grant_sector')])
+    legacy_stamp = hashlib.sha256(django.get_version().encode()).hexdigest()
+    stamp = engine.active_directory / '.migrated-stamp'
+    stamp.write_text(legacy_stamp, encoding='utf-8')
+    engine.activate(session_on_device)
+    call('/')
+    reopened = call(draft['detail_url'])
+    assert stamp.read_text(encoding='utf-8') != legacy_stamp
+    assert not reopened['auto_save'] and reopened['markers'][0]['label'] == 'Pieza de prueba'
+    engine.upload_chunk('c'*32, base64.b64encode(content.getvalue()).decode())
+    after_upgrade = call('/api/pdf/plans/import/', multipart=[
+        {'name':'file','file':'c'*32,'filename':'despues.pdf','type':'application/pdf'},
+    ])
+    assert not after_upgrade['auto_save']
+    local_draft = next(row for row in call('/api/native/state/')['drafts'] if row['name'] == 'despues.pdf')
+    call(local_draft['discard_url'], {})
+
     pending = call('/api/native/state/')
     assert not pending['drafts']
     assert pending['count'] == 1 and pending['rows'][0]['detail_url'] == draft['detail_url']

@@ -5,11 +5,12 @@ from pathlib import Path
 from .cloud import request,CloudError
 from .publication import synchronize,publish_project,upload_file
 
-def download_project_files(item, temporary):
+def download_project_files(item, temporary, *, client=None):
+    remote = client or request
     source=Path(temporary)/'source.pdf';book=Path(temporary)/'book.xlsx'
     with ThreadPoolExecutor(max_workers=2) as pool:
-        pdf_future = pool.submit(request, '/files/' + item['source'], output=source)
-        book_future = pool.submit(request, '/files/' + item['workbook'], output=book)
+        pdf_future = pool.submit(remote, '/files/' + item['source'], output=source)
+        book_future = pool.submit(remote, '/files/' + item['workbook'], output=book)
         pdf_future.result()
         book_future.result()
     manifest=item.get('manifest')
@@ -21,7 +22,7 @@ def download_project_files(item, temporary):
     if not manifest:
         # Older published pairs can use their saved metadata from Supabase.
         # Never silently replace existing buttons or sectors with empty lists.
-        metadata=request('/projects/'+item['id']+'/metadata')
+        metadata=remote('/projects/'+item['id']+'/metadata')
         from mobileApp.xlsx_package import sheet_names
         sheets=sheet_names(book_bytes)
         workbook_name = (item.get('workbookMetadata') or {}).get('name')

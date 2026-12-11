@@ -135,6 +135,28 @@ with tempfile.TemporaryDirectory(prefix='planos-sector-perms-', ignore_cleanup_e
     s1_saved = next(s for s in plan.sectors if s['id'] == s1_id)
     assert s1_saved['created_by'] == worker_creator.username
 
+    # Older clients don't send server-owned metadata in their previous snapshot.
+    sector_url = f'/api/projects/pdf/{plan.pk}/sectors/'
+    st, _ = call_view(
+        plan_sectors, owner_user, sector_url,
+        {'action': 'save', 'sector': {**s2_payload, 'name': 'Sector Sur Editado'}, 'previous': s2_payload},
+        kind='pdf', plan_id=plan.pk,
+    )
+    assert st == 200
+    st, _ = call_view(
+        plan_sectors, owner_user, sector_url,
+        {'action': 'delete', 'id': s2_id, 'previous': s2_payload},
+        kind='pdf', plan_id=plan.pk,
+    )
+    assert st == 409
+    st, _ = call_view(
+        plan_sectors, owner_user, sector_url,
+        {'action': 'save', 'sector': s2_payload,
+         'previous': {**s2_payload, 'name': 'Sector Sur Editado'}},
+        kind='pdf', plan_id=plan.pk,
+    )
+    assert st == 200
+
     # Export / import roundtrip preserves created_by on sectors.
     bundle = export_project('pdf', plan)
     _, reimported = import_project(SimpleUploadedFile('roundtrip.planproj', bundle, content_type='application/zip'), owner_user)

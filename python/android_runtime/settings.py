@@ -16,7 +16,8 @@ MIDDLEWARE = ['django.contrib.sessions.middleware.SessionMiddleware', 'django.mi
 TEMPLATES = [{'BACKEND':'django.template.backends.django.DjangoTemplates','APP_DIRS':True,
               'OPTIONS':{'context_processors':['django.template.context_processors.request','django.contrib.auth.context_processors.auth',
                                                'django.contrib.messages.context_processors.messages']}}]
-DATABASES = {'default': {'ENGINE':'django.db.backends.sqlite3','NAME':APP_DATA_DIR/'guest/db.sqlite3','OPTIONS':{'timeout':30}}}
+DATABASES = {'default': {'ENGINE':'django.db.backends.sqlite3','NAME':APP_DATA_DIR/'guest/db.sqlite3',
+                         'OPTIONS': {'timeout': 30, 'transaction_mode': 'IMMEDIATE'}}}
 STORAGES = {'default':{'BACKEND':'django.core.files.storage.FileSystemStorage'}, 'staticfiles':{'BACKEND':'django.contrib.staticfiles.storage.StaticFilesStorage'}}
 MEDIA_ROOT = APP_DATA_DIR/'guest/media'
 STATIC_URL = '/static/'

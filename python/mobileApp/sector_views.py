@@ -11,6 +11,15 @@ from .project_views import get_plan
 from .sectors import clean_sectors
 
 
+def _same_sector(current, expected):
+    if not isinstance(current, dict) or not isinstance(expected, dict):
+        return current == expected
+    # The server owns this field. Older clients may send only the sector geometry.
+    return {key: value for key, value in current.items() if key != 'created_by'} == {
+        key: value for key, value in expected.items() if key != 'created_by'
+    }
+
+
 @require_http_methods(['GET', 'POST'])
 @api_permissions(allow_add=True)
 @transaction.atomic
@@ -35,7 +44,7 @@ def plan_sectors(request, kind, plan_id):
                 previous = next((row for row in rows if row['id'] == cleaned['id']), None)
                 if previous and not can_edit:
                     return error_response('Necesitas edición total para modificar un sector existente.', 403)
-                if previous != data.get('previous'):
+                if not _same_sector(previous, data.get('previous')):
                     return error_response('Este sector cambió en otra sesión. Cierre y vuelva a abrir Sectores.', 409)
                 if previous and previous['page'] != cleaned['page'] and buttons.filter(sector_id=cleaned['id']).exists():
                     raise ValidationError('El sector tiene botones asignados en su página actual.')
@@ -51,7 +60,7 @@ def plan_sectors(request, kind, plan_id):
                     return error_response('Necesitas edición total para eliminar un sector.', 403)
                 identifier = str(UUID(data.get('id', '')))
                 previous = next((row for row in rows if row['id'] == identifier), None)
-                if previous != data.get('previous'):
+                if not _same_sector(previous, data.get('previous')):
                     return error_response('Este sector cambió en otra sesión. Cierre y vuelva a abrir Sectores.', 409)
                 rows = [row for row in rows if row['id'] != identifier]
             else:

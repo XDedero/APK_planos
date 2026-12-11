@@ -48,7 +48,6 @@ with tempfile.TemporaryDirectory(prefix='planos-live-autosave-', ignore_cleanup_
     from mobileApp.plan_workbook import _cached_sheet_names
     from mobileApp.project_service import export_project, import_downloaded_project
     from mobileApp.project_views import persist_project
-    from mobileApp import live_plans
     from android_runtime import hooks as android_hooks, views as android_views
     from android_runtime.models import PendingOperation, RemoteReference
     cleanup.callback(connections.close_all)
@@ -195,6 +194,14 @@ with tempfile.TemporaryDirectory(prefix='planos-live-autosave-', ignore_cleanup_
     persist_project('pdf', plan, owner, live=True)
     persist_project('pdf', plan, owner, live=True)
     assert PendingOperation.objects.filter(entity=plan.cloud_key, kind='project', state='pending').count() == 1
+    PendingOperation.objects.filter(entity=plan.cloud_key).update(state='done')
+    with patch('android_runtime.cloud.request', return_value={
+        'projectKey': plan.cloud_key, 'kind': 'pdf', 'revision': 'new-cloud-content',
+    }) as remote:
+        reopened = engine.dispatch(json.dumps({'method': 'POST', 'url': '/api/projects/cloud/drive_pdf_live_1/open/'}))
+        assert json.loads(reopened)['status'] == 200, reopened
+        assert json.loads(json.loads(reopened)['text'])['plan']['id'] == plan.pk
+        remote.assert_called_once()
 
     # 5. Polling /changes/ returns 200 then 204 when since matches.
     req_changes_1 = rf.get(f'/api/projects/pdf/{plan.pk}/changes/')
@@ -209,6 +216,25 @@ with tempfile.TemporaryDirectory(prefix='planos-live-autosave-', ignore_cleanup_
     with patch('android_runtime.views._schedule_remote_live_poll'):
         res_changes_2 = android_views.live_plan_changes(req_changes_2, 'pdf', plan.pk)
     assert res_changes_2.status_code == 204
+
+    # Polling more frequently than the backup delay must keep the original timer.
+    state = LivePlanState.objects.get(pdf_plan=plan)
+    key = android_hooks._live_timer_key(state.pk)
+    android_hooks.cancel_live_backup(plan)
+    with patch('android_runtime.hooks.threading.Timer') as timer:
+        for _ in range(3):
+            android_hooks.android_queue_backup(state.pk)
+        timer.assert_called_once()
+        android_hooks.cancel_live_backup(plan)
+        assert key not in android_hooks._live_timers
+    with patch('android_runtime.hooks.threading.Timer') as timer:
+        engine.activate(engine.principal)
+        timer.assert_called_once()
+        timer.call_args.args[1]()
+    state.refresh_from_db()
+    assert state.revision == state.archived_revision
+    assert PendingOperation.objects.filter(entity=plan.cloud_key, state='pending').exists()
+    PendingOperation.objects.filter(entity=plan.cloud_key).update(state='done')
 
     # 6. Remote snapshot reconciliation keeps plan.pk, workbook.pk, and matched marker.pk intact.
     new_book = make_workbook_bytes('Remoto')
@@ -230,7 +256,33 @@ with tempfile.TemporaryDirectory(prefix='planos-live-autosave-', ignore_cleanup_
     ls_row = LivePlanState.objects.get(pdf_plan=plan)
     assert ls_row.revision == ls_row.archived_revision
 
+    directory = engine.active_directory
+    owner_session = engine.principal
+    remote_mode = {'auto_save': False, 'revision': '0:6:x', 'content_revision': 'c2'}
+    with patch('android_runtime.cloud.request', return_value=remote_mode) as remote:
+        android_views._poll_remote_live_once(directory, plan.pk, plan.cloud_origin, plan.cloud_key)
+        remote.assert_called_once()
+    plan.refresh_from_db()
+    assert not plan.auto_save
+    assert RemoteReference.objects.get(pk=plan.cloud_key).metadata['live_revision'] == remote_mode['revision']
+
+    def logout_during_remote_poll(*args, **kwargs):
+        engine.activate(None)
+        return {**remote_mode, 'auto_save': True, 'revision': '1:7:x'}
+
+    with patch('android_runtime.cloud.request', side_effect=logout_during_remote_poll):
+        android_views._poll_remote_live_once(directory, plan.pk, plan.cloud_origin, plan.cloud_key)
+    assert not PdfPlan.objects.exists()
+    engine.activate(owner_session)
+    plan.refresh_from_db()
+    assert not plan.auto_save
+    assert RemoteReference.objects.get(pk=plan.cloud_key).metadata['live_revision'] == remote_mode['revision']
+
     # 7. Deactivate auto_save -> working draft created.
+    with patch('android_runtime.cloud.request', return_value={**remote_mode, 'auto_save': True, 'revision': '1:7:x'}):
+        android_views._poll_remote_live_once(directory, plan.pk, plan.cloud_origin, plan.cloud_key)
+    plan.refresh_from_db()
+    assert plan.auto_save
     with patch('android_runtime.cloud.request', return_value={'auto_save': False}):
         req_off = rf.post(f'/api/projects/pdf/{plan.pk}/auto-save/', data=json.dumps({'auto_save': False}), content_type='application/json')
         req_off.user = owner

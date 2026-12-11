@@ -26,12 +26,13 @@ def _migration_signature():
     global _migration_sig_cache
     if _migration_sig_cache is None:
         import django
-        base = Path(__file__).resolve().parents[1]
-        entries = [django.get_version()]
-        for app_dir in ('mobileApp', 'android_runtime'):
-            mig_dir = base / app_dir / 'migrations'
-            if mig_dir.is_dir():
-                entries.extend(sorted(f'{app_dir}/{p.name}' for p in mig_dir.glob('*.py')))
+        from django.db.migrations.loader import MigrationLoader
+
+        # Chaquopy ships bytecode inside the APK. Use Django's import-based
+        # discovery so the stamp describes the migrations it can actually run.
+        loader = MigrationLoader(None, load=False)
+        loader.load_disk()
+        entries = [django.get_version(), *(f'{app}/{name}' for app, name in sorted(loader.disk_migrations))]
         _migration_sig_cache = hashlib.sha256('\n'.join(entries).encode()).hexdigest()
     return _migration_sig_cache
 
@@ -85,6 +86,18 @@ def bind_database():
     if getattr(thread_state, 'database', None) != expected:
         connections.close_all()
         thread_state.database = expected
+
+
+@contextmanager
+def account_scope(directory):
+    """Keep the database and media root stable while a background worker uses them."""
+    with _request_scope():
+        if active_directory != directory:
+            yield False
+            return
+        bind_database()
+        yield True
+
 
 def response_root():
     directory=active_directory/'responses';directory.mkdir(exist_ok=True)
@@ -214,6 +227,8 @@ def activate(session):
                         'slug': 'current-company', 'status': 'pending_storage', 'drive_ready': True})
             CompanyBrand.objects.update_or_create(company=company, defaults={'base_color': identity.get('base_color', ''),
                         'revision': identity.get('brand_revision', 1), 'logo_png': base64.b64decode(identity.get('logo_base64', ''))})
+            from mobileApp.live_plans import resume_backups
+            resume_backups()
         return identity
 
 def current_user():

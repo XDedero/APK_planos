@@ -3,6 +3,7 @@ name: Publicar Android
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -47,8 +48,29 @@ jobs:
           ORG_GRADLE_PROJECT_planosVersionName: ${{ steps.version.outputs.name }}
           ORG_GRADLE_PROJECT_planosVersionCode: ${{ steps.version.outputs.code }}
         run: |
-          java -classpath gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain \
-            --no-daemon "-PplanosBuildPython=$(command -v python)" :app:lintRelease :app:assembleRelease
+          set -o pipefail
+          log="$RUNNER_TEMP/gradle-build.log"
+          build_once() {
+            java -classpath gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain \
+              --no-daemon --stacktrace "-PplanosBuildPython=$(command -v python)" :app:lintRelease :app:assembleRelease 2>&1 | tee "$log"
+          }
+          if ! build_once; then
+            echo "Primer intento de Gradle falló; reintentando en 15s..."
+            sleep 15
+            if ! build_once; then
+              summary_tail="$(tail -n 60 "$log")"
+              {
+                echo "### Error en Gradle (:app:lintRelease / :app:assembleRelease)"
+                echo '```'
+                printf '%s\n' "$summary_tail"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              escaped="${summary_tail//$'\r'/}"
+              escaped="${escaped//$'\n'/%0A}"
+              echo "::error title=Fallo de compilación Gradle::$escaped"
+              exit 1
+            fi
+          fi
       - id: apk
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

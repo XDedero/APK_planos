@@ -4,8 +4,44 @@
     const maintenanceFields = window.buttonMaintenanceForm;
     const { buttonUploadAccept, normalizeButtonUpload } = window.workbookFields;
     let epoch = 0, bookTarget = null, assignment = null, listingTarget = null;
+    let maintenanceAssignmentCache = { userId: null, data: null, at: 0 };
     const PICKER_CONTEXT_KEY = 'planos.android.pickerContext';
     const active = () => window.projectWorkspace?.active;
+    function startPreStage(draft, file) {
+        if (!draft || !file) {
+            if (draft) {
+                draft.staged = null;
+                draft.stagedKey = '';
+            }
+            return null;
+        }
+        const key = `${file.name}:${file.size}:${file.lastModified}`;
+        if (draft.staged && draft.stagedKey === key) return draft.staged;
+        const promise = (async () => {
+            const upload = await normalizeButtonUpload(file);
+            const form = new FormData();
+            form.append('file', upload, upload.name);
+            const response = await fetch('/api/pdf/workbooks/stage-upload/', {
+                method: 'POST',
+                credentials: 'same-origin',
+                cache: 'no-store',
+                headers: { 'X-CSRFToken': typeof csrfToken === 'function' ? csrfToken() : '' },
+                body: form,
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                if (response.status === 401) window.appAuth?.expire();
+                const error = new Error(data.error || 'No se pudo preparar el archivo Excel.');
+                error.status = response.status;
+                throw error;
+            }
+            return data;
+        })();
+        draft.stagedKey = key;
+        draft.staged = promise;
+        promise.catch(() => {});
+        return promise;
+    }
     function savePickerContext(pickerKind, extra = {}) {
         const current = active();
         if (!current?.plan || !appState.user?.id) return;
@@ -313,55 +349,86 @@
         byId('newButtonCategory').replaceChildren(new Option('Elija una categoría', ''));
         updateNewButtonMaintenance();
         message(newButtonModal, '');
+        const hasCachedPlan = !copySource && Array.isArray(context.plan.button_categories) && context.plan.button_categories.length > 0 && Array.isArray(context.plan.sheet_options);
+        const userId = appState.user?.id || null;
+        const canAdmin = Boolean(appState.user?.permissions?.can_administer);
+        const hasCachedAssign = !canAdmin || (maintenanceAssignmentCache.userId === userId && (Date.now() - maintenanceAssignmentCache.at) < 60_000);
+        let appliedAssign = false;
+        const applyRestore = () => {
+            if (restore?.form) {
+                const form = restore.form;
+                if (form.sector && [...byId('newButtonSector').options].some(o => o.value === form.sector)) byId('newButtonSector').value = form.sector;
+                if (form.category && [...byId('newButtonCategory').options].some(o => o.value === form.category)) byId('newButtonCategory').value = form.category;
+                if (form.name) byId('newButtonName').value = form.name;
+                if (form.color) byId('newButtonColor').value = form.color;
+                byId('newButtonDescriptionEnabled').checked = Boolean(form.descriptionEnabled);
+                byId('newButtonDescriptionOptions').hidden = !form.descriptionEnabled;
+                byId('newButtonDescriptions').replaceChildren();
+                for (const row of form.descriptions || []) {
+                    byId('btnNewButtonAddDescription').click();
+                    const added = byId('newButtonDescriptions').lastElementChild;
+                    if (added) {
+                        added.querySelector('input').value = row.key || '';
+                        added.querySelector('textarea').value = row.value || '';
+                    }
+                }
+                byId('newButtonOrigin').value = form.origin || 'upload';
+                for (const [id, value] of [['UploadOptions','upload'], ['SheetOptions','sheet'], ['PieceOptions','piece']]) {
+                    byId('newButton' + id).hidden = byId('newButtonOrigin').value !== value;
+                }
+                updateNewButtonMaintenance();
+            }
+            if (restore?.file) {
+                try {
+                    const transfer = new DataTransfer();
+                    transfer.items.add(restore.file);
+                    byId('newButtonFile').files = transfer.files;
+                } catch (_) {}
+                message(newButtonModal, `Archivo listo: ${restore.file.name}`);
+                startPreStage(newButton, restore.file);
+            }
+        };
+        const populateOptions = (data, assignmentData) => {
+            if (assignmentData !== undefined && !appliedAssign) {
+                newButtonAssignment.set(assignmentData);
+                appliedAssign = true;
+            }
+            if (!data) return;
+            const prevCategory = byId('newButtonCategory').value;
+            const prevSheet = byId('newButtonSheet').value;
+            byId('newButtonCategory').replaceChildren(new Option('Elija una categoría', ''), ...data.button_categories.map(item => maintenanceFields.categoryOption(item)));
+            byId('newButtonSheet').replaceChildren(new Option('Elija una hoja', ''), ...data.sheet_options.filter(row => !row.is_listing).map(row => new Option(row.name, row.name)));
+            if (prevCategory && [...byId('newButtonCategory').options].some(o => o.value === prevCategory)) byId('newButtonCategory').value = prevCategory;
+            if (prevSheet && [...byId('newButtonSheet').options].some(o => o.value === prevSheet)) byId('newButtonSheet').value = prevSheet;
+            if (!data.button_categories.length) message(newButtonModal, 'Cree una categoría para añadir botones.', true);
+            else if (byId('newPlanButtonTitle').closest('.modal')?.querySelector('.excel-manager-status')?.textContent === 'Cree una categoría para añadir botones.') message(newButtonModal, '');
+        };
+        if (hasCachedPlan) {
+            populateOptions({ button_categories: context.plan.button_categories, sheet_options: context.plan.sheet_options },
+                hasCachedAssign ? (canAdmin ? maintenanceAssignmentCache.data : null) : undefined);
+            applyRestore();
+        } else if (hasCachedAssign) {
+            populateOptions(null, canAdmin ? maintenanceAssignmentCache.data : null);
+        }
         newButtonModal.controller.show();
-        busy(newButtonModal, true);
+        if (!hasCachedPlan && !copySource) busy(newButtonModal, true);
+        const loadPlanTask = copySource ? Promise.resolve(null) : load(context).catch(error => {
+            if (hasCachedPlan || window.relOffline?.projectUnavailable?.(error)) {
+                return { button_categories: context.plan.button_categories || [], sheet_options: context.plan.sheet_options || [] };
+            }
+            throw error;
+        });
+        const assignTask = !canAdmin ? Promise.resolve(null)
+            : hasCachedAssign ? Promise.resolve(maintenanceAssignmentCache.data)
+            : request('/api/buttons/maintenance-assignment/').then(res => {
+                maintenanceAssignmentCache = { userId, data: res, at: Date.now() };
+                return res;
+            }).catch(() => null);
         try {
-            const [data, assignment] = await Promise.all([
-                copySource ? null : load(context).catch(error => {
-                    if (window.relOffline?.projectUnavailable?.(error)) {
-                        return { button_categories: context.plan.button_categories || [], sheet_options: context.plan.sheet_options || [] };
-                    }
-                    throw error;
-                }),
-                appState.user?.permissions?.can_administer ? request('/api/buttons/maintenance-assignment/').catch(() => null) : null,
-            ]);
+            const [data, assignmentData] = await Promise.all([loadPlanTask, assignTask]);
             if (newButton?.context === context) {
-                newButtonAssignment.set(assignment);
-                if (!data) return selection;
-                for (const item of data.button_categories) byId('newButtonCategory').append(maintenanceFields.categoryOption(item));
-                byId('newButtonSheet').replaceChildren(new Option('Elija una hoja', ''), ...data.sheet_options.filter(row => !row.is_listing).map(row => new Option(row.name, row.name)));
-                if (!data.button_categories.length) message(newButtonModal, 'Cree una categoría para añadir botones.', true);
-                if (restore?.form) {
-                    const form = restore.form;
-                    if (form.sector && [...byId('newButtonSector').options].some(o => o.value === form.sector)) byId('newButtonSector').value = form.sector;
-                    if (form.category && [...byId('newButtonCategory').options].some(o => o.value === form.category)) byId('newButtonCategory').value = form.category;
-                    if (form.name) byId('newButtonName').value = form.name;
-                    if (form.color) byId('newButtonColor').value = form.color;
-                    byId('newButtonDescriptionEnabled').checked = Boolean(form.descriptionEnabled);
-                    byId('newButtonDescriptionOptions').hidden = !form.descriptionEnabled;
-                    byId('newButtonDescriptions').replaceChildren();
-                    for (const row of form.descriptions || []) {
-                        byId('btnNewButtonAddDescription').click();
-                        const added = byId('newButtonDescriptions').lastElementChild;
-                        if (added) {
-                            added.querySelector('input').value = row.key || '';
-                            added.querySelector('textarea').value = row.value || '';
-                        }
-                    }
-                    byId('newButtonOrigin').value = form.origin || 'upload';
-                    for (const [id, value] of [['UploadOptions','upload'], ['SheetOptions','sheet'], ['PieceOptions','piece']]) {
-                        byId('newButton' + id).hidden = byId('newButtonOrigin').value !== value;
-                    }
-                    updateNewButtonMaintenance();
-                }
-                if (restore?.file) {
-                    try {
-                        const transfer = new DataTransfer();
-                        transfer.items.add(restore.file);
-                        byId('newButtonFile').files = transfer.files;
-                    } catch (_) {}
-                    message(newButtonModal, `Archivo listo: ${restore.file.name}`);
-                }
+                populateOptions(data, assignmentData);
+                if (!hasCachedPlan) applyRestore();
             }
         } catch (error) {
             if (newButton?.context === context) message(newButtonModal, error.message, true);
@@ -400,14 +467,27 @@
         busy(newButtonModal, true);
         if (file) message(newButtonModal, 'Preparando el archivo…');
         try {
-            const upload = file ? await normalizeButtonUpload(file) : undefined;
+            let upload, stagedFileId;
+            if (file) {
+                const key = `${file.name}:${file.size}:${file.lastModified}`;
+                if (navigator.onLine && !window.relOffline?.offline) {
+                    try {
+                        const staged = await (draft.staged && draft.stagedKey === key ? draft.staged : startPreStage(draft, file));
+                        stagedFileId = staged?.staged_file_id;
+                    } catch (error) {
+                        if (error.status === 400 || error.status === 401) throw error;
+                    }
+                }
+                if (!stagedFileId) upload = await normalizeButtonUpload(file);
+            }
             if (newButton !== draft || !valid(draft.context)) return;
             draft.result = { origin, saved_piece_id:origin === 'piece' ? Number(byId('newButtonPiece').value) : undefined,
                 sheet: origin === 'sheet' ? byId('newButtonSheet').value : undefined,
                 category_id: byId('newButtonCategory').value, show_description: byId('newButtonDescriptionEnabled').checked,
                 button_color: byId('newButtonColor').value, descriptions: descriptions.length ? descriptions : undefined, maintenance,
                 maintenance_assignment: assignment, sector_id,
-                name: byId('newButtonName').value.trim() || undefined, label: byId('newButtonName').value.trim() || undefined, file: upload };
+                name: byId('newButtonName').value.trim() || undefined, label: byId('newButtonName').value.trim() || undefined,
+                staged_file_id: stagedFileId, file: upload };
             await hide(newButtonModal);
         } catch (error) {
             if (newButton === draft) message(newButtonModal, error.message, true);
@@ -507,7 +587,21 @@
         if (!valid(context)) return;
         busy(sheetModal, true); message(sheetModal, 'Vinculando hoja…');
         try {
-            await request(context.marker.assign_url, values, file);
+            const tracker = window.projectWorkspace?.trackAutoSaveUpload;
+            await (tracker
+                ? tracker(context.plan, {
+                    label: file ? 'Subiendo Excel del botón a la nube…' : 'Actualizando ficha del botón en la nube…',
+                    doneLabel: file ? 'Excel del botón subido a la nube' : 'Ficha del botón subida a la nube',
+                    anchor: () => {
+                        const markerId = context.marker?.id;
+                        const pin = context.kind === 'pdf'
+                            ? (markerId && document.querySelector(`#pdfViewport .pdf-plan-marker[data-pdf-marker-id="${markerId}"]`))
+                            : (markerId && (document.querySelector(`#dxfViewport [data-motor-id="${markerId}"] .motor-pin`)
+                                || document.querySelector(`#dxfViewport [data-motor-id="${markerId}"]`)));
+                        return pin || document.getElementById(context.kind === 'pdf' ? 'btnPdfAssignExcel' : 'btnAssignExcel');
+                    },
+                }, () => request(context.marker.assign_url, values, file))
+                : request(context.marker.assign_url, values, file));
             const plan = await request(context.plan.detail_url);
             if (!valid(context)) return;
             await hide(sheetModal);
@@ -749,7 +843,11 @@
     byId('newButtonFile').addEventListener('click', () => savePickerContext('new-button', { form: readNewButtonForm() }));
     byId('newButtonFile').addEventListener('change', () => {
         clearPickerContext();
-        if (newButton && byId('newButtonFile').files[0]) newButton.recoveredFile = null;
+        const picked = byId('newButtonFile').files[0];
+        if (newButton && picked) {
+            newButton.recoveredFile = null;
+            startPreStage(newButton, picked);
+        }
     });
     byId('newButtonFile').addEventListener('cancel', clearPickerContext);
     byId('btnConfirmNewButton').onclick = chooseNewButtonSource;
@@ -928,6 +1026,7 @@
         reset() {
             clearPickerContext();
             epoch++; bookTarget = assignment = listingTarget = null;
+            maintenanceAssignmentCache = { userId: null, data: null, at: 0 };
             newButton?.resolve(null);
             newButton = null;
             for (const dialog of [bookModal, sheetModal, listingsModal, newButtonModal]) dialog.controller.hide();

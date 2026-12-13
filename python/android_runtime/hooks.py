@@ -292,6 +292,7 @@ def saved_project(sender, instance, **kwargs):
     payload = {
         'saved_id': instance.pk, 'content': instance.__dict__['content'], 'saved_at': instance.saved_at.isoformat(),
         'kind': 'pdf' if instance.pdf_plan_id else 'dxf', 'plan_id': plan.pk, 'name': plan.name,
+        'live': bool(getattr(plan, 'auto_save', False)),
         **({'edit_sector_id': sector_id} if sector_id else {}),
         'base_revision': reference.revision if reference else '',
         'company_id': principal['user']['company_id'], 'principal_id': principal['user']['principal_id'],

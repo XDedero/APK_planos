@@ -147,13 +147,65 @@
         return zipLibrary;
     }
 
-    async function normalizeUpload(file) {
+    function stripSheetFormulas(sheet) {
+        let changed = false;
+        for (const cell of elements(sheet, 'c')) {
+            const formula = child(cell, 'f');
+            if (!formula) continue;
+            formula.remove();
+            changed = true;
+            const value = child(cell, 'v');
+            const type = cell.getAttribute('t');
+            if (!value || value.textContent === '') {
+                value?.remove();
+                cell.removeAttribute('t');
+            } else if (type === 'str') {
+                const text = value.textContent;
+                value.remove();
+                cell.setAttribute('t', 'inlineStr');
+                const isNode = newElement(cell, 'is');
+                const tNode = newElement(cell, 't');
+                tNode.setAttributeNS('http://www.w3.org/XML/1998/namespace', 'xml:space', 'preserve');
+                tNode.textContent = text;
+                isNode.append(tNode);
+                cell.append(isNode);
+            }
+        }
+        return changed;
+    }
+
+    function readCsrfToken() {
+        if (typeof csrfToken === 'function') return csrfToken();
+        return decodeURIComponent(document.cookie.split('; ').find(item => item.startsWith('csrftoken='))?.slice(10) || '');
+    }
+
+    async function convertXlsOnServer(file) {
+        const body = new FormData();
+        body.append('file', file);
+        const response = await fetch('/api/pdf/workbooks/convert-xls/', {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: { 'X-CSRFToken': readCsrfToken() },
+            body,
+        });
+        if (response.ok) return await response.arrayBuffer();
+        if ([502, 503, 504].includes(response.status)) {
+            const err = new Error('Servidor temporalmente no disponible.');
+            err.networkFallback = true;
+            throw err;
+        }
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || 'No se pudo convertir el archivo .xls.');
+    }
+
+    async function normalizeUpload(file, { flattenFormulas = false } = {}) {
         if (!/\.xlsx$/i.test(file.name) || !file.size || file.size > maxUploadSize) return file;
         try {
             const [Zip, contents] = await Promise.all([loadZipLibrary(), file.arrayBuffer()]);
             const zip = await Zip.loadAsync(contents);
             if (!zip.file('xl/workbook.xml') || zip.file(/^_xmlsignatures\//).length) return file;
-            const data = await normalizeWorkbook(zip);
+            const data = await normalizeWorkbook(zip, { flattenFormulas });
             if (!data || data.byteLength > maxUploadSize) return file;
             return new File([data], file.name, { type: file.type, lastModified: file.lastModified });
         } catch (_) {
@@ -170,7 +222,25 @@
         if (!file.size || file.size > maxUploadSize) {
             throw new Error('El archivo debe tener contenido y pesar como máximo 20 MB.');
         }
-        if (extension === '.xlsx' || extension === '.csv') return normalizeUpload(file);
+        const nativeRuntime = Boolean(window.planosNative);
+        if (nativeRuntime && (extension === '.xlsx' || extension === '.xls' || extension === '.csv')) {
+            return file;
+        }
+        if (extension === '.xlsx' || extension === '.csv') return normalizeUpload(file, { flattenFormulas: true });
+
+        if (extension === '.xls' && navigator.onLine && !window.relOffline?.offline) {
+            try {
+                const converted = await convertXlsOnServer(file);
+                if (converted.byteLength > maxUploadSize) throw new Error('El Excel convertido supera el límite de 20 MB.');
+                const name = file.name.slice(0, -extension.length) + '.xlsx';
+                return normalizeUpload(new File([converted], name, {
+                    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                    lastModified: file.lastModified,
+                }), { flattenFormulas: false });
+            } catch (error) {
+                if (!(error instanceof TypeError) && !error?.networkFallback) throw error;
+            }
+        }
 
         const input = await file.arrayBuffer();
         const output = await new Promise((resolve, reject) => {
@@ -200,13 +270,14 @@
         });
         if (output.byteLength > maxUploadSize) throw new Error('El Excel convertido supera el límite de 20 MB.');
         const name = file.name.slice(0, -extension.length) + '.xlsx';
-        return normalizeUpload(new File([output], name, {
+        const convertedFile = new File([output], name, {
             type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
             lastModified: file.lastModified,
-        }));
+        });
+        return nativeRuntime ? convertedFile : normalizeUpload(convertedFile, { flattenFormulas: true });
     }
 
-    async function normalizeWorkbook(zip) {
+    async function normalizeWorkbook(zip, { flattenFormulas = false } = {}) {
         const [stringsXml, stylesXml] = await Promise.all([
             readXml(zip.file('xl/sharedStrings.xml')), readXml(zip.file('xl/styles.xml')),
         ]);
@@ -239,9 +310,31 @@
         let changed = false;
         for (const entry of zip.file(/^xl\/worksheets\/[^/]+\.xml$/)) {
             const xml = await readXml(entry);
-            if (!mergeSheet(xml.documentElement, sharedStrings, styles)) continue;
+            const merged = mergeSheet(xml.documentElement, sharedStrings, styles);
+            const stripped = flattenFormulas ? stripSheetFormulas(xml.documentElement) : false;
+            if (!merged && !stripped) continue;
             zip.file(entry.name, serializer.serializeToString(xml));
             changed = true;
+        }
+        if (flattenFormulas && zip.file('xl/calcChain.xml')) {
+            zip.remove('xl/calcChain.xml');
+            changed = true;
+            const relsEntry = zip.file('xl/_rels/workbook.xml.rels');
+            if (relsEntry) {
+                const relsXml = await readXml(relsEntry);
+                for (const rel of [...relsXml.documentElement.children]) {
+                    if ((rel.getAttribute('Target') || '').includes('calcChain.xml')) rel.remove();
+                }
+                zip.file('xl/_rels/workbook.xml.rels', serializer.serializeToString(relsXml));
+            }
+            const ctEntry = zip.file('[Content_Types].xml');
+            if (ctEntry) {
+                const ctXml = await readXml(ctEntry);
+                for (const item of [...ctXml.documentElement.children]) {
+                    if (item.getAttribute('PartName') === '/xl/calcChain.xml') item.remove();
+                }
+                zip.file('[Content_Types].xml', serializer.serializeToString(ctXml));
+            }
         }
         if (!changed) return null;
         if (wrapped.size) zip.file('xl/styles.xml', serializer.serializeToString(stylesXml));

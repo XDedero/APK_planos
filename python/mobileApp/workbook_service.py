@@ -219,6 +219,48 @@ def _font_style(font, workbook):
     return result
 
 
+_BORDER_STYLES = {
+    'hair': ('1px', 'solid'), 'thin': ('1px', 'solid'), 'medium': ('2px', 'solid'),
+    'thick': ('3px', 'solid'), 'double': ('3px', 'double'), 'dotted': ('1px', 'dotted'),
+    'dashed': ('1px', 'dashed'), 'dashDot': ('1px', 'dashed'),
+    'dashDotDot': ('1px', 'dashed'), 'mediumDashed': ('2px', 'dashed'),
+    'mediumDashDot': ('2px', 'dashed'), 'mediumDashDotDot': ('2px', 'dashed'),
+    'slantDashDot': ('2px', 'dashed'),
+}
+
+
+def _border_css(edge, workbook):
+    if not edge or not edge.style:
+        return None
+    width, style = _BORDER_STYLES.get(edge.style, ('1px', 'solid'))
+    return f'{width} {style} {_color(edge.color, workbook, "#000000")}'
+
+
+def _merged_outer_borders(sheet, workbook, merge, style_dict):
+    """Resolve the 4 outer borders of a merged range from its perimeter cells."""
+    r1, r2, c1, c2 = merge.min_row, merge.max_row, merge.min_col, merge.max_col
+
+    def find_edge(coords, side):
+        for coord in coords:
+            cell = sheet._cells.get(coord)
+            if cell is not None and cell.has_style and cell.border:
+                css = _border_css(getattr(cell.border, side, None), workbook)
+                if css:
+                    return css
+        return None
+
+    edges = {
+        'Top': find_edge([(r1, c) for c in range(c1, c2 + 1)], 'top'),
+        'Bottom': find_edge([(r2, c) for c in range(c1, c2 + 1)] + [(r1, c1)], 'bottom'),
+        'Left': find_edge([(r, c1) for r in range(r1, r2 + 1)], 'left'),
+        'Right': find_edge([(r, c2) for r in range(r1, r2 + 1)] + [(r1, c1)], 'right'),
+    }
+    for side, css in edges.items():
+        if css:
+            style_dict['border' + side] = css
+    return style_dict
+
+
 def cell_style(cell, workbook):
     result = _font_style(cell.font, workbook)
     if cell.fill.patternType == 'solid':
@@ -242,19 +284,10 @@ def cell_style(cell, workbook):
         result['shrinkToFit'] = True
     if alignment.textRotation:
         result['textRotation'] = alignment.textRotation
-    border_styles = {
-        'hair': ('1px', 'solid'), 'thin': ('1px', 'solid'), 'medium': ('2px', 'solid'),
-        'thick': ('3px', 'solid'), 'double': ('3px', 'double'), 'dotted': ('1px', 'dotted'),
-        'dashed': ('1px', 'dashed'), 'dashDot': ('1px', 'dashed'),
-        'dashDotDot': ('1px', 'dashed'), 'mediumDashed': ('2px', 'dashed'),
-        'mediumDashDot': ('2px', 'dashed'), 'mediumDashDotDot': ('2px', 'dashed'),
-        'slantDashDot': ('2px', 'dashed'),
-    }
     for side in ('top', 'right', 'bottom', 'left'):
-        edge = getattr(cell.border, side)
-        if edge and edge.style:
-            width, style = border_styles.get(edge.style, ('1px', 'solid'))
-            result['border' + side.title()] = f'{width} {style} {_color(edge.color, workbook, "#000000")}'
+        css = _border_css(getattr(cell.border, side), workbook)
+        if css:
+            result['border' + side.title()] = css
     return result
 
 
@@ -312,7 +345,11 @@ def sheet_metadata(sheet, workbook):
     bordered = [cell for cell in sheet._cells.values() if any(getattr(cell.border, side) and getattr(cell.border, side).style for side in ('left', 'right', 'top', 'bottom'))]
     standard_form = 'FICHA' in str(sheet['B6'].value or '').upper() and str(sheet['B18'].value or '').strip().casefold() == 'marca'
     form = bool((standard_form or re.fullmatch(r'(?:(?:motor|ficha)[ _-]*)?\d+', sheet.title.strip(), re.I)) and len(merges) >= 5 and len(bordered) >= 20)
-    meaningful = bordered if form else [cell for cell in sheet._cells.values() if cell.value is not None or cell.fill.patternType == 'solid']
+    bordered_ids = {id(cell) for cell in bordered}
+    meaningful = bordered if form else [
+        cell for cell in sheet._cells.values()
+        if cell.value is not None or cell.fill.patternType == 'solid' or id(cell) in bordered_ids
+    ]
     if meaningful:
         layout['content_bounds'] = {
             'min_row': min(cell.row for cell in meaningful), 'max_row': max(cell.row for cell in meaningful),
@@ -509,16 +546,24 @@ def read_cells(content, sheet_name, row, col, rows, cols):
         if sheet_name not in workbook.sheetnames:
             raise ValidationError('La hoja solicitada no existe.')
         sheet = workbook[sheet_name]
+        merge_anchors = {
+            (merged.min_row, merged.min_col): merged
+            for merged in sheet.merged_cells.ranges
+            if row <= merged.min_row < row + rows and col <= merged.min_col < col + cols
+        }
         formula_positions = []
         raw_cells = []
         # iter_rows creates Cell objects even for every untouched position in a window.
         for row_index in range(row, row + rows):
             for column_index in range(col, col + cols):
                 cell = sheet._cells.get((row_index, column_index))
+                merge = merge_anchors.get((row_index, column_index))
                 if cell is not None and (cell.value is not None or cell.has_style):
-                    raw_cells.append((row_index, column_index, cell))
+                    raw_cells.append((row_index, column_index, cell, merge))
                     if cell.data_type == 'f':
                         formula_positions.append((row_index, column_index))
+                elif merge is not None:
+                    raw_cells.append((row_index, column_index, None, merge))
         cached_values = {}
         if formula_positions:
             with _cached_workbook(raw, data_only=True) as cached:
@@ -527,7 +572,12 @@ def read_cells(content, sheet_name, row, col, rows, cols):
                     c_cell = cached_sheet._cells.get((r_idx, c_idx))
                     cached_values[(r_idx, c_idx)] = c_cell.value if c_cell is not None else None
         cells = []
-        for row_index, column_index, cell in raw_cells:
+        for row_index, column_index, cell, merge in raw_cells:
+            if cell is None:
+                style_dict = _merged_outer_borders(sheet, workbook, merge, {})
+                if style_dict:
+                    cells.append({'row': row_index, 'col': column_index, 'value': None, 'display': '', 'style': style_dict})
+                continue
             value = cell.value
             display_value = cached_values.get((row_index, column_index)) if cell.data_type == 'f' else value
             item = {'row': row_index, 'col': column_index, 'value': cell_value(value), 'display': formatted_value(display_value, cell.number_format, workbook.epoch)}
@@ -535,8 +585,11 @@ def read_cells(content, sheet_name, row, col, rows, cols):
                 item['formula_cached'] = display_value is not None
                 if display_value is None:
                     item['display'] = cell_value(value)
-            if cell.has_style:
-                item['style'] = cell_style(cell, workbook)
+            style_dict = cell_style(cell, workbook) if cell.has_style else {}
+            if merge is not None:
+                _merged_outer_borders(sheet, workbook, merge, style_dict)
+            if style_dict:
+                item['style'] = style_dict
             if isinstance(display_value, (int, float)) and not isinstance(display_value, bool):
                 item.setdefault('style', {})['textAlign'] = item.get('style', {}).get('textAlign', 'right')
             cells.append(item)

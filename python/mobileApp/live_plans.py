@@ -88,7 +88,9 @@ def backup(state_id):
 def changed(plan, user):
     state, _ = LivePlanState.objects.get_or_create(**target(plan))
     LivePlanState.objects.filter(pk=state.pk).update(revision=F('revision') + 1, editor=user)
+    state.refresh_from_db(fields=['revision'])
     transaction.on_commit(lambda pk=state.pk: queue_backup(pk))
+    return state.revision
 
 
 def resume_backups():
@@ -126,7 +128,11 @@ def edit(request, view, args, kwargs):
             if receipt.kind != kind or receipt.plan_id != plan.pk:
                 transaction.set_rollback(True)
                 return JsonResponse({'error': 'La operación pertenece a otro plano.'}, status=409)
-            return JsonResponse({'already_applied': True}, headers={'X-Live-Applied': str(receipt.token)})
+            rev = LivePlanState.objects.filter(**target(plan)).values_list('revision', flat=True).first() or 0
+            headers = {'X-Live-Applied': str(receipt.token)}
+            if rev:
+                headers['X-Live-Revision'] = str(rev)
+            return JsonResponse({'already_applied': True}, headers=headers)
         if not plan.auto_save:
             transaction.set_rollback(True)
             return JsonResponse(
@@ -152,9 +158,12 @@ def edit(request, view, args, kwargs):
         receipt.kind, receipt.plan_id = kind, plan.pk
         receipt.save(update_fields=['kind', 'plan_id'])
         response['X-Live-Applied'] = str(receipt.token)
+    latest_revision = 0
     for related_plan in related:
         if not related_plan.draft_of_id and related_plan.auto_save:
-            changed(related_plan, request.user)
+            latest_revision = max(latest_revision, changed(related_plan, request.user))
+    if latest_revision:
+        response['X-Live-Revision'] = str(latest_revision)
     return response
 
 

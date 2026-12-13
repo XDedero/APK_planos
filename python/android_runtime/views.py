@@ -1150,3 +1150,16 @@ def live_plan_changes(request, kind, plan_id):
                 plan.cloud_origin or RemoteReference.objects.filter(pk=plan.cloud_key).exists()):
             _schedule_remote_live_poll(plan.pk, plan.cloud_origin or plan.cloud_key, plan.cloud_key)
     return live_plans.changes(request, kind, plan_id)
+
+
+@require_GET
+def cloud_health(request):
+    from time import perf_counter
+    from . import cloud
+
+    started = perf_counter()
+    try:
+        cloud.request('/health', timeout=6)
+    except CloudError as exc:
+        return JsonResponse({'ok': False, 'error': str(exc)}, status=503)
+    return JsonResponse({'ok': True, 'latency_ms': int((perf_counter() - started) * 1000)})

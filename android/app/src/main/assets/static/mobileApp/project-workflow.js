@@ -274,6 +274,236 @@
     const uploadStages = { queued: 'Guardado en este dispositivo. Esperando turno para subir…', preparing: 'Preparando los archivos para la nube…',
         pdf: 'Subiendo el PDF a la nube…', excel: 'Subiendo el Excel y sus hojas a la nube…',
         database: 'Guardando el plano, las hojas y los botones en la base de datos…', confirming: 'Confirmando el guardado completo…' };
+    const autoSaveBar = document.createElement('aside');
+    autoSaveBar.id = 'autoSaveUploadBar';
+    autoSaveBar.className = 'autosave-upload-bar';
+    autoSaveBar.hidden = true;
+    autoSaveBar.setAttribute('role', 'status');
+    autoSaveBar.setAttribute('aria-live', 'polite');
+    autoSaveBar.innerHTML = `<span class="autosave-upload-caret" aria-hidden="true"></span>
+        <div class="autosave-upload-head"><span class="autosave-upload-label"></span><span class="autosave-upload-timer">0,0 s</span></div>
+        <progress class="autosave-upload-progress" max="100" value="15"></progress>
+        <small class="autosave-upload-detail"></small>`;
+    document.body.append(autoSaveBar);
+    const autoSaveLabel = autoSaveBar.querySelector('.autosave-upload-label');
+    const autoSaveTimerEl = autoSaveBar.querySelector('.autosave-upload-timer');
+    const autoSaveProgressEl = autoSaveBar.querySelector('.autosave-upload-progress');
+    const autoSaveDetailEl = autoSaveBar.querySelector('.autosave-upload-detail');
+    let autoSaveJobId = 0, autoSaveTickTimer = null, autoSaveHideTimer = null, autoSavePositionRaf = 0;
+    let autoSaveAnchorSpec = null, autoSaveLastResult = null;
+    const formatElapsed = (ms) => `${(Math.max(0, ms) / 1000).toFixed(1).replace('.', ',')} s`;
+    function clearAutoSaveTimers() {
+        clearInterval(autoSaveTickTimer); autoSaveTickTimer = null;
+        clearTimeout(autoSaveHideTimer); autoSaveHideTimer = null;
+    }
+    function stopAutoSavePositionLoop() {
+        cancelAnimationFrame(autoSavePositionRaf);
+        autoSavePositionRaf = 0;
+    }
+    function isUsableAnchor(node) {
+        if (!node || !node.isConnected) return false;
+        const rect = node.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        const container = node.closest('#pdfViewport, #dxfViewport');
+        if (container) {
+            const box = container.getBoundingClientRect();
+            if (rect.bottom < box.top || rect.top > box.bottom || rect.right < box.left || rect.left > box.right) return false;
+        }
+        return rect.bottom >= 0 && rect.top <= window.innerHeight && rect.right >= 0 && rect.left <= window.innerWidth;
+    }
+    function resolveAnchorCandidate(spec) {
+        const value = typeof spec === 'function' ? spec(autoSaveLastResult) : spec;
+        const el = typeof value === 'string' ? document.querySelector(value) : value;
+        return isUsableAnchor(el) ? el : null;
+    }
+    function resolveAutoSaveAnchor() {
+        const custom = resolveAnchorCandidate(autoSaveAnchorSpec);
+        if (custom) return custom;
+        const viewportPin = active?.viewport?.querySelector('.plan-pin-pending .motor-pin, .plan-pin-pending, .pdf-plan-marker.selected, .motor-target.selected .motor-pin, .motor-target.selected');
+        if (isUsableAnchor(viewportPin)) return viewportPin;
+        const fallbackBtn = full ? byId('fullscreenAddMarker') : byId(active?.kind === 'pdf' ? 'btnPdfAddMarker' : 'btnAddCadMarker');
+        return isUsableAnchor(fallbackBtn) ? fallbackBtn : null;
+    }
+    function positionAutoSaveBar() {
+        if (autoSaveBar.hidden) return;
+        const vw = window.innerWidth || document.documentElement.clientWidth;
+        const vh = window.innerHeight || document.documentElement.clientHeight;
+        const barRect = autoSaveBar.getBoundingClientRect();
+        const pad = 6, gap = 6;
+        const anchor = resolveAutoSaveAnchor();
+        if (!anchor) {
+            autoSaveBar.dataset.placement = 'floating';
+            autoSaveBar.style.left = `${Math.round(Math.max(pad, (vw - barRect.width) / 2))}px`;
+            autoSaveBar.style.top = `${Math.round(Math.max(pad, Math.min(vh - barRect.height - pad, full ? 64 : vh * 0.16)))}px`;
+            return;
+        }
+        const rect = anchor.getBoundingClientRect();
+        const centerX = rect.left + rect.width / 2;
+        const left = Math.round(Math.max(pad, Math.min(vw - barRect.width - pad, centerX - barRect.width / 2)));
+        const caretX = Math.round(Math.max(16, Math.min(barRect.width - 16, centerX - left)));
+        const belowTop = Math.round(rect.bottom + gap);
+        const aboveTop = Math.round(rect.top - gap - barRect.height);
+        let placement = 'below', top = belowTop;
+        if (belowTop + barRect.height > vh - pad) {
+            if (aboveTop >= pad) {
+                placement = 'above';
+                top = aboveTop;
+            } else {
+                top = Math.round(Math.max(pad, vh - barRect.height - pad));
+            }
+        }
+        autoSaveBar.dataset.placement = placement;
+        autoSaveBar.style.left = `${left}px`;
+        autoSaveBar.style.top = `${top}px`;
+        autoSaveBar.style.setProperty('--caret-x', `${caretX}px`);
+    }
+    function startAutoSavePositionLoop() {
+        stopAutoSavePositionLoop();
+        const step = () => {
+            if (autoSaveBar.hidden) { autoSavePositionRaf = 0; return; }
+            positionAutoSaveBar();
+            autoSavePositionRaf = requestAnimationFrame(step);
+        };
+        autoSavePositionRaf = requestAnimationFrame(step);
+    }
+    function hideAutoSaveBar() {
+        autoSaveJobId++;
+        clearAutoSaveTimers();
+        stopAutoSavePositionLoop();
+        autoSaveAnchorSpec = null;
+        autoSaveLastResult = null;
+        autoSaveBar.hidden = true;
+        delete autoSaveBar.dataset.state;
+        delete autoSaveBar.dataset.placement;
+    }
+    function finishAutoSaveBar(jobId, state, { label, detail, progress = 100, elapsedMs, hideAfterMs = 2600 }) {
+        if (autoSaveJobId !== jobId) return;
+        clearAutoSaveTimers();
+        const elapsed = formatElapsed(elapsedMs);
+        autoSaveBar.dataset.state = state;
+        autoSaveTimerEl.textContent = elapsed;
+        autoSaveProgressEl.value = progress;
+        if (label) autoSaveLabel.textContent = label;
+        autoSaveDetailEl.textContent = detail ?? `${label} en ${elapsed}`;
+        positionAutoSaveBar();
+        autoSaveHideTimer = setTimeout(() => { if (autoSaveJobId === jobId) hideAutoSaveBar(); }, hideAfterMs);
+    }
+    async function awaitAutoSaveCloud(jobId, plan, targetRevision, startedAt, doneLabel) {
+        const kind = plan.kind;
+        const originalId = plan.original_plan_id || plan.id;
+        const statusUrl = `/api/projects/?status=1&${encodeURIComponent(kind)}=${encodeURIComponent(originalId)}`;
+        const deadline = Date.now() + 120_000;
+        const pollDelays = [150, 150, 200, 250, 400];
+        let uploadedSince = 0, pollIndex = 0;
+        while (autoSaveJobId === jobId && Date.now() < deadline) {
+            const delayMs = pollDelays[Math.min(pollIndex++, pollDelays.length - 1)];
+            await new Promise(resolve => setTimeout(resolve, delayMs));
+            if (autoSaveJobId !== jobId || active?.plan?.auto_save !== true || absolute) return;
+            try {
+                const data = await request(statusUrl);
+                if (autoSaveJobId !== jobId) return;
+                const saved = (data.plans || []).find(item => item.kind === kind && item.plan_id === originalId);
+                if (!saved) {
+                    if ((!targetRevision && performance.now() - startedAt > 1200) || (performance.now() - startedAt > 3000)) {
+                        finishAutoSaveBar(jobId, 'done', { label: doneLabel, elapsedMs: performance.now() - startedAt });
+                        return;
+                    }
+                    continue;
+                }
+                if (saved.cloud_status === 'error') {
+                    finishAutoSaveBar(jobId, 'error', {
+                        detail: saved.cloud_error || 'Error al subir a la nube.',
+                        elapsedMs: performance.now() - startedAt,
+                        hideAfterMs: 5000,
+                    });
+                    return;
+                }
+                const archived = Number(saved.live_archived_revision || 0);
+                if (targetRevision && archived < targetRevision) {
+                    autoSaveProgressEl.value = 35;
+                    autoSaveDetailEl.textContent = 'Preparando archivos para la nube…';
+                    continue;
+                }
+                if (saved.cloud_status === 'pending') {
+                    autoSaveProgressEl.value = Math.max(40, Math.min(95, saved.cloud_progress || 45));
+                    autoSaveDetailEl.textContent = uploadStages[saved.cloud_stage] || 'Subiendo a la nube…';
+                    continue;
+                }
+                if (saved.cloud_status === 'uploaded' || saved.cloud_status === 'partial') {
+                    uploadedSince ||= Date.now();
+                    autoSaveProgressEl.value = 95;
+                    autoSaveDetailEl.textContent = 'Confirmando registro en la nube…';
+                    if (Date.now() - uploadedSince < 8000) continue;
+                }
+                finishAutoSaveBar(jobId, 'done', { label: doneLabel, elapsedMs: performance.now() - startedAt });
+                return;
+            } catch (_) {
+                if (window.relOffline?.offline || !navigator.onLine) {
+                    finishAutoSaveBar(jobId, 'offline', {
+                        detail: 'Sin conexión · Pendiente de subir a la nube',
+                        elapsedMs: performance.now() - startedAt,
+                        hideAfterMs: 4000,
+                    });
+                    return;
+                }
+            }
+        }
+        if (autoSaveJobId === jobId) hideAutoSaveBar();
+    }
+    async function trackAutoSaveUpload(plan, { label = 'Subiendo cambios a la nube…', doneLabel = 'Subido a la nube', anchor = null } = {}, task) {
+        if (!plan || plan.auto_save !== true) return await task();
+        const jobId = ++autoSaveJobId;
+        clearAutoSaveTimers();
+        autoSaveAnchorSpec = anchor;
+        autoSaveLastResult = null;
+        const startedAt = performance.now();
+        let targetRevision = 0, wasOffline = false;
+        const onLiveResponse = (event) => {
+            if (event.detail?.offline) wasOffline = true;
+            if (event.detail?.revision) targetRevision = Math.max(targetRevision, event.detail.revision);
+        };
+        window.addEventListener('live-operation-response', onLiveResponse);
+        if (!absolute) {
+            autoSaveBar.hidden = false;
+            autoSaveBar.dataset.state = 'uploading';
+            autoSaveLabel.textContent = label;
+            autoSaveTimerEl.textContent = '0,0 s';
+            autoSaveProgressEl.value = 15;
+            autoSaveDetailEl.textContent = 'Enviando cambios…';
+            positionAutoSaveBar();
+            startAutoSavePositionLoop();
+            autoSaveTickTimer = setInterval(() => {
+                if (autoSaveJobId === jobId) autoSaveTimerEl.textContent = formatElapsed(performance.now() - startedAt);
+            }, 100);
+        }
+        try {
+            const result = await task();
+            autoSaveLastResult = result;
+            if (autoSaveJobId !== jobId) return result;
+            positionAutoSaveBar();
+            if (wasOffline || window.relOffline?.offline || !navigator.onLine) {
+                finishAutoSaveBar(jobId, 'offline', {
+                    detail: 'Sin conexión · Pendiente de subir a la nube',
+                    elapsedMs: performance.now() - startedAt,
+                    hideAfterMs: 4000,
+                });
+                return result;
+            }
+            autoSaveProgressEl.value = 30;
+            autoSaveDetailEl.textContent = 'Subiendo a la nube…';
+            awaitAutoSaveCloud(jobId, plan, targetRevision, startedAt, doneLabel);
+            return result;
+        } catch (error) {
+            finishAutoSaveBar(jobId, 'error', {
+                detail: error?.message || 'Error al guardar.',
+                elapsedMs: performance.now() - startedAt,
+                hideAfterMs: 5500,
+            });
+            throw error;
+        } finally {
+            window.removeEventListener('live-operation-response', onLiveResponse);
+        }
+    }
     for (const [id, anchor] of [['pdfProjectUploadProgress', 'pdfProjectSaveStatus'], ['cadProjectUploadProgress', 'cadProjectSaveStatus'], ['fullscreenUploadProgress', 'fullscreenPlanStatus']]) {
         const element = document.createElement('section');
         element.id = id; element.className = 'project-upload-progress'; element.hidden = true;
@@ -284,7 +514,7 @@
         const plan = active?.plan, pending = saving || plan?.cloud_status === 'pending';
         for (const id of ['pdfProjectUploadProgress', 'cadProjectUploadProgress', 'fullscreenUploadProgress']) {
             const element = byId(id);
-            element.hidden = !plan || (id === 'fullscreenUploadProgress' ? !full : id.startsWith('pdf') !== (active.kind === 'pdf')) ||
+            element.hidden = !plan || plan.auto_save === true || (id === 'fullscreenUploadProgress' ? !full : id.startsWith('pdf') !== (active.kind === 'pdf')) ||
                 (!saving && !plan._saveRequestError && !['pending', 'uploaded', 'synced', 'partial', 'error'].includes(plan.cloud_status));
             if (element.hidden) continue;
             const state = saving ? 'pending' : plan._saveRequestError ? 'error' : plan.cloud_status;
@@ -359,7 +589,7 @@
             const input = byId(`${prefix === 'Pdf' ? 'pdf' : 'cad'}AutoSaveToggle`);
             wrap.hidden = !toggleAllowed;
             input.checked = Boolean(active?.kind === kind && (pendingAutoSave !== null ? pendingAutoSave : active.plan.auto_save));
-            input.disabled = !toggleAllowed || isBusy() || Boolean(window.relOffline?.offline);
+            input.disabled = !toggleAllowed || isBusy() || Boolean(window.relOffline?.offline) || !navigator.onLine;
             byId(`btnDelete${prefix}Plan`).disabled = isBusy();
         }
         const editable = Boolean(rights().can_assign);
@@ -378,7 +608,7 @@
         fullAutoSave.hidden = !active || !canToggleAutoSave();
         fullAutoSave.setAttribute('aria-pressed', String(autoEnabled));
         fullAutoSave.textContent = autoEnabled ? 'Auto guardado: Activado' : 'Auto guardado: Desactivado';
-        fullAutoSave.disabled = fullAutoSave.hidden || isBusy() || Boolean(window.relOffline?.offline);
+        fullAutoSave.disabled = fullAutoSave.hidden || isBusy() || Boolean(window.relOffline?.offline) || !navigator.onLine;
         byId('fullscreenDeletePlan').hidden = !active || !canDelete();
         byId('fullscreenMoveMarkerQuick').hidden = !active || !canMove();
         byId('fullscreenPermissions').hidden = !rights().can_manage_plan_permissions;
@@ -436,6 +666,7 @@
     }
     function deactivate(kind) {
         if (active?.kind !== kind) return;
+        hideAutoSaveBar();
         exitFullscreen();
         active = null;
         selection(null);
@@ -627,7 +858,7 @@
     }
     async function toggleAutoSave(enabled) {
         if (!active || isBusy() || !canToggleAutoSave()) { update(); return false; }
-        if (window.relOffline?.offline) {
+        if (window.relOffline?.offline || !navigator.onLine) {
             status('Conéctate al servidor para cambiar el auto guardado.', true);
             update();
             return false;
@@ -674,6 +905,7 @@
                 keepOnDevice(data.plan);
                 status('Auto guardado activado. Los cambios se guardan y comparten en tiempo real.');
             } else {
+                hideAutoSaveBar();
                 if (data.published_plan) {
                     window.planVersions?.remember?.(data.published_plan);
                     keepOnDevice(data.published_plan);
@@ -760,8 +992,12 @@
     window.addEventListener('live-plan-synced', async ({detail}) => {
         const plan = active?.plan;
         if (!plan || plan.detail_url !== detail) return;
-        const state = await window.relOffline.state();
-        plan._queuedOfflineSave = state.rows.some(row => row.projectDetail === detail);
+        if (window.relOffline?.state) {
+            const state = await window.relOffline.state();
+            plan._queuedOfflineSave = state.rows.some(row => row.projectDetail === detail);
+        } else {
+            plan._queuedOfflineSave = false;
+        }
         editEpoch++;
         if (active) active.plan._liveRevision = null;
         if (!plan._queuedOfflineSave) status('Auto guardado');
@@ -983,6 +1219,7 @@
     }
     async function enterAbsolute() {
         if (!full || !active || isBusy() || window.planSectors?.editing) return;
+        hideAutoSaveBar();
         await active.setMode('explore');
         window.planSectors?.leaveSelection();
         absolute = true;
@@ -1062,22 +1299,24 @@
     const outsideClickInterval = 500;
     const clickMovementLimit = 6;
     let outsidePress = null, lastOutsideClick = null, pendingDeselection = null;
-    function canDeselectAt(target) {
-        if (!active || !selectedActions || !(target instanceof Element)) return false;
+    const isMoveMode = () => Boolean(active?.viewer?.moving);
+    function canActOutsideAt(target) {
+        if (!active || (!selectedActions && !isMoveMode()) || !(target instanceof Element)) return false;
         if (target.closest('[data-pdf-marker-id], [data-motor-id]')) return false;
         if (active.viewport.contains(target) &&
             (active.viewer.placing || window.planSectors?.editing || target.closest('.sector-selectable, [data-sector-handle]'))) return false;
         // Keep controls that operate on the current button usable while editing.
         if (window.workbookEditor?.visible || document.querySelector('.modal.show, .app-confirm[open]') || !byId('pdfMarkerDialog').hidden) return false;
         return !(target.closest('button, input, select, textarea, label, a') && target.closest(
-            '#btnPlanFullscreenMenu, #fullscreenPlanMenu, #fullscreenSelection, #pdfAreaPanel, .plan-button-sidebar, #btnPdfAdjustArea, #btnMoveCadMarker, #btnPdfCopyButton, #btnCadCopyButton'
+            '#btnPlanFullscreenMenu, #fullscreenPlanMenu, #fullscreenSelection, #pdfAreaPanel, .plan-button-sidebar, #btnPdfAdjustArea, #btnPdfMoveMarker, #btnMoveCadMarker, #fullscreenMoveMarkerQuick, #btnPdfCopyButton, #btnCadCopyButton'
         ));
     }
     function resetOutsideClicks() {
         outsidePress = lastOutsideClick = pendingDeselection = null;
     }
     function movedFromPress(event, press) {
-        return Math.hypot(event.clientX - press.x, event.clientY - press.y) > clickMovementLimit;
+        const limit = press.type === 'touch' ? 12 : clickMovementLimit;
+        return Math.hypot(event.clientX - press.x, event.clientY - press.y) > limit;
     }
     function finishOutsideDeselection(press) {
         if (!press || pendingDeselection !== press) return;
@@ -1088,12 +1327,12 @@
     }
     document.addEventListener('pointerdown', event => {
         pendingDeselection = null;
-        if (event.button !== 0 || !event.isPrimary || !canDeselectAt(event.target)) {
+        if (event.button !== 0 || !event.isPrimary || !canActOutsideAt(event.target)) {
             resetOutsideClicks();
             return;
         }
         outsidePress = {id: event.pointerId, x: event.clientX, y: event.clientY,
-            plan: active.plan, buttonId: selectedActions.buttonId, type: event.pointerType};
+            plan: active.plan, buttonId: selectedActions?.buttonId ?? null, moving: isMoveMode(), type: event.pointerType};
     }, true);
     document.addEventListener('pointermove', event => {
         if (outsidePress?.id === event.pointerId && movedFromPress(event, outsidePress)) resetOutsideClicks();
@@ -1103,14 +1342,21 @@
         if (!press || press.id !== event.pointerId) return;
         outsidePress = null;
         const target = document.elementFromPoint(event.clientX, event.clientY);
-        if (movedFromPress(event, press) || press.plan !== active?.plan || press.buttonId !== selectedActions?.buttonId || !canDeselectAt(target)) {
+        const movingNow = isMoveMode();
+        if (movedFromPress(event, press) || press.plan !== active?.plan || press.moving !== movingNow ||
+            (!press.moving && press.buttonId !== selectedActions?.buttonId) || !canActOutsideAt(target)) {
             resetOutsideClicks();
             return;
         }
         const now = performance.now();
-        if (lastOutsideClick?.plan === press.plan && lastOutsideClick.buttonId === press.buttonId &&
+        if (lastOutsideClick?.plan === press.plan && lastOutsideClick.moving === press.moving &&
+            (press.moving || lastOutsideClick.buttonId === press.buttonId) &&
             lastOutsideClick.type === press.type && now - lastOutsideClick.time <= outsideClickInterval) {
             resetOutsideClicks();
+            if (press.moving) {
+                active.setMode('explore');
+                return;
+            }
             pendingDeselection = press;
             // Let the tap finish before removing controls that can shift the view.
             setTimeout(() => finishOutsideDeselection(press), 350);
@@ -1535,7 +1781,7 @@
     window.addEventListener('pageshow', () => synchronize(true));
     window.addEventListener('online', () => synchronize(true));
     window.addEventListener('beforeunload', event => {
-        if (saving || active?.plan._projectDirty) {
+        if (saving || (!active?.plan.auto_save && active?.plan._projectDirty)) {
             event.preventDefault();
             event.returnValue = '';
         }
@@ -1653,6 +1899,7 @@
         if (active && !isBusy() && canMove()) active.setMode(byId('fullscreenMoveMarkerQuick').getAttribute('aria-pressed') === 'true' ? 'explore' : 'move');
     });
     function modeChanged(mode, copying = false) {
+        resetOutsideClicks();
         window.planSectors?.leaveSelection();
         for (const [id, value] of [['fullscreenAddMarker', 'add'], ['fullscreenMoveMarkerQuick', 'move']]) byId(id).setAttribute('aria-pressed', String(mode === value));
         if (copying) status('Elige dónde colocar la copia del botón.');
@@ -1743,11 +1990,12 @@
     document.addEventListener('workbook:saved', dirty);
     window.projectWorkspace = {
         get active() { return active; }, get full() { return full; }, get absolute() { return absolute; }, get selected() { return selectedActions; },
-        preparePlan, resumeOfflineDraft, openDeviceDraft, restoreAfterPicker,
+        preparePlan, trackAutoSaveUpload, resumeOfflineDraft, openDeviceDraft, restoreAfterPicker,
         activate, deactivate, selection, dirty, update, saveActive, toggleAutoSave, exportActive, listSaved, showSaved, exitFullscreen, deletePlan, modeChanged, keepOnDevice,
         reportStatus(message, error = false) { status(message, error); },
         reportError(message) { status(message, true); },
         reset() {
+            hideAutoSaveBar();
             permissionDialog.close();
             libraryRequestVersion += 1;
             libraryLoading = false;

@@ -10,7 +10,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import transaction
-from django.http import FileResponse, JsonResponse
+from django.http import FileResponse, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.urls import reverse
 from django.utils import timezone
@@ -377,6 +377,51 @@ def upload_workbook(request):
     except ValidationError as exc:
         return error_response(exc)
     return JsonResponse({'workbook': workbook_data(document)}, status=201)
+
+
+@require_POST
+@api_permissions()
+def convert_xls(request):
+    from .xls_converter import xls_to_xlsx
+
+    upload = request.FILES.get('file')
+    if not upload:
+        return error_response('Seleccione un archivo .xls.')
+    try:
+        converted = xls_to_xlsx(upload)
+    except ValidationError as exc:
+        return error_response(exc)
+    return HttpResponse(
+        converted,
+        content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    )
+
+
+@require_POST
+@api_permissions()
+def stage_button_upload(request):
+    from pathlib import Path
+    from .button_import import inspect_button_file, save_staged_upload
+
+    upload = request.FILES.get('file')
+    if not upload:
+        return error_response('Seleccione un archivo Excel, OpenDocument o CSV.')
+    try:
+        content, chosen, sheets = inspect_button_file(
+            upload, request.POST.get('source_sheet'), allow_default=True, flatten_formulas=True, return_sheets=True,
+        )
+        name = upload.name if upload.name.lower().endswith('.xlsx') else Path(upload.name).stem + '.xlsx'
+        staged_id = save_staged_upload(request.user, name[:255], content, chosen, sheets)
+    except ValidationError as exc:
+        return error_response(exc)
+    return JsonResponse({
+        'staged_file_id': staged_id,
+        'staged_id': staged_id,
+        'name': name[:255],
+        'source_sheet': chosen,
+        'sheets': sheets,
+        'size': len(content),
+    }, status=201)
 
 
 @require_POST

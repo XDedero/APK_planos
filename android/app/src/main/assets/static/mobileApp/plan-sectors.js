@@ -59,7 +59,6 @@
     legend.className='plan-sector-legend';legend.hidden=true;
     legend.setAttribute('aria-label','Leyenda de sectores');
     let current=null,layer=null,selecting=false,editing=null,gesture=null,vertexTap=null,saving=false,paint=false,memberSector=null,configTarget=null;
-    const isLiveAutoSave=()=>Boolean(editing?.context?.plan?.auto_save && !editing?.context?.plan?.is_draft);
     const canAdd=()=>Boolean(current?.plan.permissions?.can_create_sectors ?? current?.plan.permissions?.can_assign);
     const editable=()=>Boolean(current?.plan.permissions?.can_edit_sectors);
     const selectable=()=>selecting && editable() && !editing && !saving && !current.isBusy?.() &&
@@ -355,7 +354,10 @@
                 if(saving || !confirm(`¿Eliminar el sector «${sector.name}»? Sus botones se conservarán.`)) return;
                 saving=true;remove.disabled=true;
                 try {
-                    if(await request(context,{action:'delete',id:sector.id,previous:sector})) {
+                    const tracker=window.projectWorkspace?.trackAutoSaveUpload;
+                    const run=()=>request(context,{action:'delete',id:sector.id,previous:sector});
+                    const sectorAnchor=()=>remove.isConnected&&remove.getBoundingClientRect().width>0?remove:(window.projectWorkspace?.full?byId('fullscreenSectors'):byId(context.kind==='pdf'?'btnPdfSectors':'btnCadSectors'));
+                    if(await (tracker ? tracker(context.plan,{label:'Actualizando sectores en la nube…',doneLabel:'Sectores actualizados en la nube',anchor:sectorAnchor},run) : run())) {
                         window.projectWorkspace.dirty();byId('btnSectorBack').click();
                     }
                 } catch(error){status(list,error.message);}
@@ -391,12 +393,7 @@
         draft.x=Math.max(0,Math.min(dims.width,sector.x+30));
         draft.y=Math.max(0,Math.min(dims.height,sector.y+30));
         beginEditing(draft,null,{transform:true});
-        if (isLiveAutoSave()) {
-            await saveSector(false);
-            byId('sectorDrawingHint').textContent='Copia del sector: arrástrala hasta su nueva ubicación. Conserva el nombre, color y leyenda del original.';
-        } else {
-            byId('sectorDrawingHint').textContent='Copia del sector: arrástrala hasta su nueva ubicación. Conserva el nombre, color y leyenda del original. Guardar sector confirma la copia; Cancelar la descarta.';
-        }
+        byId('sectorDrawingHint').textContent='Copia del sector: arrástrala hasta su nueva ubicación. Conserva el nombre, color y leyenda del original. Guardar sector confirma la copia; Cancelar la descarta.';
         byId('btnSectorSave').focus();
     }
     async function configure(sector=null) {
@@ -431,7 +428,6 @@
         if(shape==='rectangle' && !previous) draft.height=draft.width*.6;
         Object.assign(draft,{shape,name,color});
         beginEditing(draft,previous);
-        if (isLiveAutoSave() && !editing.vertices && (shape !== 'brush' || draft.strokes?.length)) await saveSector(false);
     };
     byId('btnCreatePlanSector').onclick=()=>configure();
     byId('btnSectorBack').onclick=()=>{memberSector=null;byId('planSectorMembers').hidden=true;byId('planSectorRows').hidden=false;byId('btnSectorBack').hidden=true;renderList();status(list,'');};
@@ -444,7 +440,10 @@
         if(!sector) {syncFields();return;}
         saving=true;dock.querySelectorAll('button,input,select').forEach(node=>{node.disabled=true;});
         try {
-            if(await request(draft.context,{action:'save',sector,previous:draft.previous})) {
+            const tracker=finish ? window.projectWorkspace?.trackAutoSaveUpload : null;
+            const run=()=>request(draft.context,{action:'save',sector,previous:draft.previous});
+            const sectorAnchor=()=>{const saveBtn=byId('btnSectorSave');if(saveBtn&&!dock.hidden&&saveBtn.getBoundingClientRect().width>0)return saveBtn;return window.projectWorkspace?.full?byId('fullscreenSectors'):byId(draft.context.kind==='pdf'?'btnPdfSectors':'btnCadSectors');};
+            if(await (tracker ? tracker(draft.context.plan,{label:'Subiendo sector a la nube…',doneLabel:'Sector subido a la nube',anchor:sectorAnchor},run) : run())) {
                 window.projectWorkspace.dirty();
                 if (finish) stopEditing();
                 else if (editing === draft) draft.previous = clone(sector);
@@ -452,17 +451,16 @@
         }catch(error){byId('sectorDrawingHint').textContent=error.message;}
         finally{saving=false;dock.querySelectorAll('button,input,select').forEach(node=>{node.disabled=false;});draw();}
     };
-    byId('btnSectorSave').onclick=()=>saveSector();
-    byId('sectorEditColor').onchange=()=>{if(isLiveAutoSave()) saveSector(false);};
+    byId('btnSectorSave').onclick=()=>saveSector(true);
     byId('btnSectorPaint').onclick=()=>{paint=true;syncFields();draw();};
     byId('btnSectorTransform').onclick=()=>{paint=false;syncFields();draw();};
-    byId('btnSectorUndo').onclick=()=>{editing?.draft.strokes?.pop();draw();if(isLiveAutoSave()&&editing?.draft.strokes?.length)saveSector(false);};
+    byId('btnSectorUndo').onclick=()=>{editing?.draft.strokes?.pop();draw();};
     byId('btnSectorUndoPoint').onclick=()=>{editing?.vertices?.pop();syncFields();draw();};
     byId('sectorEditShape').onchange=()=>{
         if(!editing||saving||editing.draft.shape==='brush') return;
         editing.draft.shape=byId('sectorEditShape').value;
         if(['circle','square'].includes(editing.draft.shape)) editing.draft.height=editing.draft.width;
-        syncFields();draw();if(isLiveAutoSave()) saveSector(false);
+        syncFields();draw();
     };
     byId('sectorEditColor').oninput = event => {
         if(!editing||saving) return;
@@ -534,17 +532,14 @@
             const p=point(event),d=dimensions();
             if(!p||!d||p.x<0||p.x>d.width||p.y<0||p.y>d.height) return;
             points.push([p.x,p.y]);syncFields();draw();
-            if (isLiveAutoSave() && tracedPolygon()) saveSector(false);
             return;
         }
         if(!gesture||event.pointerId!==gesture.id) return;
         event.preventDefault();event.stopImmediatePropagation();
-        const moved = JSON.stringify(editing.draft) !== JSON.stringify(gesture.before);
         if(event.type==='pointercancel') editing.draft=gesture.before;
         gesture=null;
         if(current.viewport.hasPointerCapture(event.pointerId))current.viewport.releasePointerCapture(event.pointerId);
         draw();syncFields();
-        if (isLiveAutoSave() && moved && event.type === 'pointerup') saveSector(false);
     }
     const bound=new WeakSet();
     function render(context) {

@@ -18,7 +18,16 @@
 .motor-bounds { fill: transparent; stroke: transparent; vector-effect: non-scaling-stroke; }
 .motor-pin { fill: #fbbf24; stroke: #0f172a; stroke-width: 2; vector-effect: non-scaling-stroke; }
 .motor-pin-hit { fill: transparent; }
-.plan-pin-pending .motor-pin { stroke: #fff; stroke-dasharray: 3 2; }
+@keyframes dxfPinSpin {
+    from { stroke-dashoffset: 0; }
+    to { stroke-dashoffset: -20; }
+}
+.plan-pin-pending .motor-pin {
+    stroke: #2563eb;
+    stroke-width: 3;
+    stroke-dasharray: 6 4;
+    animation: dxfPinSpin .65s linear infinite;
+}
 .motor-label { fill: #0f172a; text-anchor: middle; dominant-baseline: central; font-weight: 800; pointer-events: none; }
 .motor-target.has-excel .motor-pin { fill: #4ade80; }
 .motor-target.selected .motor-pin, .motor-target:focus .motor-pin { fill: var(--company-border, #60a5fa); stroke: white; stroke-width: 3; }

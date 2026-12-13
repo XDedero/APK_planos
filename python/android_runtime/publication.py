@@ -1,4 +1,5 @@
 """Device outbox: bounded transfers, isolated account, confirmed server receipt."""
+from collections import OrderedDict
 import copy,hashlib,json,logging,shutil,tempfile,threading,zipfile
 from pathlib import Path
 from django.db.models import Q
@@ -79,6 +80,21 @@ def _synchronize(work,only_ids):
                 or operation.payload.get('principal_id')!=identity['principal_id']):
             operation.state='conflict';operation.error='Estos cambios pertenecen a otra cuenta.'
             operation.save(using=alias,update_fields=['state','error']);blocked.add(operation.entity);continue
+        target=(SavedProject.objects.using(alias).filter(pk=operation.payload.get('saved_id'),saved_at=operation.payload.get('saved_at'))
+                if operation.kind=='project' else SavedProject.objects.using(alias).none())
+        if operation.kind=='project' and operation.payload.get('live') and operation.state=='pending':
+            newer_live=any(
+                later.payload.get('live')
+                and later.payload.get('company_id')==identity['company_id']
+                and later.payload.get('principal_id')==identity['principal_id']
+                for later in pending.filter(
+                    entity=operation.entity,kind='project',state='pending',created_at__gt=operation.created_at
+                ).only('pk','payload')
+            )
+            if newer_live:
+                if pending.filter(pk=operation.pk,state='pending').update(state='done',error='Agrupado con guardado más reciente.'):
+                    target.update(cloud_status='pending',cloud_stage='queued',cloud_progress=10)
+                    continue
         from django.db.models import F
         claimed=pending.filter(pk=operation.pk,state__in=['pending','uploading']).update(
             state='uploading',attempts=F('attempts')+1,error='')
@@ -120,7 +136,7 @@ def _synchronize(work,only_ids):
                 operation.save(using=alias, update_fields=['state', 'error'])
                 continue
             if operation.kind!='project':raise CloudError('Esta sincronización no es un guardado de plano. Se conserva pendiente para revisar su adaptación.',409)
-            receipt=publish_project(operation,work,client,progress)
+            receipt=publish_project(operation,work,client,progress,first_attempt=(operation.attempts<=1))
             RemoteReference.objects.using(alias).update_or_create(pk=operation.entity,defaults={'revision':receipt['revision'],'metadata':receipt})
             target.update(cloud_status='synced',cloud_stage='done',cloud_progress=100,cloud_error='',cloud_receipt=receipt)
             PdfPlan.objects.using(alias).filter(
@@ -157,7 +173,21 @@ def _synchronize(work,only_ids):
     return {'retry':outstanding.filter(state__in=['pending','uploading']).exists(),'count':outstanding.count(),
             'message':'Sincronización completada.' if not outstanding.exists() else 'Los cambios pendientes se conservan en este dispositivo.'}
 
-def publish_project(operation,work=None,client=None,progress=lambda *_:None):
+_SOURCE_META_LOCK=threading.Lock()
+_SOURCE_META_CACHE=OrderedDict()
+
+def _file_hashes(path):
+    sha=hashlib.sha256()
+    md5=hashlib.md5()
+    size=0
+    with path.open('rb') as stream:
+        while chunk:=stream.read(256*1024):
+            sha.update(chunk)
+            md5.update(chunk)
+            size+=len(chunk)
+    return {'size':size,'sha256':sha.hexdigest(),'md5':md5.hexdigest()}
+
+def publish_project(operation,work=None,client=None,progress=lambda *_:None,first_attempt=False):
     from .portable import attach_manifest
     from mobileApp.project_service import validate_pdf_source
     work=work or context();client=client or SessionClient(work['session']);payload=operation.payload
@@ -170,30 +200,54 @@ def publish_project(operation,work=None,client=None,progress=lambda *_:None):
         root=Path(temporary)
         with zipfile.ZipFile(archive) as package:
             manifest=json.loads(package.read('manifest.json'))
-            files={'source':root/'source.pdf','workbook':root/'book.xlsx'}
-            for role,member in [('source',manifest['source']),('workbook','workbooks/w1.xlsx')]:
-                with package.open(member) as source,files[role].open('wb') as output:shutil.copyfileobj(source,output)
-        if manifest.get('kind')!='pdf':raise CloudError('La publicación de DXF se debe validar en una etapa aparte. La copia local se conserva.',409)
-        attach_manifest(files['workbook'],manifest,files['source'],operation.entity)
-        def info(path):
-            with path.open('rb') as stream:sha=hashlib.file_digest(stream,'sha256').hexdigest()
-            with path.open('rb') as stream:md5=hashlib.file_digest(stream,'md5').hexdigest()
-            return {'size':path.stat().st_size,'sha256':sha,'md5':md5}
+            if manifest.get('kind')!='pdf':raise CloudError('La publicación de DXF se debe validar en una etapa aparte. La copia local se conserva.',409)
+            book_path=root/'book.xlsx'
+            with package.open('workbooks/w1.xlsx') as src_book,book_path.open('wb') as out_book:
+                shutil.copyfileobj(src_book,out_book)
+            source_zip=package.getinfo(manifest['source'])
+            cache_key=(operation.entity,source_zip.CRC,source_zip.file_size)
+            with _SOURCE_META_LOCK:
+                cached_source=_SOURCE_META_CACHE.get(cache_key)
+                if cached_source is not None:
+                    _SOURCE_META_CACHE.move_to_end(cache_key)
+            source_path=root/'source.pdf'
+            if cached_source is not None:
+                source_info=dict(cached_source['info'])
+                pages=cached_source['pages']
+            else:
+                with package.open(source_zip) as src_pdf,source_path.open('wb') as out_pdf:
+                    shutil.copyfileobj(src_pdf,out_pdf)
+                source_info=_file_hashes(source_path)
+                pages=validate_pdf_source(source_path.read_bytes())
+                with _SOURCE_META_LOCK:
+                    _SOURCE_META_CACHE[cache_key]={'info':dict(source_info),'pages':pages}
+                    if len(_SOURCE_META_CACHE)>16:_SOURCE_META_CACHE.popitem(last=False)
+        attach_manifest(book_path,manifest,source_path,operation.entity,source_sha256=source_info['sha256'])
+        book_info=_file_hashes(book_path)
         begin=client.request('/publications/begin',{'protocol':2,'operation_id':str(operation.pk),'project_key':operation.entity,
             'base_revision':payload.get('base_revision',''),'name':payload['name'],'kind':payload['kind'],
             **({'edit_sector_id': payload['edit_sector_id']} if payload.get('edit_sector_id') else {}),
-            'manifest':manifest,'pages':validate_pdf_source(files['source'].read_bytes()),'files':{role:info(path) for role,path in files.items()}})
+            'manifest':manifest,'pages':pages,'files':{'source':source_info,'workbook':book_info}})
         if begin.get('committed'):return begin['receipt']
-        for role,path in files.items():
-            upload_file(begin,role,path,client,lambda ratio:progress('pdf' if role=='source' else 'excel',int((15 if role=='source' else 50)+ratio*35)))
+        skip_source=bool(payload.get('base_revision'))
+        resume_upload=not first_attempt or bool(begin.get('resumed'))
+        if not skip_source:
+            if not source_path.exists():
+                with zipfile.ZipFile(archive) as package,package.open(manifest['source']) as src_pdf,source_path.open('wb') as out_pdf:
+                    shutil.copyfileobj(src_pdf,out_pdf)
+            upload_file(begin,'source',source_path,client,lambda ratio:progress('pdf',int(15+ratio*35)),resume=resume_upload)
+        upload_file(begin,'workbook',book_path,client,lambda ratio:progress('excel',int((50 if not skip_source else 20)+ratio*(35 if not skip_source else 65))),resume=resume_upload)
         progress('database',95)
         return client.request('/publications/commit',{'operation_id':str(operation.pk)})
 
-def upload_file(begin,role,path,client,progress=lambda *_:None):
+def upload_file(begin,role,path,client,progress=lambda *_:None,*,resume=True):
     route='/publications/'+str(begin['operation_id'])+'/upload/'+role
     size=path.stat().st_size
-    status=client.request(route)
-    offset=status['offset']
+    if resume:
+        status=client.request(route)
+        offset=status['offset']
+    else:
+        offset=0
     if not isinstance(offset,int) or not 0<=offset<=size:raise CloudError('El bloque confirmado de la subida no es válido.',409)
     if offset==size:return
     progress(offset/size)

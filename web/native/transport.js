@@ -42,6 +42,17 @@
     if(expectedUser&&!auth) headers['X-Reloncavi-Expected-User']=expectedUser;
     const call={url:url.href,method:options.method || request?.method || 'GET',headers};
     const body=options.body ?? (request && !['GET','HEAD'].includes(call.method) ? await request.clone().text() : undefined);
+    const activePlan = window.projectWorkspace?.active?.plan;
+    const editor = window.workbookEditor;
+    const standaloneBook = url.pathname.includes('/workbooks/') && (editor?.pieceEdit || editor?.context === 'piece-import');
+    const isInspectForm = body instanceof FormData && body.get('action') === 'inspect';
+    if (call.method.toUpperCase() === 'POST' && activePlan?.auto_save === true && !activePlan.is_draft && activePlan.cloud_key
+        && !standaloneBook && !isInspectForm
+        && /^\/api\/(?:pdf\/)?(?:plans|projects|markers|motors|workbooks)\//.test(url.pathname)
+        && !/\/(?:stage-upload|convert-xls|auto-save)\/$/.test(url.pathname)) {
+      headers['X-Live-Plan'] = `${activePlan.kind}/${activePlan.cloud_key}`;
+      headers['X-Live-Token'] = headers['X-Live-Token'] || crypto.randomUUID();
+    }
     if(body instanceof FormData) {
       call.multipart=[];
       for(const [name,value] of body.entries()) {
@@ -55,6 +66,17 @@
       const user=JSON.parse(result.text).user;
       const next=user?String(user.id):'';
       if(next!==currentIdentity){currentIdentity=next;epoch++;}
+    }
+    const liveRevHeader = result.headers && Object.entries(result.headers).find(([key]) => key.toLowerCase() === 'x-live-revision')?.[1];
+    if (liveRevHeader !== undefined && liveRevHeader !== null && liveRevHeader !== '') {
+      window.dispatchEvent(new CustomEvent('live-operation-response', {
+        detail: {
+          url: url.pathname,
+          revision: Number(liveRevHeader) || 0,
+          offline: !navigator.onLine,
+          ok: result.status >= 200 && result.status < 300,
+        },
+      }));
     }
     if(!['GET','HEAD'].includes(call.method)) notify();
     if(result.fileUrl) {

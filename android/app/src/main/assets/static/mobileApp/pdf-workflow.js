@@ -133,7 +133,7 @@
         }
         byId('pdfModeHint').textContent = next === 'add'
             ? (placement?.origin === 'copy' ? 'Elige dónde colocar la copia del botón.' : 'Toque el punto del plano donde desea colocar el botón.')
-            : next === 'move' ? 'Arrastre un botón hasta su nueva posición. También puede moverlo con las flechas del teclado.'
+            : next === 'move' ? 'Arrastre un botón hasta su nueva posición. Pulse dos veces fuera para salir del modo mover.'
             : 'Pulse un botón para seleccionarlo y vuelva a pulsarlo para abrir su ficha.';
         if (sector) {
             const message = placement?.reassignButtonId ? `Reubica el botón dentro del sector «${sector.name}».`
@@ -375,15 +375,39 @@
             color: source?.button_color || options?.button_color || defaultPlanButtonColor, scale: source?.button_scale ?? 1 });
         status('Confirmando el botón…');
         if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus('Confirmando el botón…');
+        const setAddButtonLoading = (active) => {
+            for (const button of [byId('btnPdfAddMarker'), byId('fullscreenAddMarker')]) {
+                if (!button) continue;
+                button.classList.toggle('is-loading-button', active);
+                if (active) button.setAttribute('aria-busy', 'true');
+                else button.removeAttribute('aria-busy');
+            }
+        };
         try {
             await waitForPlacementPaint();
             if (!isCurrent()) return;
             setBusy(true);
+            setAddButtonLoading(true);
             let marker;
             try {
-                ({ marker } = options
-                    ? await window.planExcel.createButton(target.markers_url, position, options)
-                    : await post(target.markers_url, position));
+                const runCreate = () => (options
+                    ? window.planExcel.createButton(target.markers_url, position, options)
+                    : post(target.markers_url, position));
+                const tracker = window.projectWorkspace?.trackAutoSaveUpload;
+                const hasExcelUpload = Boolean(options?.file || options?.staged_file_id);
+                ({ marker } = tracker
+                    ? await tracker(target, {
+                        label: hasExcelUpload ? 'Subiendo botón con Excel a la nube…' : 'Subiendo botón a la nube…',
+                        doneLabel: hasExcelUpload ? 'Botón con Excel subido a la nube' : 'Botón subido a la nube',
+                        anchor: (created) => {
+                            const viewport = byId('pdfViewport');
+                            const id = created?.marker?.id;
+                            return (id && viewport.querySelector(`.pdf-plan-marker[data-pdf-marker-id="${id}"]`))
+                                || viewport.querySelector('.plan-pin-pending')
+                                || (window.projectWorkspace?.full ? byId('fullscreenAddMarker') : byId('btnPdfAddMarker'));
+                        },
+                    }, runCreate)
+                    : await runCreate());
             } catch (error) {
                 if (!isCurrent() || !target.is_draft || !window.relOffline?.projectUnavailable?.(error) || ['copy', 'piece', 'sheet'].includes(options?.origin)) {
                     throw error;
@@ -437,7 +461,8 @@
                 status('No se pudo confirmar la creación del botón.');
                 showError(error);
             }
-        } finally {
+            } finally {
+            setAddButtonLoading(false);
             if (isCurrent()) {
                 viewer.setPendingMarker(null);
                 setBusy(false);
@@ -562,7 +587,7 @@
     });
     byId('btnPdfClosePlan').addEventListener('click', reset);
     byId('btnPdfAddMarker').addEventListener('click', () => setMode('add'));
-    byId('btnPdfMoveMarker').addEventListener('click', () => setMode('move'));
+    byId('btnPdfMoveMarker').addEventListener('click', () => setMode(mode === 'move' ? 'explore' : 'move'));
     pageSelect.addEventListener('change', () => { viewer.setPage(Number(pageSelect.value)).catch(showError); });
     byId('btnPdfPreviousPage').addEventListener('click', () => { viewer.setPage(page - 1).catch(showError); });
     byId('btnPdfNextPage').addEventListener('click', () => { viewer.setPage(page + 1).catch(showError); });
@@ -654,8 +679,17 @@
         const file = event.target.files[0];
         event.target.value = '';
         if (!file) return;
-        markerAction(async (marker) => upload(marker.assign_url, await window.workbookFields.normalizeButtonUpload(file)),
-            'Ficha asignada. Se incluye al guardar el plano.', true);
+        markerAction(async (marker) => {
+            const prepared = await window.workbookFields.normalizeButtonUpload(file);
+            const tracker = window.projectWorkspace?.trackAutoSaveUpload;
+            return tracker
+                ? tracker(plan, {
+                    label: 'Subiendo Excel del botón a la nube…',
+                    doneLabel: 'Excel del botón subido a la nube',
+                    anchor: () => byId('pdfViewport').querySelector(`.pdf-plan-marker[data-pdf-marker-id="${marker.id}"]`) || byId('btnPdfAssignDevice'),
+                }, () => upload(marker.assign_url, prepared))
+                : upload(marker.assign_url, prepared);
+        }, 'Ficha asignada. Se incluye al guardar el plano.', true);
     });
     byId('btnPdfUnlinkWorkbook').addEventListener('click', () => markerAction(
         (marker) => post(marker.update_url, { workbook_id: null }), 'Nueva ficha vacía asignada al botón.', true,

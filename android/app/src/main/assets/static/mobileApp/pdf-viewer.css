@@ -95,7 +95,28 @@
     border-radius: 12px;
     z-index: 5;
 }
-.pdf-plan-marker.plan-pin-pending { border-style: dashed; }
+@keyframes planPinSpin {
+    to { transform: translate(-50%, -50%) rotate(360deg); }
+}
+.pdf-plan-marker.plan-pin-pending {
+    border-style: dashed;
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, .28), 0 3px 10px #0f172a66;
+}
+.pdf-plan-marker.plan-pin-pending::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: calc(100% + 12px);
+    height: calc(100% + 12px);
+    border-radius: 50%;
+    border: 2.5px solid rgba(37, 99, 235, .22);
+    border-top-color: #2563eb;
+    transform: translate(-50%, -50%) rotate(0deg);
+    animation: planPinSpin .75s linear infinite;
+    pointer-events: none;
+    box-sizing: border-box;
+}
 @media (max-width: 600px), (max-width: 950px) and (pointer: coarse) {
     .pdf-plan-marker { --pin-diameter: 23px; --pin-font: 11px; }
     .pdf-plan-marker:not(.plan-pin-pending)::before {

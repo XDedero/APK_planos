@@ -12,6 +12,23 @@ body:has(.sector-editor-dock:not([hidden])) .pwa-launch, body:has(.workbook-edit
 #pwaConflicts { padding-left: 18px; color: #9f1239; overflow-wrap: anywhere; }
 #pwaMessage { margin-top: 12px; margin-bottom: 0; overflow-wrap: anywhere; }
 .pwa-panel [hidden] { display: none !important; }
+.app-header-actions { display: flex; align-items: center; gap: 6px; }
+.login-signal-row { display: flex; justify-content: flex-end; margin-bottom: -8px; }
+.app-signal-meter { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 28px; padding: 3px; border: 1px solid var(--company-border, #cbd5e1); border-radius: 9px; background: rgba(255, 255, 255, .92); cursor: pointer; flex-shrink: 0; line-height: 1; }
+.app-signal-meter.is-fullscreen { min-height: 28px !important; padding: 3px !important; border-color: rgba(255, 255, 255, .65); background: rgba(255, 255, 255, .94) !important; }
+.app-signal-meter .sig-arc { stroke: #cbd5e1; transition: stroke .18s ease; }
+.app-signal-meter .sig-dot { fill: #16a34a; transition: fill .18s ease; }
+.app-signal-meter .sig-slash { display: none; stroke: #dc2626; }
+.app-signal-meter[data-level="3"] .sig-arc { stroke: #16a34a; }
+.app-signal-meter[data-level="3"] .sig-dot { fill: #16a34a; }
+.app-signal-meter[data-level="2"] .sig-arc-1,
+.app-signal-meter[data-level="2"] .sig-arc-2 { stroke: #eab308; }
+.app-signal-meter[data-level="2"] .sig-dot { fill: #eab308; }
+.app-signal-meter[data-level="1"] .sig-arc-1 { stroke: #dc2626; }
+.app-signal-meter[data-level="1"] .sig-dot { fill: #dc2626; }
+.app-signal-meter[data-level="0"] .sig-arc { stroke: #111827; }
+.app-signal-meter[data-level="0"] .sig-dot { fill: #111827; }
+.app-signal-meter[data-level="0"] .sig-slash { display: block; }
 @media (display-mode: standalone) {
     html, body { overscroll-behavior-y: none; }
     .app-shell { -webkit-tap-highlight-color: transparent; }

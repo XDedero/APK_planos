@@ -61,13 +61,16 @@ def read_manifest(path, *, source, project_key):
         except (ValueError,TypeError,KeyError,UnicodeError,ET.ParseError,DefusedXmlException) as exc:
             raise ValidationError('La configuración de proyecto incluida en el Excel no es válida.') from exc
 
-def attach_manifest(path,manifest,source,project_key):
+def attach_manifest(path,manifest,source,project_key,*,source_sha256=None):
     """Write the same envelope as the PWA while preserving every worksheet byte."""
     part='customXml/reloncavi-project.xml';rels='xl/_rels/workbook.xml.rels'
     path=Path(path)
     with ZipFile(path) as original:
-        with Path(source).open('rb') as stream:
-            source_hash=hashlib.file_digest(stream,'sha256').hexdigest()
+        if source_sha256:
+            source_hash=source_sha256
+        else:
+            with Path(source).open('rb') as stream:
+                source_hash=hashlib.file_digest(stream,'sha256').hexdigest()
         envelope={'version':1,'projectKey':project_key,'pdfSha256':source_hash,
                   'workbookSha256':workbook_digest(original),'manifest':manifest}
         raw=json.dumps(envelope,ensure_ascii=False,separators=(',',':')).encode()

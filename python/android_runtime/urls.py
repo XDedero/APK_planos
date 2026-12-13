@@ -33,6 +33,8 @@ urlpatterns=[
     path('api/native/copies/',views.copies),
     path('api/native/copies/<str:kind>/<int:plan_id>/clear/',views.clear_copy),
     path('api/native/export-upload/',views.export_upload),
+    path('api/native/health/',views.cloud_health),
+    path('healthz/',views.cloud_health),
     path('api/projects/cloud/',views.cloud_projects),
     path('api/projects/cloud/<slug:pdf_id>/open/',views.open_project),
     path('api/projects/cloud/<slug:pdf_id>/delete/',views.delete_project),

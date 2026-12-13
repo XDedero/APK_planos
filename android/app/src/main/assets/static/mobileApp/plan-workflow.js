@@ -244,7 +244,16 @@
         const currentRevision = revision;
         try {
             setBusy(true, 'Validando y guardando el Excel del motor…');
-            const { motor } = await request(assignment.url, file);
+            const tracker = window.projectWorkspace?.trackAutoSaveUpload;
+            const { motor } = tracker
+                ? await tracker(appState.currentPlan, {
+                    label: 'Subiendo Excel del botón a la nube…',
+                    doneLabel: 'Excel del botón subido a la nube',
+                    anchor: () => document.querySelector(`#dxfViewport [data-motor-id="${assignment.motorId}"] .motor-pin`)
+                        || document.querySelector(`#dxfViewport [data-motor-id="${assignment.motorId}"]`)
+                        || document.getElementById('btnAssignExcel'),
+                }, () => request(assignment.url, file))
+                : await request(assignment.url, file);
             if (currentRevision !== revision || appState.currentPlan?.id !== assignment.planId) return;
             const currentMotor = appState.currentPlan.motors.find((item) => item.id === assignment.motorId);
             Object.assign(currentMotor, motor);
@@ -349,13 +358,38 @@
             color: source?.button_color || options?.button_color || defaultPlanButtonColor, scale: source?.button_scale ?? 1});
         status.textContent = 'Confirmando el botón…';
         if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus('Confirmando el botón…');
+        const setAddButtonLoading = (active) => {
+            for (const button of [document.getElementById('btnAddCadMarker'), document.getElementById('fullscreenAddMarker')]) {
+                if (!button) continue;
+                button.classList.toggle('is-loading-button', active);
+                if (active) button.setAttribute('aria-busy', 'true');
+                else button.removeAttribute('aria-busy');
+            }
+        };
         try {
             await waitForPlacementPaint();
             if (!isCurrent()) return;
             setBusy(true);
-            const { motor } = options
-                ? await window.planExcel.createButton(plan.markers_url, position, options)
-                : await request(plan.markers_url, null, position);
+            setAddButtonLoading(true);
+            const runCreate = () => (options
+                ? window.planExcel.createButton(plan.markers_url, position, options)
+                : request(plan.markers_url, null, position));
+            const tracker = window.projectWorkspace?.trackAutoSaveUpload;
+            const hasExcelUpload = Boolean(options?.file || options?.staged_file_id);
+            const { motor } = tracker
+                ? await tracker(plan, {
+                    label: hasExcelUpload ? 'Subiendo botón con Excel a la nube…' : 'Subiendo botón a la nube…',
+                    doneLabel: hasExcelUpload ? 'Botón con Excel subido a la nube' : 'Botón subido a la nube',
+                    anchor: (created) => {
+                        const id = created?.motor?.id;
+                        return (id && (document.querySelector(`#dxfViewport [data-motor-id="${id}"] .motor-pin`)
+                            || document.querySelector(`#dxfViewport [data-motor-id="${id}"]`)))
+                            || document.querySelector('#dxfViewport .plan-pin-pending .motor-pin')
+                            || document.querySelector('#dxfViewport .plan-pin-pending')
+                            || (window.projectWorkspace?.full ? document.getElementById('fullscreenAddMarker') : document.getElementById('btnAddCadMarker'));
+                    },
+                }, runCreate)
+                : await runCreate();
             if (!isCurrent()) return;
             if (!motor?.id) throw new Error('No se recibió la confirmación del botón.');
             viewer.setPendingMarker(null);
@@ -374,6 +408,7 @@
                 showError(error.message);
             }
         } finally {
+            setAddButtonLoading(false);
             if (isCurrent()) {
                 viewer.setPendingMarker(null);
                 setBusy(false);
@@ -399,7 +434,7 @@
         document.getElementById('btnAddCadMarker').setAttribute('aria-pressed', String(placing));
         document.getElementById('btnMoveCadMarker').setAttribute('aria-pressed', String(viewer.moving));
         window.projectWorkspace?.modeChanged(mode, placement?.origin === 'copy');
-        status.textContent = placing ? (placement?.origin === 'copy' ? 'Elige dónde colocar la copia del botón.' : 'Toque el plano donde desea añadir el botón.') : viewer.moving ? 'Arrastre un botón hasta su nueva ubicación.' : 'Puede recorrer el plano.';
+        status.textContent = placing ? (placement?.origin === 'copy' ? 'Elige dónde colocar la copia del botón.' : 'Toque el plano donde desea añadir el botón.') : viewer.moving ? 'Arrastre un botón hasta su nueva ubicación. Pulse dos veces fuera para salir del modo mover.' : 'Puede recorrer el plano.';
         const sector = appState.currentPlan?.sectors?.find(item => item.id === placementOptions?.sector_id);
         if (placing && sector) {
             status.textContent = placement?.reassignButtonId ? `Reubica el botón dentro del sector «${sector.name}».`

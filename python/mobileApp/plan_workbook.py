@@ -320,6 +320,12 @@ def new_button_options(request, plan):
         raise ValidationError('Indica si el botón mostrará su descripción.')
     if origin is None and upload is None and 'category_id' not in data:
         return data, None, None, None
+    staged_id = data.get('staged_file_id') or data.get('staged_id')
+    if origin == 'upload' and upload is None and staged_id:
+        from .button_import import peek_staged_upload
+        staged = peek_staged_upload(request.user, staged_id)
+        category = button_category(data.get('category_id'))
+        return data, category, ('staged', staged_id, *staged), None
     if origin not in ('blank', 'upload', 'piece', 'sheet') or (origin == 'upload') != (upload is not None):
         raise ValidationError('Elija un origen disponible para la ficha.')
     category = button_category(data.get('category_id'))
@@ -344,6 +350,11 @@ def initialize_button(marker, user, origin, upload):
         assign_marker(marker, user, {'sheet': origin[1]})
     elif isinstance(origin, tuple) and origin[0] == 'piece':
         stage_piece_source(marker, user, origin[1])
+    elif isinstance(origin, tuple) and origin[0] == 'staged':
+        stage_button_source(
+            marker, user, None, selected=origin[4],
+            pre_inspected=(origin[2], origin[3], origin[4], origin[5]), staged_id=origin[1],
+        )
     elif origin == 'upload':
         stage_button_source(marker, user, upload)
     elif origin == 'blank':
@@ -390,12 +401,39 @@ def copy_button(marker, user, source_id):
     marker.save(update_fields=fields)
 
 
-def stage_button_source(marker, user, upload, selected=None):
+def stage_button_source(marker, user, upload, selected=None, *, pre_inspected=None, staged_id=None):
     from pathlib import Path
-    from .button_import import inspect_button_file
+    from django.db import transaction
+    from .button_import import delete_staged_upload, inspect_button_file
 
-    content, sheet = inspect_button_file(upload, selected, allow_default=True)
-    name = upload.name if upload.name.lower().endswith('.xlsx') else Path(upload.name).stem + '.xlsx'
+    if pre_inspected is not None:
+        orig_name, content, chosen, sheets = pre_inspected
+        if selected and selected != chosen:
+            if selected not in sheets:
+                raise ValidationError('La hoja elegida no está disponible en ese archivo.')
+            chosen = selected
+        sheet = chosen
+        if staged_id:
+            transaction.on_commit(lambda sid=staged_id: delete_staged_upload(sid))
+    else:
+        orig_name = upload.name
+        content, sheet, sheets = inspect_button_file(upload, selected, allow_default=True, return_sheets=True)
+    plan = marker.plan
+    if plan.auto_save and not plan.draft_of_id and len(sheets) == 1 and not marker.piece_source:
+        document = ensure_workbook(plan, user)
+        record = _append(document, content, sheet, user, deduplicate=False)
+        previous = marker.source_workbook_id
+        if marker.piece_source or previous or marker.source_sheet or marker.source_output or marker.source_revision is not None:
+            marker.piece_source = False
+            marker.source_workbook = None
+            marker.source_sheet = marker.source_output = ''
+            marker.source_revision = None
+            marker.save(update_fields=['piece_source', 'source_workbook', 'source_sheet', 'source_output', 'source_revision'])
+        bind(marker, document, record.name)
+        if previous:
+            WorkbookDocument.objects.filter(pk=previous, plan_mode='source').delete()
+        return
+    name = orig_name if orig_name.lower().endswith('.xlsx') else Path(orig_name).stem + '.xlsx'
     previous = marker.source_workbook_id
     marker.source_workbook = WorkbookDocument.objects.create(
         name=name[:255], content=content, plan_mode='source', updated_by=user,
@@ -464,35 +502,72 @@ def source_workbook_data(marker, assign_url):
 def materialize_button_sources(plan, user):
     """Update only the selected sheet of each source in the shared workbook."""
     document = ensure_workbook(plan, user)
-    sources = markers(plan).select_for_update().filter(source_workbook__isnull=False).order_by('pk')
-    changed = False
-    for marker in sources.iterator(chunk_size=32):
+    dirty = list(markers(plan).select_for_update().filter(source_workbook__isnull=False).order_by('pk'))
+    if not dirty:
+        return False
+    working_content = None
+    active_names = None
+    obsolete_names = set()
+    created_names = []
+    updated_markers = []
+    empty_checked = False
+    for marker in dirty:
         source = marker.source_workbook
         if marker.source_revision == source.revision and marker.sheet_name == marker.source_output:
             continue
+        if working_content is None:
+            working_content = bytes(document.content)
+            active_names = set(document.plan_sheets.values_list('name', flat=True))
         name = marker.source_sheet
-        content = bytes(document.content)
         old = marker.source_output
-        previous = None
+        previous = False
         if old and old == marker.sheet_name and not markers(plan).exclude(pk=marker.pk).filter(sheet_name=old).exists():
-            previous = document.plan_sheets.filter(name=old, is_listing=False).first()
-        remove_first = previous and document.plan_sheets.count() > 1
+            previous = document.plan_sheets.filter(name=old, is_listing=False).exists()
+        remove_first = previous and len(active_names) > 1 and old in active_names
         if remove_first:
-            content = remove_sheet(content, old)
-        content, title = append_sheet(content, source.content, name, name if marker.piece_source else old if remove_first else name)
-        content = discard_empty_sheet(document, content)
-        if previous and not remove_first:
-            content = remove_sheet(content, old)
-        store(document, content, user)
-        if previous:
-            previous.delete()
-        PlanWorkbookSheet.objects.create(workbook=document, name=title, created_by=user)
+            working_content = remove_sheet(working_content, old)
+            active_names.discard(old)
+            obsolete_names.add(old)
+        working_content, title = append_sheet(
+            working_content, source.content, name,
+            name if marker.piece_source else old if remove_first else name,
+        )
+        active_names.add(title)
+        if not empty_checked and EMPTY_SHEET in active_names:
+            empty_checked = True
+            next_content = discard_empty_sheet(document, working_content)
+            if EMPTY_SHEET not in sheet_names(next_content):
+                working_content = next_content
+                active_names.discard(EMPTY_SHEET)
+                obsolete_names.add(EMPTY_SHEET)
+        if previous and not remove_first and old in active_names:
+            working_content = remove_sheet(working_content, old)
+            active_names.discard(old)
+            obsolete_names.add(old)
+        if title not in created_names:
+            created_names.append(title)
+        marker.workbook = document
+        marker.sheet_name = title
         marker.source_output = title
         marker.source_revision = source.revision
-        marker.save(update_fields=['source_output', 'source_revision'])
-        bind(marker, document, title)
-        changed = True
-    return changed
+        if isinstance(marker, Motor):
+            marker.excel_sheets = [title] if title else []
+        updated_markers.append(marker)
+    if not updated_markers:
+        return False
+    store(document, working_content, user)
+    if obsolete_names:
+        document.plan_sheets.filter(name__in=obsolete_names).delete()
+    existing_rows = set(document.plan_sheets.values_list('name', flat=True))
+    PlanWorkbookSheet.objects.bulk_create([
+        PlanWorkbookSheet(workbook=document, name=title, created_by=user)
+        for title in created_names if title not in existing_rows
+    ])
+    fields = ['workbook', 'sheet_name', 'source_output', 'source_revision']
+    if isinstance(updated_markers[0], Motor):
+        fields.append('excel_sheets')
+    markers(plan).bulk_update(updated_markers, fields)
+    return True
 
 
 @transaction.atomic
@@ -794,7 +869,7 @@ def add_listing(plan, user, upload=None, selected=None):
     from .button_import import inspect_button_file
     document = ensure_workbook(plan, user)
     if upload:
-        content, source = inspect_button_file(upload, selected, allow_default=True)
+        content, source = inspect_button_file(upload, selected, allow_default=True, flatten_formulas=False)
     else:
         content = listing_template(markers(plan).count())
         source = sheet_names(content)[0]

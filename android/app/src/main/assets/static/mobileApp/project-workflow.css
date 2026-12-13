@@ -26,6 +26,35 @@
 .project-upload-progress[data-state="partial"] { color: #713f12; border-color: #e4c27a; background: #fffbeb; }
 .project-upload-progress[data-state="error"] { color: #991b1b; border-color: #e9a6a6; background: #fff1f2; }
 .plan-fullscreen > .project-upload-progress { width: auto; margin: 0; border-radius: 0; border-width: 1px 0 0; }
+.autosave-upload-bar { position: fixed; left: 0; top: 0; z-index: 2800; width: min(268px, calc(100vw - 16px)); padding: 6px 10px; border: 1px solid var(--company-border, #b8cce5); border-radius: 10px; background: var(--company-surface, #fffffff7); color: var(--company-ink, #163862); box-shadow: 0 8px 22px rgba(15, 23, 42, .24); font-size: .74rem; line-height: 1.2; backdrop-filter: blur(6px); pointer-events: none; }
+.autosave-upload-bar[hidden] { display: none; }
+.autosave-upload-caret { position: absolute; left: var(--caret-x, 50%); width: 9px; height: 9px; background: var(--company-surface, #fffffff7); transform: translateX(-50%) rotate(45deg); pointer-events: none; }
+.autosave-upload-bar[data-placement="below"] .autosave-upload-caret { top: -5px; border-top: 1px solid var(--company-border, #b8cce5); border-left: 1px solid var(--company-border, #b8cce5); }
+.autosave-upload-bar[data-placement="above"] .autosave-upload-caret { bottom: -5px; border-right: 1px solid var(--company-border, #b8cce5); border-bottom: 1px solid var(--company-border, #b8cce5); }
+.autosave-upload-bar:not([data-placement="below"]):not([data-placement="above"]) .autosave-upload-caret { display: none; }
+.autosave-upload-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 600; }
+.autosave-upload-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.autosave-upload-timer { flex-shrink: 0; font-variant-numeric: tabular-nums; font-size: .72rem; padding: 1px 6px; border-radius: 999px; background: rgba(37, 99, 235, .12); color: #1d4ed8; }
+.autosave-upload-bar[data-state="done"] .autosave-upload-timer { background: #dcfce7; color: #15803d; }
+.autosave-upload-bar[data-state="offline"] .autosave-upload-timer { background: #fef3c7; color: #92400e; }
+.autosave-upload-progress { display: block; width: 100%; height: 6px; margin: 4px 0 3px; appearance: none; -webkit-appearance: none; border: 0; border-radius: 999px; overflow: hidden; background: rgba(37, 99, 235, .14); accent-color: var(--company-primary, #2563eb); }
+.autosave-upload-progress::-webkit-progress-bar { background: rgba(37, 99, 235, .14); border-radius: 999px; }
+.autosave-upload-progress::-webkit-progress-value { background: var(--company-primary, #2563eb); border-radius: 999px; transition: width .12s linear; }
+.autosave-upload-progress::-moz-progress-bar { background: var(--company-primary, #2563eb); border-radius: 999px; }
+.autosave-upload-bar[data-state="done"] .autosave-upload-progress::-webkit-progress-value { background: #16a34a; }
+.autosave-upload-bar[data-state="done"] .autosave-upload-progress::-moz-progress-bar { background: #16a34a; }
+.autosave-upload-bar[data-state="offline"] .autosave-upload-progress::-webkit-progress-value { background: #d97706; }
+.autosave-upload-bar[data-state="offline"] .autosave-upload-progress::-moz-progress-bar { background: #d97706; }
+.autosave-upload-bar[data-state="error"] .autosave-upload-progress::-webkit-progress-value { background: #dc2626; }
+.autosave-upload-bar[data-state="error"] .autosave-upload-progress::-moz-progress-bar { background: #dc2626; }
+.autosave-upload-detail { display: block; font-size: .69rem; color: var(--company-muted, #475569); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.autosave-upload-bar[data-state="done"] { border-color: #86cba2; background: #edf9f1; color: #14532d; }
+.autosave-upload-bar[data-state="done"] .autosave-upload-timer { background: #dcfce7; color: #15803d; }
+.autosave-upload-bar[data-state="done"] .autosave-upload-progress { accent-color: #16a34a; }
+.autosave-upload-bar[data-state="offline"] { border-color: #eab308; background: #fef9c3; color: #854d0e; }
+.autosave-upload-bar[data-state="offline"] .autosave-upload-timer { background: #fef08a; color: #854d0e; }
+.autosave-upload-bar[data-state="error"] { border-color: #e9a6a6; background: #fff1f2; color: #991b1b; }
+.autosave-upload-bar[data-state="error"] .autosave-upload-timer { background: #fee2e2; color: #b91c1c; }
 .project-actions .btn { min-height: 38px; font-size: .75rem; }
 .excel-choice-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .excel-choice-actions > button { flex: 1; min-width: 110px; min-height: 44px; font-size: .83rem; }
@@ -156,3 +185,10 @@
     .motor-target:hover .motor-pin { transform-box: fill-box; transform-origin: center; transform: scale(1.3); }
 }
 @media(max-width:600px) { .plan-fullscreen .plan-display-dock { top: 65px; max-width: 55vw; } }
+@keyframes planBtnSpin { to { transform: rotate(360deg); } }
+:is(#btnPdfAddMarker, #btnAddCadMarker, #fullscreenAddMarker).is-loading-button { position: relative; opacity: .88; cursor: progress; }
+:is(#btnPdfAddMarker, #btnAddCadMarker, #fullscreenAddMarker).is-loading-button::after {
+    content: ''; display: inline-block; width: .85em; height: .85em; margin-left: 6px;
+    border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%;
+    vertical-align: -0.12em; animation: planBtnSpin .7s linear infinite;
+}

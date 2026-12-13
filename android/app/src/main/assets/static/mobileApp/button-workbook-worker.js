@@ -49,7 +49,7 @@ self.onmessage = async ({ data: { input, extension, zipUrl, sheetjsUrl } }) => {
 
     try {
         importScripts(sheetjsUrl);
-        const workbook = XLSX.read(input, { cellFormula: true, cellNF: true, cellStyles: true, bookVBA: false });
+        const workbook = XLSX.read(input, { cellFormula: false, cellNF: true, cellStyles: true, bookVBA: false });
         const sheets = workbook.Workbook?.Sheets;
         const worksheetNames = workbook.SheetNames.filter(name => {
             const sheet = workbook.Sheets[name];
@@ -68,6 +68,9 @@ self.onmessage = async ({ data: { input, extension, zipUrl, sheetjsUrl } }) => {
         for (const name of worksheetNames) {
             const sheet = workbook.Sheets[name];
             if (!sheet) continue;
+            for (const ref of Object.keys(sheet)) {
+                if (!ref.startsWith('!') && sheet[ref] && 'f' in sheet[ref]) delete sheet[ref].f;
+            }
             for (const listKey of ['!cols', '!rows']) {
                 const entries = sheet[listKey];
                 if (!Array.isArray(entries)) continue;

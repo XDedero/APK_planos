@@ -146,14 +146,16 @@ def local_copy_data(kind, plan, user):
     }
 
 
-def saved_data(saved, user):
+def saved_data(saved, user, live_states=None):
     kind = 'pdf' if saved.pdf_plan_id else 'dxf'
     plan = saved.pdf_plan if saved.pdf_plan_id else saved.cad_plan
+    live_rev, live_arch = (live_states or {}).get((kind, plan.pk), (0, 0))
     return {
         **local_copy_data(kind, plan, user), 'id': saved.pk,
         'date': saved.saved_at.isoformat(),
         'cloud_status': saved.cloud_status, 'cloud_error': public_cloud_error(saved.cloud_error),
         'cloud_stage': saved.cloud_stage, 'cloud_progress': saved.cloud_progress,
+        'live_revision': live_rev, 'live_archived_revision': live_arch,
         'export_url': reverse('download_saved_project', args=[saved.pk]),
         'delete_url': reverse('delete_pdf_plan' if kind == 'pdf' else 'delete_plan', args=[plan.pk]),
     }
@@ -204,9 +206,23 @@ def saved_projects(request):
     retry_cloud_registrations(projects.values('pk') if status_only else None)
     from .authorization import prefetch_plan_edit_keys
     prefetch_plan_edit_keys(request.user)
+    project_list = list(projects)
+    pdf_ids = [item.pdf_plan_id for item in project_list if item.pdf_plan_id]
+    cad_ids = [item.cad_plan_id for item in project_list if item.cad_plan_id]
+    live_states = {}
+    if pdf_ids or cad_ids:
+        from django.db.models import Q
+        from .models import LivePlanState
+        for st in LivePlanState.objects.filter(
+            Q(pdf_plan_id__in=pdf_ids) | Q(cad_plan_id__in=cad_ids)
+        ).values('pdf_plan_id', 'cad_plan_id', 'revision', 'archived_revision'):
+            if st['pdf_plan_id']:
+                live_states[('pdf', st['pdf_plan_id'])] = (st['revision'], st['archived_revision'])
+            if st['cad_plan_id']:
+                live_states[('dxf', st['cad_plan_id'])] = (st['revision'], st['archived_revision'])
     # Check working plans as well as saved copies: a newly imported plan is
     # intentionally absent from the library until the user saves it.
-    return JsonResponse({'plans': [saved_data(saved, request.user) for saved in projects
+    return JsonResponse({'plans': [saved_data(saved, request.user, live_states) for saved in project_list
                                   if can_access_plan(request.user, saved.pdf_plan if saved.pdf_plan_id else saved.cad_plan)],
                          'cached': [] if mine or status_only else cached_projects(request.user), 'availability': availability})
 

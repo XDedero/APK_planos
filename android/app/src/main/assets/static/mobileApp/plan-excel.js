@@ -712,9 +712,11 @@
         busy(listingsModal, true);
         byId('planListingImport').hidden = true;
         try {
-            const result = await request(context.plan.assign_listing_url, { action: 'inspect' }, file);
+            const upload = await window.workbookFields.normalizeUpload(file);
             if (context !== listingTarget || !valid(context)) return;
-            context.upload = file;
+            const result = await request(context.plan.assign_listing_url, { action: 'inspect' }, upload);
+            if (context !== listingTarget || !valid(context)) return;
+            context.upload = upload;
             byId('planListingSourceSheet').replaceChildren(...result.sheets.map(name => new Option(name, name)));
             byId('planListingImport').hidden = false;
             message(listingsModal, '');

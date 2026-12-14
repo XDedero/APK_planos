@@ -289,20 +289,38 @@
 
     function resetPreview() {}
 
+    function motorWorkbook(motor, targetPlan = appState.currentPlan) {
+        if (!motor) return null;
+        if (motor.excel) return motor.excel;
+        const sheet = motor.sheet_name || motor.source_sheet;
+        const base = targetPlan?.workbook;
+        if (!sheet || !base?.id) return null;
+        const metadataBase = (base.metadata_url || `/api/pdf/workbooks/${base.id}/metadata/`).split('?')[0];
+        return {
+            ...base,
+            preferred_sheet: sheet,
+            context: 'motor',
+            metadata_url: `${metadataBase}?${new URLSearchParams({ sheet, context: 'motor' })}`,
+        };
+    }
+
     async function openSelectedButton() {
         const motor = selectedMotor();
+        const excel = motorWorkbook(motor);
         if (motor?.show_description || motor?.maintenance || motor?.maintenance_required || motor?.has_maintenance_defects ||
             motor?.has_unscheduled_maintenance_result) await showButtonDetails();
-        else if (motor?.excel) await showPreview();
+        else if (excel) await showPreview();
         else if (motor?.can_edit && !busy && permissions().can_assign) chooseExcel();
     }
 
     async function showButtonDetails(edit = false) {
         const motor = selectedMotor(), plan = appState.currentPlan;
         if (!motor) return;
+        const initialExcel = motorWorkbook(motor, plan);
         await window.buttonDetails.open(motor, {
             kind: 'dxf', name: motorName(motor), edit, defaultName: `Botón ${plan.motors.indexOf(motor) + 1}`,
-            openExcel: motor.excel ? showPreview : null,
+            openExcel: initialExcel ? showPreview : null,
+            getOpenExcel: (button) => (motorWorkbook(button, plan) ? showPreview : null),
             assign: motor.can_edit && permissions().can_assign ? chooseExcel : null,
             onSaved(updated) {
                 if (appState.currentPlan !== plan) return;
@@ -316,8 +334,9 @@
 
     async function showPreview() {
         const motor = selectedMotor();
-        if (!motor?.excel || !permissions().can_view) return;
-        await window.workbookEditor.open({ ...motor.excel, removeMarker: permissions().can_delete_cad_marker ? deleteSelectedMarker : null });
+        const excel = motorWorkbook(motor);
+        if (!excel || !permissions().can_view) return;
+        await window.workbookEditor.open({ ...excel, removeMarker: permissions().can_delete_cad_marker ? deleteSelectedMarker : null });
     }
 
     function updateActions() {

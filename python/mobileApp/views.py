@@ -18,7 +18,6 @@ from django.urls import reverse
 from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST
-from openpyxl import load_workbook
 
 from .access import api_permissions, capabilities, visible_plans
 from .models import Motor, Plan, WorkbookDocument, SavedMotor
@@ -126,25 +125,24 @@ def auth_logout(request):
     return JsonResponse(session_data(request))
 
 
-def motor_data(motor):
+def motor_data(motor, *, plan_workbook=None, plan_sheet_names=None):
     from .maintenance import schedule_data
+    from .plan_workbook import resolve_button_workbook, source_workbook_data
 
     excel = None
-    if motor.source_workbook_id:
-        from .plan_workbook import source_workbook_data
-
+    document, sheet_name, is_source = resolve_button_workbook(
+        motor, plan_workbook=plan_workbook, plan_sheet_names=plan_sheet_names,
+    )
+    if is_source:
         excel = source_workbook_data(motor, reverse('motor_excel', args=[motor.pk]))
         excel['url'] = excel['download_url']
-    elif motor.workbook_id:
+    elif document is not None:
         # Imported here because the PDF API also uses validate_excel.
         from .pdf_views import workbook_data
-        excel = workbook_data(motor.workbook, sheets=False, sheet_name=motor.sheet_name)
-        from .workbook_service import document_sheets
-        excel['sheets'] = [motor.sheet_name] if motor.sheet_name else motor.excel_sheets
+        excel = workbook_data(document, sheets=False, sheet_name=sheet_name)
+        excel['sheets'] = [sheet_name] if sheet_name else motor.excel_sheets
         excel['url'] = excel['download_url']
         excel['preview_url'] = reverse('motor_excel_preview', args=[motor.pk])
-        if motor.workbook.plan_mode and not motor.sheet_name:
-            excel = None
     elif motor.excel:
         excel = {
             'name': motor.excel_name, 'sheets': motor.excel_sheets,
@@ -154,7 +152,8 @@ def motor_data(motor):
         }
     return {
         'id': motor.pk, 'name': motor.name,
-        'entity_key': motor.entity_key, 'sheet_name': motor.sheet_name,
+        'entity_key': motor.entity_key,
+        'sheet_name': motor.sheet_name if is_source else (sheet_name or motor.sheet_name),
         'button_color': motor.button_color, 'show_description': motor.show_description,
         'maintenance': schedule_data(motor),
         'maintenance_required': motor.maintenance_required,
@@ -193,7 +192,14 @@ def plan_data(plan, detail=False):
     from .project_views import project_plan_data
     data.update(project_plan_data('dxf', plan, document, detail=detail))
     if detail:
-        data['motors'] = [motor_data(motor) for motor in plan.motors.select_related('workbook', 'category', 'source_workbook').defer('workbook__content', 'source_workbook__content')]
+        plan_sheet_names = (
+            {row['name'] for row in data.get('sheet_options', []) if not row.get('is_listing')}
+            if document is not None and not data.get('workbook_error') else None
+        )
+        data['motors'] = [
+            motor_data(motor, plan_workbook=document, plan_sheet_names=plan_sheet_names)
+            for motor in plan.motors.select_related('workbook', 'category', 'source_workbook').defer('workbook__content', 'source_workbook__content')
+        ]
     data['motor_count'] = sum(data['binding_counts'].values())
     return data
 
@@ -241,19 +247,18 @@ def validate_excel(upload, *, max_bytes=None, fast=False):
             names = [item.get('name', '') for item in root.findall('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}sheets/{http://schemas.openxmlformats.org/spreadsheetml/2006/main}sheet')]
             if not names or any(not name or len(name) > 31 for name in names) or len({name.casefold() for name in names}) != len(names):
                 raise ValidationError('El Excel debe tener nombres de hoja únicos, de hasta 31 caracteres.')
+            content_types = archive.read('[Content_Types].xml')
+            if b'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml' not in content_types:
+                raise ValidationError('El archivo debe ser un libro Excel .xlsx.')
             if fast:
-                content_types = archive.read('[Content_Types].xml')
-                if b'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml' not in content_types:
-                    raise ValidationError('El archivo debe ser un libro Excel .xlsx.')
                 return names
         upload.seek(0)
-        workbook = load_workbook(upload, read_only=True, data_only=True, keep_links=False)
+        from .workbook_service import load_document
+        workbook = load_document(upload.read(), read_only=True, data_only=True)
         try:
             sheets = workbook.sheetnames
             if not sheets:
                 raise ValidationError('El Excel debe contener al menos una hoja.')
-            if workbook.mime_type != 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml':
-                raise ValidationError('El archivo debe ser un libro Excel .xlsx.')
         finally:
             workbook.close()
         return sheets
@@ -301,47 +306,72 @@ def motor_excel_download(request, motor_id):
 @api_permissions()
 @never_cache
 def motor_excel_preview(request, motor_id):
-    motor = get_object_or_404(Motor, pk=motor_id)
-    if not motor.excel and not motor.workbook_id:
+    from .pdf_views import error_response, unavailable_workbook
+    from .plan_workbook import resolve_button_workbook
+    from .workbook_service import load_document
+    motor = get_object_or_404(Motor.objects.select_related('plan', 'plan__workbook', 'workbook', 'source_workbook'), pk=motor_id)
+    doc, resolved_sheet, _ = resolve_button_workbook(motor)
+    if not motor.excel and doc is None and not motor.workbook_id:
         return JsonResponse({'error': 'Este motor aún no tiene un Excel asignado.'}, status=404)
-    with (BytesIO(bytes(motor.workbook.content)) if motor.workbook_id else motor.excel.open('rb')) as source:
-        workbook = load_workbook(source, read_only=True, data_only=True, keep_links=False)
-        try:
-            sheet_name = request.GET.get('sheet') or motor.sheet_name or workbook.sheetnames[0]
-            if sheet_name not in workbook.sheetnames:
-                return JsonResponse({'error': 'La hoja solicitada no existe.'}, status=400)
-            sheet = workbook[sheet_name]
-            rows = list(sheet.iter_rows(
-                max_row=min(sheet.max_row or 101, 101),
-                max_col=min(sheet.max_column or 20, 20), values_only=True,
-            ))
-            return JsonResponse({
-                'sheet': sheet_name, 'sheets': workbook.sheetnames, 'rows': rows[:100],
-                'truncated': len(rows) > 100 or (sheet.max_column or 0) > 20,
-            })
-        finally:
-            workbook.close()
+    try:
+        if doc is not None:
+            raw = bytes(doc.content)
+        elif motor.workbook_id:
+            raw = bytes(motor.workbook.content)
+        else:
+            with motor.excel.open('rb') as source:
+                raw = source.read()
+        workbook = load_document(raw, read_only=True, data_only=True)
+    except OSError:
+        return unavailable_workbook()
+    except ValidationError as exc:
+        return error_response(exc)
+    try:
+        sheet_name = request.GET.get('sheet') or resolved_sheet or motor.sheet_name or workbook.sheetnames[0]
+        if sheet_name not in workbook.sheetnames:
+            return JsonResponse({'error': 'La hoja solicitada no existe.'}, status=400)
+        sheet = workbook[sheet_name]
+        rows = list(sheet.iter_rows(
+            max_row=min(sheet.max_row or 101, 101),
+            max_col=min(sheet.max_column or 20, 20), values_only=True,
+        ))
+        return JsonResponse({
+            'sheet': sheet_name, 'sheets': workbook.sheetnames, 'rows': rows[:100],
+            'truncated': len(rows) > 100 or (sheet.max_column or 0) > 20,
+        })
+    finally:
+        workbook.close()
 
 
 @require_GET
 @api_permissions()
 def motor_workbook_metadata(request, motor_id):
-    from .pdf_views import workbook_data
-    from .plan_workbook import ensure_workbook, assign_marker, initialize_marker
+    from .pdf_views import error_response, unavailable_workbook, workbook_data
+    from .plan_workbook import ensure_workbook, assign_marker, initialize_marker, resolve_button_workbook
     from django.core.files.uploadedfile import SimpleUploadedFile
     motor = get_object_or_404(Motor.objects.select_related('plan'), pk=motor_id)
-    ensure_workbook(motor.plan, request.user)
-    motor.refresh_from_db()
-    if not motor.sheet_name:
-        if motor.excel:
-            with motor.excel.open('rb') as source:
-                upload = SimpleUploadedFile(motor.excel_name or 'Motor.xlsx', source.read())
-            assign_marker(motor, request.user, upload=upload)
-        else:
-            initialize_marker(motor, request.user)
-    if not motor.sheet_name:
-        return JsonResponse({'error': 'Seleccione una hoja para este motor.'}, status=404)
-    return JsonResponse(workbook_data(motor.workbook, user=request.user, sheet_name=motor.sheet_name))
+    try:
+        ensure_workbook(motor.plan, request.user)
+        motor.refresh_from_db()
+        doc, resolved_sheet, _ = resolve_button_workbook(motor)
+        if not resolved_sheet and not motor.sheet_name:
+            if motor.excel:
+                with motor.excel.open('rb') as source:
+                    upload = SimpleUploadedFile(motor.excel_name or 'Motor.xlsx', source.read())
+                assign_marker(motor, request.user, upload=upload)
+            else:
+                initialize_marker(motor, request.user)
+            motor.refresh_from_db()
+            doc, resolved_sheet, _ = resolve_button_workbook(motor)
+        target_doc = doc or motor.workbook
+        target_sheet = resolved_sheet or motor.sheet_name
+        if not target_doc or not target_sheet:
+            return JsonResponse({'error': 'Seleccione una hoja para este motor.'}, status=404)
+        return JsonResponse(workbook_data(target_doc, user=request.user, sheet_name=target_sheet))
+    except OSError:
+        return unavailable_workbook()
+    except ValidationError as exc:
+        return error_response(exc)
 
 
 @require_POST

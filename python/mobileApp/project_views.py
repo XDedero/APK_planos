@@ -660,7 +660,8 @@ def plan_workbook(request, kind, plan_id):
             upload = request.FILES.get('file')
             if upload is not None:
                 validate_excel(upload)
-                import_workbook(plan, upload.name, upload.read(), request.user,
+                from .workbook_service import sanitize_col_level
+                import_workbook(plan, upload.name, sanitize_col_level(upload.read()), request.user,
                                 first_as_listing=request.POST.get('first_as_listing') == 'true')
             elif json_body(request).get('action') == 'template':
                 if document.plan_mode != 'template':

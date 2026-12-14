@@ -5,11 +5,15 @@ import os
 import re
 import shutil
 from tempfile import NamedTemporaryFile, TemporaryDirectory, TemporaryFile
+from threading import Lock
 
 from django.conf import settings
 from django.core.files import File
 from django.core.files.storage import Storage
 from django.utils.deconstruct import deconstructible
+
+_OPEN_LOCKS_GUARD = Lock()
+_OPEN_LOCKS = {}
 
 
 @deconstructible
@@ -90,28 +94,43 @@ class GoogleDriveStorage(Storage):
         if mode != 'rb':
             raise ValueError('Los originales de Drive solo se abren en modo lectura binaria.')
         identifier = self.identifier(name)
+        limit = getattr(settings, 'PLANOS_FILE_CACHE_BYTES', 128 * 1024 * 1024)
         cached = self._cache_path(name)
-        if getattr(settings, 'PLANOS_FILE_CACHE_BYTES', 128 * 1024 * 1024):
+        if limit:
             try:
                 os.utime(cached, None)
                 return File(cached.open('rb'), name=name)
             except OSError:
                 pass
-        with TemporaryDirectory(prefix='reloncavi-open-') as temporary:
-            destination = Path(temporary) / 'source'
-            self.command('--open', '--id', identifier, '--output', str(destination))
-            self._cache(name, destination)
-            # The response owns this temporary handle; closing it removes the
-            # file. Never materialize an entire download as a Python buffer.
-            stream = TemporaryFile(mode='w+b')
-            try:
-                with destination.open('rb') as original:
-                    shutil.copyfileobj(original, stream)
-                stream.seek(0)
-                return File(stream, name=name)
-            except Exception:
-                stream.close()
-                raise
+        lock_key = str(cached)
+        with _OPEN_LOCKS_GUARD:
+            if len(_OPEN_LOCKS) > 256:
+                for key, existing in list(_OPEN_LOCKS.items()):
+                    if not existing.locked():
+                        _OPEN_LOCKS.pop(key, None)
+            file_lock = _OPEN_LOCKS.setdefault(lock_key, Lock())
+        with file_lock:
+            if limit:
+                try:
+                    os.utime(cached, None)
+                    return File(cached.open('rb'), name=name)
+                except OSError:
+                    pass
+            with TemporaryDirectory(prefix='reloncavi-open-') as temporary:
+                destination = Path(temporary) / 'source'
+                self.command('--open', '--id', identifier, '--output', str(destination))
+                self._cache(name, destination)
+                # The response owns this temporary handle; closing it removes the
+                # file. Never materialize an entire download as a Python buffer.
+                stream = TemporaryFile(mode='w+b')
+                try:
+                    with destination.open('rb') as original:
+                        shutil.copyfileobj(original, stream)
+                    stream.seek(0)
+                    return File(stream, name=name)
+                except Exception:
+                    stream.close()
+                    raise
 
     def delete(self, name):
         try:

@@ -105,7 +105,15 @@
     const defectRows = byId('DefectRows');
     const urgencyFormat = new Intl.NumberFormat('es-CL', { minimumFractionDigits: 1, maximumFractionDigits: 16 });
     const isLiveAutoSave = () => Boolean(window.projectWorkspace?.active?.plan?.auto_save && !window.projectWorkspace?.active?.plan?.is_draft);
-    let current = null;
+    let current = null, pendingAction = null, closingForAction = false;
+
+    function resolveOpenExcel(context) {
+        if (!context) return null;
+        if (typeof context.options.getOpenExcel === 'function') {
+            return context.options.getOpenExcel(context.button) || null;
+        }
+        return context.options.openExcel || null;
+    }
 
     function status(message, error = false) {
         byId('Status').textContent = message;
@@ -274,12 +282,13 @@
         byId('Add').hidden = byId('Save').hidden = byId('Cancel').hidden = !editing;
         byId('Add').hidden = !editing || mode !== 'description';
         byId('Save').textContent = mode === 'description' ? 'Guardar descripción' : 'Guardar cambios';
+        const hasExcel = Boolean(resolveOpenExcel(context));
         byId('Excel').hidden = editing;
-        byId('Assign').hidden = !options.assign || !data?.can_edit || Boolean(options.openExcel) || editing;
+        byId('Assign').hidden = !options.assign || !data?.can_edit || hasExcel || editing;
         renderRows(context);
         for (const id of controls) byId(id).disabled = saving;
         byId('Add').disabled = saving || (context.draft?.length || 0) >= 64;
-        byId('Excel').disabled = saving || editing || !options.openExcel || !data;
+        byId('Excel').disabled = saving || editing || !hasExcel;
         for (const control of byId('Appearance').querySelectorAll('input')) control.disabled = saving;
         byId('Maintenance').disabled = saving;
         byId('Assignment').disabled = saving;
@@ -290,6 +299,8 @@
 
     async function open(button, options) {
         if (!button.details_url || !(await window.workbookEditor.requestClose())) return;
+        pendingAction = null;
+        closingForAction = false;
         const context = current = { button, options, user: appState.user?.id, data: null, editing: false, saving: false };
         status('Cargando datos del botón…');
         render(context);
@@ -299,18 +310,46 @@
             if (!isCurrent(context)) return;
             context.data = data;
             render(context);
-            status(options.openExcel ? '' : 'Este botón todavía no tiene una hoja vinculada.');
+            status(resolveOpenExcel(context) ? '' : 'Este botón todavía no tiene una hoja vinculada.');
             if (options.edit && data.can_edit) startEdit(typeof options.edit === 'string' ? options.edit : 'description');
         } catch (error) { if (isCurrent(context)) status(error.message, true); }
     }
 
     function afterClose(action) {
         if (!action) return;
-        dialog.addEventListener('hidden.bs.modal', action, { once: true });
+        if (closingForAction) {
+            pendingAction = action;
+            return;
+        }
+        pendingAction = action;
+        closingForAction = true;
+        if (!modal._isShown && !dialog.classList.contains('show') && !modal._isTransitioning) {
+            pendingAction = null;
+            closingForAction = false;
+            action();
+            return;
+        }
+        if (modal._isTransitioning) {
+            if (!modal._isShown) return;
+            let handled = false;
+            const finishClose = () => {
+                if (handled) return;
+                handled = true;
+                if (closingForAction) modal.hide();
+            };
+            dialog.addEventListener('shown.bs.modal', finishClose, { once: true });
+            queueMicrotask(() => {
+                if (!handled && closingForAction && !modal._isTransitioning && (modal._isShown || dialog.classList.contains('show'))) {
+                    dialog.removeEventListener('shown.bs.modal', finishClose);
+                    finishClose();
+                }
+            });
+            return;
+        }
         modal.hide();
     }
 
-    byId('Excel').onclick = () => afterClose(current?.options.openExcel);
+    byId('Excel').onclick = () => afterClose(resolveOpenExcel(current));
     byId('Assign').onclick = () => afterClose(current?.options.assign);
     function startEdit(mode) {
         if (!current?.options.assign || !current.data?.can_edit) return;
@@ -397,16 +436,25 @@
         const updated = buttons.find(item => item.id === context.button.id);
         if (!updated) { modal.hide(); return; }
         Object.assign(context.button, updated);
+        render(context);
         try {
             const fresh = await request(context.button.details_url);
             if (!isCurrent(context) || context.editing || context.saving) return;
             context.data = fresh;
             render(context);
+            if (resolveOpenExcel(context) && byId('Status').textContent === 'Este botón todavía no tiene una hoja vinculada.') status('');
+            else if (!resolveOpenExcel(context)) status('Este botón todavía no tiene una hoja vinculada.');
         } catch (_) {}
     }
     byId('Save').onclick = () => saveDetails();
     dialog.addEventListener('change', () => { if (current?.editing && isLiveAutoSave()) saveDetails(false); });
     dialog.addEventListener('hide.bs.modal', event => { if (current?.saving) event.preventDefault(); });
-    dialog.addEventListener('hidden.bs.modal', () => { current = null; });
+    dialog.addEventListener('hidden.bs.modal', () => {
+        const nextAction = closingForAction ? pendingAction : null;
+        current = null;
+        pendingAction = null;
+        closingForAction = false;
+        if (nextAction) Promise.resolve().then(() => nextAction());
+    });
     window.buttonDetails = { open, refreshLive };
 })();

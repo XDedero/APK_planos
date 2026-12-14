@@ -1086,6 +1086,33 @@ def _inject_charts_into_xlsx(xlsx_bytes, chart_assignments):
 # Excel 2003 XML (SpreadsheetML) Converter
 # ---------------------------------------------------------------------------
 
+def _safe_float(raw, default):
+    if raw is None or raw == '':
+        return default
+    try:
+        value = float(raw)
+        return value if math.isfinite(value) else default
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_int(raw, default, *, minimum=None):
+    if raw is None or raw == '':
+        return default
+    try:
+        value = int(float(raw))
+    except (ValueError, TypeError):
+        return default
+    if minimum is not None and value < minimum:
+        return minimum
+    return value
+
+
+def _valid_hex_color(raw, default=None):
+    cleaned = (str(raw or '')).strip().lstrip('#')
+    return cleaned if re.fullmatch(r'[0-9a-fA-F]{6}', cleaned) else default
+
+
 def _xml_xls_to_xlsx(raw):
     encoding = 'utf-16' if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8'
     try:
@@ -1114,20 +1141,23 @@ def _xml_xls_to_xlsx(raw):
         if not sid:
             continue
         font_el = style_el.find(f'{{{ss_ns}}}Font')
+        font_size = _safe_float(ss_attr(font_el, 'Size', 10), 10) if font_el is not None else 10
+        if font_size <= 0:
+            font_size = 10
         font = Font(
             name=ss_attr(font_el, 'FontName', 'Arial') if font_el is not None else 'Arial',
-            size=float(ss_attr(font_el, 'Size', 10)) if font_el is not None else 10,
+            size=font_size,
             bold=ss_attr(font_el, 'Bold') == '1' if font_el is not None else False,
             italic=ss_attr(font_el, 'Italic') == '1' if font_el is not None else False,
             underline='single' if font_el is not None and ss_attr(font_el, 'Underline') else None,
             strike=ss_attr(font_el, 'StrikeThrough') == '1' if font_el is not None else False,
-            color=ss_attr(font_el, 'Color', '').lstrip('#') or None if font_el is not None else None,
+            color=_valid_hex_color(ss_attr(font_el, 'Color', '')) if font_el is not None else None,
         )
         fill = PatternFill()
         int_el = style_el.find(f'{{{ss_ns}}}Interior')
         if int_el is not None and ss_attr(int_el, 'Pattern') == 'Solid':
-            col = (ss_attr(int_el, 'Color') or '').lstrip('#')
-            if re.fullmatch(r'[0-9a-fA-F]{6}', col):
+            col = _valid_hex_color(ss_attr(int_el, 'Color'))
+            if col:
                 fill = PatternFill(fill_type='solid', fgColor=col)
 
         sides = {}
@@ -1138,13 +1168,11 @@ def _xml_xls_to_xlsx(raw):
                 if pos not in ('top', 'right', 'bottom', 'left'):
                     continue
                 line = ss_attr(b_el, 'LineStyle', 'Continuous')
-                weight = int(float(ss_attr(b_el, 'Weight', 1) or 1))
+                weight = _safe_int(ss_attr(b_el, 'Weight', 1), 1, minimum=0)
                 bstyle = border_line_map.get(line, 'thin')
                 if line == 'Continuous':
                     bstyle = 'thick' if weight >= 3 else 'medium' if weight == 2 else 'thin'
-                bcol = (ss_attr(b_el, 'Color') or '000000').lstrip('#')
-                if not re.fullmatch(r'[0-9a-fA-F]{6}', bcol):
-                    bcol = '000000'
+                bcol = _valid_hex_color(ss_attr(b_el, 'Color'), '000000')
                 sides[pos] = Side(style=bstyle, color=bcol)
         border = Border(**sides)
 
@@ -1177,17 +1205,17 @@ def _xml_xls_to_xlsx(raw):
         for col_el in table.findall(f'{{{ss_ns}}}Column'):
             idx_attr = ss_attr(col_el, 'Index')
             if idx_attr:
-                col_cursor = int(idx_attr)
-            span = int(ss_attr(col_el, 'Span', 0) or 0)
-            width = ss_attr(col_el, 'Width')
+                col_cursor = _safe_int(idx_attr, col_cursor, minimum=1)
+            span = _safe_int(ss_attr(col_el, 'Span', 0), 0, minimum=0)
+            width = _safe_float(ss_attr(col_el, 'Width'), 0.0)
             hidden = ss_attr(col_el, 'Hidden') == '1'
             for offset in range(span + 1):
                 c_idx = col_cursor + offset
                 if c_idx > MAX_XLS_COLUMNS:
                     break
                 dim = ws.column_dimensions[get_column_letter(c_idx)]
-                if width:
-                    dim.width = float(width) / 5.25
+                if width > 0:
+                    dim.width = width / 5.25
                 if hidden:
                     dim.hidden = True
             col_cursor += span + 1
@@ -1196,12 +1224,12 @@ def _xml_xls_to_xlsx(raw):
         for row_el in table.findall(f'{{{ss_ns}}}Row'):
             idx_attr = ss_attr(row_el, 'Index')
             if idx_attr:
-                row_cursor = int(idx_attr)
+                row_cursor = _safe_int(idx_attr, row_cursor, minimum=1)
             if row_cursor > MAX_XLS_ROWS:
                 break
-            height = ss_attr(row_el, 'Height')
-            if height:
-                ws.row_dimensions[row_cursor].height = float(height)
+            height = _safe_float(ss_attr(row_el, 'Height'), 0.0)
+            if height > 0:
+                ws.row_dimensions[row_cursor].height = height
             if ss_attr(row_el, 'Hidden') == '1':
                 ws.row_dimensions[row_cursor].hidden = True
             row_sid = ss_attr(row_el, 'StyleID')
@@ -1210,7 +1238,7 @@ def _xml_xls_to_xlsx(raw):
             for cell_el in row_el.findall(f'{{{ss_ns}}}Cell'):
                 c_idx_attr = ss_attr(cell_el, 'Index')
                 if c_idx_attr:
-                    col_cursor = int(c_idx_attr)
+                    col_cursor = _safe_int(c_idx_attr, col_cursor, minimum=1)
                 if col_cursor > MAX_XLS_COLUMNS:
                     break
                 data_el = cell_el.find(f'{{{ss_ns}}}Data')
@@ -1245,9 +1273,9 @@ def _xml_xls_to_xlsx(raw):
                 if sid and sid in styles_map:
                     _apply_cached_style(cell, styles_map[sid])
 
-                m_across = int(ss_attr(cell_el, 'MergeAcross', 0) or 0)
-                m_down = int(ss_attr(cell_el, 'MergeDown', 0) or 0)
-                if m_across or m_down:
+                m_across = _safe_int(ss_attr(cell_el, 'MergeAcross', 0), 0, minimum=0)
+                m_down = _safe_int(ss_attr(cell_el, 'MergeDown', 0), 0, minimum=0)
+                if (m_across or m_down) and row_cursor + m_down <= MAX_XLS_ROWS and col_cursor + m_across <= MAX_XLS_COLUMNS:
                     ws.merge_cells(
                         start_row=row_cursor, end_row=row_cursor + m_down,
                         start_column=col_cursor, end_column=col_cursor + m_across,

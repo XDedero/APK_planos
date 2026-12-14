@@ -12,7 +12,7 @@ from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 from django.core.exceptions import ValidationError
-from openpyxl.utils.cell import range_boundaries
+from openpyxl.utils.cell import get_column_letter, range_boundaries
 
 from .models import SavedMotor, WorkbookDocument
 
@@ -33,12 +33,16 @@ def _relationships_path(part):
 def single_sheet(content, name):
     """Keep a sheet's original chart/image XML; discard other sheets' data."""
     from .workbook_service import _sheet_paths
+    from .xlsx_package import xml as package_xml
     with ZipFile(BytesIO(bytes(content))) as archive:
+        by_lower = {item.lower(): item for item in archive.namelist()}
         paths = _sheet_paths(archive)
         if name not in paths:
             raise ValidationError('La hoja de la ficha no existe.')
         replacements = {}
-        workbook = ET.fromstring(archive.read('xl/workbook.xml'))
+        wb_member = by_lower.get('xl/workbook.xml', 'xl/workbook.xml')
+        raw_workbook = archive.read(wb_member)
+        workbook = ET.fromstring(raw_workbook)
         sheets = workbook.find('{' + S + '}sheets')
         original_index = next(index for index, item in enumerate(sheets) if item.get('name') == name)
         selected = list(sheets)[original_index]
@@ -47,6 +51,10 @@ def single_sheet(content, name):
             if item is not selected:
                 sheets.remove(item)
         selected.set('state', 'visible')
+        for container_tag in ('{' + S + '}pivotCaches', '{' + S + '}externalReferences'):
+            node = workbook.find(container_tag)
+            if node is not None:
+                workbook.remove(node)
         for view in workbook.findall('.//{' + S + '}workbookView'):
             view.set('activeTab', '0')
             view.set('firstSheet', '0')
@@ -59,13 +67,16 @@ def single_sheet(content, name):
                     item.set('localSheetId', '0')
                 elif '!' in (item.text or '') and name + '!' not in item.text and "'" + name + "'!" not in item.text:
                     definitions.remove(item)
-        replacements['xl/workbook.xml'] = ET.tostring(workbook, encoding='utf-8', xml_declaration=True)
-        rel_path = _relationships_path('xl/workbook.xml')
-        relations = ET.fromstring(archive.read(rel_path))
-        for item in list(relations):
-            if item.get('Type', '').endswith('/calcChain') or (item.get('Type', '').endswith('/worksheet') and item.get('Id') != relationship_id):
-                relations.remove(item)
-        replacements[rel_path] = ET.tostring(relations, encoding='utf-8', xml_declaration=True)
+        replacements[wb_member] = package_xml(workbook, raw_workbook)
+        rel_path = by_lower.get(_relationships_path(wb_member).lower(), _relationships_path(wb_member))
+        if rel_path in archive.namelist():
+            relations = ET.fromstring(archive.read(rel_path))
+            for item in list(relations):
+                rel_type = item.get('Type', '')
+                if rel_type.endswith(('/calcChain', '/externalLink', '/pivotCacheDefinition', '/chartsheet')) or (
+                        rel_type.endswith('/worksheet') and item.get('Id') != relationship_id):
+                    relations.remove(item)
+            replacements[rel_path] = package_xml(relations)
         keep, pending = {'[Content_Types].xml'}, ['']
         while pending:
             part = pending.pop()
@@ -73,23 +84,27 @@ def single_sheet(content, name):
                 if part in keep:
                     continue
                 keep.add(part)
-            relation_path = _relationships_path(part)
-            if relation_path not in archive.namelist():
+            relation_path = by_lower.get(_relationships_path(part).lower())
+            if not relation_path:
                 continue
             keep.add(relation_path)
             root = ET.fromstring(replacements.get(relation_path, archive.read(relation_path)))
             for relation in root:
                 if relation.get('TargetMode') == 'External':
                     continue
-                target = relation.get('Target', '')
+                target = (relation.get('Target') or '').replace('\\', '/')
                 resolved = target.lstrip('/') if target.startswith('/') else posixpath.normpath(posixpath.join(posixpath.dirname(part), target))
-                if resolved in archive.namelist():
-                    pending.append(resolved)
-        types = ET.fromstring(archive.read('[Content_Types].xml'))
+                matched = by_lower.get(resolved.lower())
+                if matched:
+                    pending.append(matched)
+        ct_member = by_lower.get('[content_types].xml', '[Content_Types].xml')
+        keep.add(ct_member)
+        types = ET.fromstring(archive.read(ct_member))
+        keep_lower = {item.lower() for item in keep}
         for item in list(types):
-            if item.tag.endswith('Override') and item.get('PartName', '').lstrip('/') not in keep:
+            if item.tag.endswith('Override') and (item.get('PartName') or '').lstrip('/').lower() not in keep_lower:
                 types.remove(item)
-        replacements['[Content_Types].xml'] = ET.tostring(types, encoding='utf-8', xml_declaration=True)
+        replacements[ct_member] = package_xml(types)
         output = BytesIO()
         with ZipFile(output, 'w') as result:
             for item in archive.infolist():
@@ -151,37 +166,70 @@ def motor_name(value):
     return name, key
 
 
+def inspect_motor_sheet(sheet):
+    """Extract normalized cell values, motor form flags, and raw data fingerprint for one sheet."""
+    from .workbook_service import cell_value
+
+    values = []
+    raw_cells = []
+    for (row, col), cell in sorted(sheet._cells.items()):
+        if cell.value is not None:
+            raw_cells.append([row, col, cell.value])
+            value = cell_value(cell.value)
+            if isinstance(value, float) and value.is_integer():
+                value = int(value)
+            values.append([row, col, value])
+    cell_b6 = sheet._cells.get((6, 2))
+    cell_b18 = sheet._cells.get((18, 2))
+    form = (
+        'FICHA' in str(cell_b6.value if cell_b6 is not None else '').upper()
+        and str(cell_b18.value if cell_b18 is not None else '').strip().casefold() == 'marca'
+    )
+    filled = False
+    generic = False
+    if form:
+        data = {}
+        for address in INPUT_RANGES:
+            left, top, right, bottom = range_boundaries(address)
+            for r in range(top, bottom + 1):
+                for c in range(left, right + 1):
+                    cell = sheet._cells.get((r, c))
+                    if cell is not None and cell.value is not None and str(cell.value).strip():
+                        data[f'{get_column_letter(c)}{r}'] = cell.value
+        # The supplied prototype contains 4/8/12 as example currents.
+        if data and data != {'C39': 4, 'D39': 8, 'E39': 12}:
+            filled = True
+    elif sheet.title.casefold() != 'listado':
+        generic = any(row >= 2 and str(value).strip() for row, col, value in values)
+    return [sheet.title, values], form, filled, generic, raw_cells
+
+
+def inspect_single_motor_sheet(sheet):
+    """Return (fingerprint, filled, data_fingerprint) matching inspect_motor and sheet_identity."""
+    entry, form, filled, generic, raw_cells = inspect_motor_sheet(sheet)
+    fingerprint = hashlib.sha256(
+        json.dumps([entry], ensure_ascii=False, sort_keys=True, default=str, separators=(',', ':')).encode('utf-8')
+    ).hexdigest()
+    data_fingerprint = hashlib.sha256(
+        json.dumps(raw_cells, ensure_ascii=False, default=str, separators=(',', ':')).encode()
+    ).hexdigest()
+    return fingerprint, bool(filled if form else generic), data_fingerprint
+
+
 def inspect_motor(content):
     """Fingerprint cell data, independent of ZIP dates and registry metadata."""
-    from .workbook_service import cell_value
     from .workbook_service import load_document
     workbook = load_document(content, read_only=False)
     try:
         payload, forms, filled, generic = [], False, False, False
         for sheet in workbook:
-            values = []
-            for (row, col), cell in sorted(sheet._cells.items()):
-                if cell.value is not None:
-                    value = cell_value(cell.value)
-                    if isinstance(value, float) and value.is_integer():
-                        value = int(value)
-                    values.append([row, col, value])
-            payload.append([sheet.title, values])
-            form = 'FICHA' in str(sheet['B6'].value or '').upper() and str(sheet['B18'].value or '').strip().casefold() == 'marca'
-            if form:
+            entry, is_form, sheet_filled, sheet_generic, _ = inspect_motor_sheet(sheet)
+            payload.append(entry)
+            if is_form:
                 forms = True
-                data = {}
-                for address in INPUT_RANGES:
-                    left, top, right, bottom = range_boundaries(address)
-                    for row in sheet.iter_rows(min_row=top, max_row=bottom, min_col=left, max_col=right):
-                        for cell in row:
-                            if cell.value is not None and str(cell.value).strip():
-                                data[cell.coordinate] = cell.value
-                # The supplied prototype contains 4/8/12 as example currents.
-                if data and data != {'C39': 4, 'D39': 8, 'E39': 12}:
-                    filled = True
-            elif sheet.title.casefold() != 'listado':
-                generic |= any(row >= 2 and str(value).strip() for row, col, value in values)
+                filled = filled or sheet_filled
+            else:
+                generic = generic or sheet_generic
         fingerprint = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str, separators=(',', ':')).encode('utf-8')).hexdigest()
         return fingerprint, bool(filled if forms else generic)
     finally:
@@ -239,10 +287,11 @@ def mark_motor(document):
     return document
 
 
-def registration_data(document, *, inspect=False):
+def registration_data(document, *, inspect=False, fingerprint=None, filled=None):
     if not document.is_motor:
         return {'is_motor': False, 'can_register': False}
-    fingerprint, filled = inspect_motor(document.content) if inspect else (None, None)
+    if inspect and (fingerprint is None or filled is None):
+        fingerprint, filled = inspect_motor(document.content)
     saved = SavedMotor.objects.filter(uuid=document.origin_uuid).first() if document.origin_uuid else None
     if saved is None and inspect:
         saved = SavedMotor.objects.filter(fingerprint=fingerprint).first()

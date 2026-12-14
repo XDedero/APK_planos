@@ -208,6 +208,21 @@
         updateSelection();
     }
 
+    function markerWorkbook(marker, targetPlan = plan) {
+        if (!marker) return null;
+        if (marker.workbook) return marker.workbook;
+        const sheet = marker.sheet_name || marker.source_sheet;
+        const base = targetPlan?.workbook;
+        if (!sheet || !base?.id) return null;
+        const metadataBase = (base.metadata_url || `/api/pdf/workbooks/${base.id}/metadata/`).split('?')[0];
+        return {
+            ...base,
+            preferred_sheet: sheet,
+            context: 'motor',
+            metadata_url: `${metadataBase}?${new URLSearchParams({ sheet, context: 'motor' })}`,
+        };
+    }
+
     async function selectMarker(id, open = true) {
         if (busy || !plan || !appState.user) return;
         const marker = plan.markers.find((item) => item.id === Number(id));
@@ -216,8 +231,9 @@
         selectedId = marker.id;
         updateMarkers();
         if (!open || (!alreadySelected && !window.projectWorkspace?.absolute) || mode === 'move') return;
+        const workbook = markerWorkbook(marker);
         if (window.projectWorkspace?.absolute) {
-            if (marker.workbook) await openWorkbook(marker.workbook);
+            if (workbook) await openWorkbook(workbook);
             return;
         }
         await openSelectedButton(marker);
@@ -229,19 +245,25 @@
     }
 
     async function openSelectedButton(marker) {
+        const workbook = markerWorkbook(marker);
         if (marker.show_description || marker.maintenance || marker.maintenance_required || marker.has_maintenance_defects ||
             marker.has_unscheduled_maintenance_result) await showButtonDetails(marker);
-        else if (marker.workbook) await openWorkbook(marker.workbook);
+        else if (workbook) await openWorkbook(workbook);
         else await configureMarker();
     }
 
     async function showButtonDetails(marker, edit = false) {
         closeAreaControls();
         const currentPlan = plan;
+        const initialWorkbook = markerWorkbook(marker, currentPlan);
         await window.buttonDetails.open(marker, {
             kind: 'pdf', name: markerName(marker), edit,
             defaultName: `Botón ${plan.markers.findIndex(item => item.id === marker.id) + 1}`,
-            openExcel: marker.workbook ? () => openWorkbook(marker.workbook) : null,
+            openExcel: initialWorkbook ? () => openWorkbook(initialWorkbook) : null,
+            getOpenExcel: (button) => {
+                const resolved = markerWorkbook(button, currentPlan);
+                return resolved ? () => openWorkbook(resolved) : null;
+            },
             assign: marker.can_edit && getPermissions().can_assign ? configureMarker : null,
             onSaved(updated) {
                 if (plan !== currentPlan) return;
@@ -268,8 +290,9 @@
         dialogMarkerId = marker.id;
         byId('pdfMarkerLabel').value = marker.label;
 
-        byId('pdfMarkerCurrentWorkbook').textContent = marker.workbook ? `Excel actual: ${marker.workbook.name}` : 'Este botón todavía no tiene un Excel.';
-        byId('btnPdfUnlinkWorkbook').hidden = !marker.workbook;
+        const workbook = markerWorkbook(marker);
+        byId('pdfMarkerCurrentWorkbook').textContent = workbook ? `Excel actual: ${workbook.name}` : 'Este botón todavía no tiene un Excel.';
+        byId('btnPdfUnlinkWorkbook').hidden = !workbook;
         updatePermissions();
         byId('pdfMarkerDialogStatus').textContent = '';
         library.replaceChildren(new Option('Cargando biblioteca…', ''));

@@ -30,64 +30,69 @@ def maintenance_assignment_options(request):
 
 @require_http_methods(['GET', 'POST'])
 @api_permissions()
-@transaction.atomic
 def button_details(request, kind, button_id):
     if kind not in ('pdf', 'dxf'):
         raise Http404
     model = PdfMarker if kind == 'pdf' else Motor
-    queryset = model.objects.select_for_update() if request.method == 'POST' else model.objects.all()
-    button = get_object_or_404(queryset, pk=button_id)
     name_field = 'label' if kind == 'pdf' else 'name'
-    can_edit = can_edit_button(request.user, button)
-    if request.method == 'POST' and not can_edit:
-        return error_response('No tienes permiso para editar este botón.', status=403)
-    catalog = recipient_catalog(workspace.get()) if can_edit else {}
-    with TemplateReader() as reader:
-        rows = effective_descriptions(button, reader)
     if request.method == 'POST':
-        previous = copy(button)
-        try:
-            data = json_body(request)
-            name = data.get('name', getattr(button, name_field))
-            limit = 120 if kind == 'pdf' else 255
-            if not isinstance(name, str) or len(name.strip()) > limit:
-                raise ValidationError(f'El nombre puede tener hasta {limit} caracteres.')
-            color = clean_color(data.get('color', button.button_color))
-            enabled = data.get('show_description', button.show_description)
-            if type(enabled) is not bool:
-                raise ValidationError('Indica si el botón mostrará su descripción.')
-            maintenance = (update_schedule(button, data['maintenance'], request.user, category=button.category)
-                           if 'maintenance' in data else {})
-            maintenance.update({field: value for field, value in assignment_changes(data, request.user).items()
-                                if getattr(button, field) != value})
-            if 'descriptions' in data:
-                rows = clean_rows(data['descriptions'], rows)
-                button.descriptions = rows
+        with transaction.atomic():
+            button = get_object_or_404(model.objects.select_for_update().select_related('plan', 'category'), pk=button_id)
+            can_edit = can_edit_button(request.user, button)
+            if not can_edit:
+                return error_response('No tienes permiso para editar este botón.', status=403)
+            catalog = recipient_catalog(workspace.get())
+            with TemplateReader() as reader:
+                rows = effective_descriptions(button, reader)
+            previous = copy(button)
+            try:
+                data = json_body(request)
+                name = data.get('name', getattr(button, name_field))
+                limit = 120 if kind == 'pdf' else 255
+                if not isinstance(name, str) or len(name.strip()) > limit:
+                    raise ValidationError(f'El nombre puede tener hasta {limit} caracteres.')
+                color = clean_color(data.get('color', button.button_color))
+                enabled = data.get('show_description', button.show_description)
+                if type(enabled) is not bool:
+                    raise ValidationError('Indica si el botón mostrará su descripción.')
+                maintenance = (update_schedule(button, data['maintenance'], request.user, category=button.category)
+                               if 'maintenance' in data else {})
+                maintenance.update({field: value for field, value in assignment_changes(data, request.user).items()
+                                    if getattr(button, field) != value})
+                if 'descriptions' in data:
+                    rows = clean_rows(data['descriptions'], rows)
+                    button.descriptions = rows
+                if 'maintenance_defects' in data:
+                    button.maintenance_defects = edit_defects(data['maintenance_defects'], button, request.user, catalog)
+                    if not button.maintenance_key and any(row.get('repair_id') for row in button.maintenance_defects):
+                        button.maintenance_key = maintenance.setdefault('maintenance_key', uuid4())
+                    previous_recipients = {row['key'].casefold(): row['recipient'] for row in previous.maintenance_defects}
+                    if any(row['recipient'] and row['recipient'] not in catalog
+                           and row['recipient'] != previous_recipients.get(row['key'].casefold())
+                           for row in button.maintenance_defects):
+                        raise ValidationError('Elige un usuario activo para recibir la alerta.')
+                    if not button.plan.draft_of_id:
+                        setattr(button, name_field, name.strip())
+                        notify_defects([(button, previous.maintenance_defects)], request.user, catalog=catalog)
+            except ValidationError as exc:
+                return error_response(exc)
+            for field, value in maintenance.items():
+                setattr(button, field, value)
+            setattr(button, name_field, name.strip())
+            button.button_color = color
+            button.show_description = enabled
+            fields = [name_field, 'button_color', 'descriptions', 'show_description', *maintenance]
             if 'maintenance_defects' in data:
-                button.maintenance_defects = edit_defects(data['maintenance_defects'], button, request.user, catalog)
-                if not button.maintenance_key and any(row.get('repair_id') for row in button.maintenance_defects):
-                    button.maintenance_key = maintenance.setdefault('maintenance_key', uuid4())
-                previous_recipients = {row['key'].casefold(): row['recipient'] for row in previous.maintenance_defects}
-                if any(row['recipient'] and row['recipient'] not in catalog
-                       and row['recipient'] != previous_recipients.get(row['key'].casefold())
-                       for row in button.maintenance_defects):
-                    raise ValidationError('Elige un usuario activo para recibir la alerta.')
-                if not button.plan.draft_of_id:
-                    setattr(button, name_field, name.strip())
-                    notify_defects([(button, previous.maintenance_defects)], request.user, catalog=catalog)
-        except ValidationError as exc:
-            return error_response(exc)
-        for field, value in maintenance.items():
-            setattr(button, field, value)
-        setattr(button, name_field, name.strip())
-        button.button_color = color
-        button.show_description = enabled
-        fields = [name_field, 'button_color', 'descriptions', 'show_description', *maintenance]
-        if 'maintenance_defects' in data:
-            fields.append('maintenance_defects')
-        button.save(update_fields=fields)
-        if maintenance and not button.plan.draft_of_id:
-            refresh_button_inboxes(button, previous)
+                fields.append('maintenance_defects')
+            button.save(update_fields=fields)
+            if maintenance and not button.plan.draft_of_id:
+                refresh_button_inboxes(button, previous)
+    else:
+        button = get_object_or_404(model.objects.select_related('plan', 'category'), pk=button_id)
+        can_edit = can_edit_button(request.user, button)
+        catalog = recipient_catalog(workspace.get()) if can_edit else {}
+        with TemplateReader() as reader:
+            rows = effective_descriptions(button, reader)
     latest = LatestMaintenance.objects.filter(pk=button.maintenance_key).values(
         'title', 'description', 'performed_on').first() if button.maintenance_key else None
     if latest:

@@ -112,11 +112,10 @@ def piece_source_plan(user, kind, plan_id):
 
 
 def button_workbook(button):
-    if button.source_workbook_id and button.source_sheet:
-        return button.source_workbook, button.source_sheet
-    if button.workbook_id and (button.sheet_name or not button.workbook.plan_mode):
-        return button.workbook, button.sheet_name
-    return None, ''
+    from .plan_workbook import resolve_button_workbook
+
+    document, sheet, _ = resolve_button_workbook(button)
+    return document, sheet
 
 
 @require_GET
@@ -318,8 +317,14 @@ def edit_piece(request, piece_id):
         except Exception:
             return error_response('No se pudo actualizar el catálogo. Reintente antes de editar la pieza.', 503)
     record = get_object_or_404(SavedPiece.objects.select_related('workbook'), pk=piece_id)
-    draft = WorkbookDocument.objects.create(name=record.workbook.name, content=record.workbook.content, is_motor=True, updated_by=request.user)
-    result = workbook_data(draft, user=request.user)
+    try:
+        with transaction.atomic():
+            draft = WorkbookDocument.objects.create(name=record.workbook.name, content=record.workbook.content, is_motor=True, updated_by=request.user)
+            result = workbook_data(draft, user=request.user)
+    except ValidationError as exc:
+        return error_response(exc)
+    except OSError:
+        return error_response('La ficha de la pieza no está disponible.', status=503)
     result.update(context='piece-edit', piece_category_id=str(record.category_id) if record.category_id else None,
         piece_name=record.name, piece_edit={'id':record.pk, 'revision':record.workbook.revision, 'update_url':reverse('update_piece',args=[record.pk])})
     return JsonResponse({'workbook':result})

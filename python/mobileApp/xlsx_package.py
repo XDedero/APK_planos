@@ -7,7 +7,7 @@ import json
 from uuid import UUID, uuid4
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import quoteattr
-from zipfile import ZipFile, ZIP_DEFLATED
+from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
 from django.core.exceptions import ValidationError
 from openpyxl.styles.numbers import BUILTIN_FORMATS, is_datetime
@@ -70,16 +70,19 @@ def sheet_names(content):
 
 
 def read_sheet_origins(content):
-    with ZipFile(BytesIO(bytes(content))) as archive:
-        if 'docProps/custom.xml' not in archive.namelist():
-            return {}
-        for item in ET.fromstring(archive.read('docProps/custom.xml')):
-            if item.get('name') == 'PlanMotorSheets' and len(item):
-                try:
-                    data = json.loads(item[0].text)
-                    return {name: UUID(value) for name, value in data.items() if isinstance(name, str)}
-                except (ValueError, TypeError, AttributeError):
-                    return {}
+    try:
+        with ZipFile(BytesIO(bytes(content))) as archive:
+            if 'docProps/custom.xml' not in archive.namelist():
+                return {}
+            for item in ET.fromstring(archive.read('docProps/custom.xml')):
+                if item.get('name') == 'PlanMotorSheets' and len(item):
+                    try:
+                        data = json.loads(item[0].text)
+                        return {name: UUID(value) for name, value in data.items() if isinstance(name, str)}
+                    except (ValueError, TypeError, AttributeError):
+                        return {}
+    except (BadZipFile, ET.ParseError, KeyError):
+        return {}
     return {}
 
 
@@ -232,9 +235,27 @@ def arrange_sheets(content, renames, order):
     return write_sheet_origins(result, {renames.get(name, name): origin for name, origin in origins.items()}) if origins else result
 
 
+def _default_styles_xml():
+    return (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b'<fonts count="1"><font/></fonts>'
+        b'<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>'
+        b'<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+        b'<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        b'<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>'
+        b'<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+        b'</styleSheet>'
+    )
+
+
 def _styles(target, source):
     """Deduplicate style definitions, then remap all style indices."""
-    target_root = ET.fromstring(target['xl/styles.xml'])
+    empty = {'numFmtId': {}, 'fontId': {}, 'fillId': {}, 'borderId': {}, 'xfId': {}, 'cell': {}, 'dxf': {}, 'table_style': {}}
+    if 'xl/styles.xml' not in source:
+        return empty
+    target_original = target.get('xl/styles.xml')
+    target_root = ET.fromstring(target_original or _default_styles_xml())
     source_root = ET.fromstring(source['xl/styles.xml'])
     maps = {}
     def group(root, name):
@@ -257,18 +278,26 @@ def _styles(target, source):
         dest.set('count', str(len(dest)))
         return mapping
     dest_formats = group(target_root, 'numFmts')
-    format_codes = {item.get('formatCode'): int(item.get('numFmtId')) for item in dest_formats}
+    format_codes = {}
+    for item in dest_formats:
+        code = item.get('formatCode')
+        fmt_id = item.get('numFmtId')
+        if code is not None and fmt_id is not None and fmt_id.isdigit():
+            format_codes[code] = int(fmt_id)
     next_id = max([163] + list(format_codes.values())) + 1
     maps['numFmtId'] = {}
     for item in group(source_root, 'numFmts'):
         code = item.get('formatCode')
+        fmt_id = item.get('numFmtId')
+        if code is None or not fmt_id or not fmt_id.isdigit():
+            continue
         if code not in format_codes:
             copy = deepcopy(item)
             copy.set('numFmtId', str(next_id))
             dest_formats.append(copy)
             format_codes[code] = next_id
             next_id += 1
-        maps['numFmtId'][int(item.get('numFmtId'))] = format_codes[code]
+        maps['numFmtId'][int(fmt_id)] = format_codes[code]
     dest_formats.set('count', str(len(dest_formats)))
     # Imported themes can differ. Resolve their theme colors before combining
     # styles, leaving the original target workbook's theme untouched.
@@ -283,8 +312,11 @@ def _styles(target, source):
     def theme_colors(element):
         for color in element.iter():
             if 'theme' in color.attrib:
-                index = int(color.get('theme'))
-                if index < len(colors) and colors[index]:
+                try:
+                    index = int(color.get('theme'))
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= index < len(colors) and colors[index]:
                     color.attrib.pop('theme')
                     color.set('rgb', 'FF' + colors[index])
     for name, attribute in [('fonts', 'fontId'), ('fills', 'fillId'), ('borders', 'borderId')]:
@@ -292,8 +324,10 @@ def _styles(target, source):
     def remap_style(item):
         for attribute in ('fontId', 'fillId', 'borderId', 'numFmtId', 'xfId'):
             if attribute in item.attrib and attribute in maps:
-                value = int(item.get(attribute))
-                item.set(attribute, str(maps[attribute].get(value, value)))
+                raw_val = item.get(attribute)
+                if raw_val and raw_val.lstrip('-').isdigit():
+                    value = int(raw_val)
+                    item.set(attribute, str(maps[attribute].get(value, value)))
     maps['xfId'] = append_unique('cellStyleXfs', remap_style)
     maps['cell'] = append_unique('cellXfs', remap_style)
     maps['dxf'] = append_unique('dxfs', theme_colors)
@@ -303,9 +337,10 @@ def _styles(target, source):
     for item in group(source_root, 'tableStyles'):
         copy = deepcopy(item)
         for child in copy.iter():
-            if child.get('dxfId') is not None:
-                child.set('dxfId', str(maps['dxf'][int(child.get('dxfId'))]))
-        old = copy.get('name')
+            dxf_raw = child.get('dxfId')
+            if dxf_raw is not None and dxf_raw.lstrip('-').isdigit():
+                child.set('dxfId', str(maps['dxf'].get(int(dxf_raw), 0)))
+        old = copy.get('name') or 'TableStyle'
         name, index = old, 2
         while name in names:
             name = f'{old}_{index}'
@@ -318,7 +353,7 @@ def _styles(target, source):
     # Standard element order is significant to spreadsheet applications.
     order = ['numFmts', 'fonts', 'fills', 'borders', 'cellStyleXfs', 'cellXfs', 'cellStyles', 'dxfs', 'tableStyles', 'colors', 'extLst']
     target_root[:] = sorted(target_root, key=lambda item: order.index(item.tag.split('}')[-1]) if item.tag.split('}')[-1] in order else len(order))
-    target['xl/styles.xml'] = xml(target_root, target['xl/styles.xml'])
+    target['xl/styles.xml'] = xml(target_root, target_original)
     return maps
 
 
@@ -336,16 +371,21 @@ def append_sheet(content, addition, source_name, requested=None):
     source_sheet = next((item for item in source_book.find('{' + S + '}sheets') if item.get('name') == source_name), None)
     if source_sheet is None:
         raise ValidationError('La hoja seleccionada no existe en el Excel.')
-    source_rels = ET.fromstring(source['xl/_rels/workbook.xml.rels'])
-    relation = next(item for item in source_rels if item.get('Id') == source_sheet.get('{' + R + '}id'))
-    source_part = resolve('xl/workbook.xml', relation.get('Target'))
+    source_by_lower = {name.lower(): name for name in source}
+    source_rels_name = source_by_lower.get('xl/_rels/workbook.xml.rels', 'xl/_rels/workbook.xml.rels')
+    source_rels = ET.fromstring(source[source_rels_name])
+    relation = next((item for item in source_rels if item.get('Id') == source_sheet.get('{' + R + '}id')), None)
+    if relation is None:
+        raise ValidationError('La hoja seleccionada no existe en el Excel.')
+    source_target = resolve('xl/workbook.xml', (relation.get('Target') or '').replace('\\', '/'))
+    source_part = source_by_lower.get(source_target.lower(), source_target)
     style_map = _styles(target, source)
     source_epoch, target_epoch = workbook_epoch(source_book), workbook_epoch(book)
     date_styles = set()
-    if source_epoch != target_epoch:
+    if source_epoch != target_epoch and 'xl/styles.xml' in source:
         styles = ET.fromstring(source['xl/styles.xml'])
         formats = {**BUILTIN_FORMATS, **{int(item.get('numFmtId')): item.get('formatCode')
-                   for item in styles.findall(f'{{{S}}}numFmts/{{{S}}}numFmt')}}
+                   for item in styles.findall(f'{{{S}}}numFmts/{{{S}}}numFmt') if item.get('numFmtId', '').isdigit()}}
         date_styles = {index for index, style in enumerate(styles.find('{' + S + '}cellXfs'))
                        if is_datetime(formats.get(int(style.get('numFmtId', 0)), '').lower()) in ('date', 'datetime')}
     shared = []
@@ -362,12 +402,16 @@ def append_sheet(content, addition, source_name, requested=None):
     token = uuid4().hex[:12]
     existing_tables = [ET.fromstring(payload) for name, payload in target.items() if name.startswith('xl/tables/') and name.endswith('.xml')]
     table_id = max([0] + [int(item.get('id', '0')) for item in existing_tables]) + 1
-    table_names = {item.get('displayName', '').casefold() for item in existing_tables}
+    table_names = set()
+    for item in existing_tables:
+        for attr in ('displayName', 'name'):
+            if item.get(attr):
+                table_names.add(item.get(attr).casefold())
     table_map = {}
     for name, payload in source.items():
         if name.startswith('xl/tables/') and name.endswith('.xml'):
             table = ET.fromstring(payload)
-            old = table.get('displayName')
+            old = table.get('displayName') or table.get('name') or f'Tabla_{table_id}'
             new = old if old.casefold() not in table_names else old + '_' + token
             table_names.add(new.casefold())
             table_map[old] = (new, table_id)
@@ -384,15 +428,19 @@ def append_sheet(content, addition, source_name, requested=None):
         if ext.lower() == '.xml':
             root = ET.fromstring(data)
             if root.tag == '{' + S + '}table':
-                name, identifier = table_map[root.get('displayName')]
-                root.set('displayName', name)
-                root.set('name', name)
-                root.set('id', str(identifier))
+                lookup = root.get('displayName') or root.get('name')
+                if lookup in table_map:
+                    name, identifier = table_map[lookup]
+                    root.set('displayName', name)
+                    root.set('name', name)
+                    root.set('id', str(identifier))
             for item in root.iter():
                 if item.tag == '{' + S + '}c':
-                    source_style = int(item.get('s', 0))
-                    if item.get('s') is not None or style_map['cell'][source_style]:
-                        item.set('s', str(style_map['cell'][source_style]))
+                    raw_style = item.get('s', '0')
+                    source_style = int(raw_style) if raw_style.lstrip('-').isdigit() else 0
+                    mapped_style = style_map['cell'].get(source_style, 0)
+                    if item.get('s') is not None or mapped_style:
+                        item.set('s', str(mapped_style))
                     if source_style in date_styles and item.get('t', 'n') == 'n':
                         value = item.find('{' + S + '}v')
                         if value is not None and value.text:
@@ -400,18 +448,32 @@ def append_sheet(content, addition, source_name, requested=None):
                             value.text = str(to_excel(serial, target_epoch))
                     if item.get('t') == 's':
                         value = item.find('{' + S + '}v')
-                        string = deepcopy(shared[int(value.text)])
-                        string.tag = '{' + S + '}is'
-                        item.remove(value)
-                        item.append(string)
-                        item.set('t', 'inlineStr')
-                if item.tag == '{' + S + '}row' and item.get('s') is not None:
-                    item.set('s', str(style_map['cell'][int(item.get('s'))]))
-                if item.tag == '{' + S + '}col' and item.get('style') is not None:
-                    item.set('style', str(style_map['cell'][int(item.get('style'))]))
+                        idx = int(value.text) if value is not None and value.text and value.text.strip().isdigit() else -1
+                        if 0 <= idx < len(shared):
+                            string = deepcopy(shared[idx])
+                            string.tag = '{' + S + '}is'
+                            item.remove(value)
+                            item.append(string)
+                            item.set('t', 'inlineStr')
+                        else:
+                            item.attrib.pop('t', None)
+                            if value is not None:
+                                item.remove(value)
+                if item.tag == '{' + S + '}row':
+                    if 'level' in item.attrib and 'outlineLevel' not in item.attrib:
+                        item.set('outlineLevel', item.get('level'))
+                    item.attrib.pop('level', None)
+                    if item.get('s') is not None and item.get('s').lstrip('-').isdigit():
+                        item.set('s', str(style_map['cell'].get(int(item.get('s')), 0)))
+                if item.tag == '{' + S + '}col':
+                    if 'level' in item.attrib and 'outlineLevel' not in item.attrib:
+                        item.set('outlineLevel', item.get('level'))
+                    item.attrib.pop('level', None)
+                    if item.get('style') is not None and item.get('style').lstrip('-').isdigit():
+                        item.set('style', str(style_map['cell'].get(int(item.get('style')), 0)))
                 for attribute, value in list(item.attrib.items()):
-                    if attribute.lower().endswith('dxfid'):
-                        item.set(attribute, str(style_map['dxf'][int(value)]))
+                    if attribute.lower().endswith('dxfid') and value.lstrip('-').isdigit():
+                        item.set(attribute, str(style_map['dxf'].get(int(value), 0)))
                 if item.tag == '{' + S + '}tableStyleInfo' and item.get('name') in style_map['table_style']:
                     item.set('name', style_map['table_style'][item.get('name')])
                 local = item.tag.split('}')[-1]
@@ -423,14 +485,15 @@ def append_sheet(content, addition, source_name, requested=None):
         target[new] = data
         if part in overrides:
             ET.SubElement(types, '{' + CT + '}Override', {'PartName': '/' + new, 'ContentType': overrides[part]})
-        relationships = relpath(part)
-        if relationships in source:
+        relationships = source_by_lower.get(relpath(part).lower())
+        if relationships:
             relations = ET.fromstring(source[relationships])
-            for child in relations:
+            for child in list(relations):
                 if child.get('TargetMode') == 'External':
                     continue
-                destination = resolve(part, child.get('Target'))
-                if destination not in source:
+                destination_raw = resolve(part, (child.get('Target') or '').replace('\\', '/'))
+                destination = source_by_lower.get(destination_raw.lower())
+                if not destination:
                     raise ValidationError('El Excel contiene una referencia de archivo incompleta.')
                 # Drawings, images, chart styles, printer settings, etc. travel
                 # with the sheet. Styles/shared strings are handled separately.

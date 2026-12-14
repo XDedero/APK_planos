@@ -100,6 +100,8 @@ def copy_markers(source, destination, documents, previous=None, *, additions=Non
         values = {f.attname: deepcopy(getattr(marker, f.attname)) for f in model._meta.concrete_fields
                   if not f.primary_key and f.name not in ('plan', 'workbook', 'source_workbook')}
         values['workbook'] = copy_document(marker.workbook, documents)
+        if values['workbook'] is None and marker.sheet_name and not marker.source_workbook_id and getattr(destination, 'workbook_id', None):
+            values['workbook'] = destination.workbook
         values['source_workbook'] = copy_document(marker.source_workbook, documents)
         original_id = (previous or {}).get(str(marker.pk))
         target = existing.get(original_id)

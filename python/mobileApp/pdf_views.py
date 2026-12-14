@@ -21,7 +21,8 @@ from .access import api_permissions, capabilities, can_edit_workbook, visible_pl
 from .authorization import can_export_workbook, workbook_plans
 from .models import Motor, PdfMarker, PdfPlan, WorkbookDocument, SavedMotor
 from .views import validate_excel
-from .workbook_service import document_sheets, edited_document, positive_integer, read_cells
+from .workbook_service import (document_sheets, edited_document, inspect_sheet_for_viewer,
+                               positive_integer, read_cells, sheet_names_and_states)
 
 
 def error_response(error, status=400):
@@ -44,9 +45,11 @@ def json_body(request):
     return data
 
 
-def workbook_data(document, *, sheets=True, user=None, sheet_name=None, context=None):
+def workbook_data(document, *, sheets=True, user=None, sheet_name=None, context=None,
+                  preferred_sheet=None, include_initial_tile=False):
     if document.plan_mode == 'source':
         context = 'button-source'
+        preferred_sheet = preferred_sheet or sheet_name
         sheet_name = None
     plans = workbook_plans(document) if user is not None else []
     snapshot = bool(user is not None and SavedMotor.objects.filter(workbook_id=document.pk).exists())
@@ -63,48 +66,119 @@ def workbook_data(document, *, sheets=True, user=None, sheet_name=None, context=
         'is_motor': bool(document.is_motor or (document.plan_mode and sheet_name and context != 'listing')),
         'is_piece': bool(context != 'listing' and (document.is_motor or document.plan_mode == 'source' or sheet_name)),
     }
+    raw = None
+    bundle = None
+    focused_name = None
     if sheets:
-        result['sheets'] = document_sheets(document.content)
+        raw = bytes(document.content)
+        entries = sheet_names_and_states(raw)
         if document.plan_mode and context == 'listing':
             names = set(document.plan_sheets.filter(is_listing=True).values_list('name', flat=True))
-            result['sheets'] = [sheet for sheet in result['sheets'] if sheet['name'] in names]
+            allowed_entries = [(name, state) for name, state in entries if name in names]
         elif document.plan_mode and sheet_name:
-            result['sheets'] = [sheet for sheet in result['sheets'] if sheet['name'] == sheet_name]
+            allowed_entries = [(name, state) for name, state in entries if name == sheet_name]
+        else:
+            allowed_entries = entries
+        by_name = {name: (name, state) for name, state in allowed_entries}
+        if preferred_sheet and preferred_sheet in by_name:
+            focused_name, focused_state = by_name[preferred_sheet]
+        elif sheet_name and sheet_name in by_name:
+            focused_name, focused_state = by_name[sheet_name]
+        else:
+            visible = next(((name, state) for name, state in allowed_entries if state not in ('hidden', 'veryHidden')), None)
+            focused_name, focused_state = visible or (allowed_entries[0] if allowed_entries else (None, None))
+        is_plan_motor = bool(user is not None and document.plan_mode and sheet_name and context != 'listing')
+        is_standalone_motor = bool(user is not None and not document.plan_mode and document.is_motor and len(entries) == 1)
+        need_motor_inspect = bool(focused_name and (is_plan_motor or is_standalone_motor))
+        if focused_name:
+            bundle = inspect_sheet_for_viewer(
+                raw, focused_name, original_state=focused_state,
+                include_initial_tile=include_initial_tile, inspect_motor_data=need_motor_inspect,
+            )
+            result['sheets'] = [
+                bundle['sheet'] if name == focused_name else {
+                    'name': name, 'rows': 1, 'columns': 1, 'layout_pending': True,
+                    **({'state': state} if state != 'visible' else {}),
+                }
+                for name, state in allowed_entries
+            ]
+            if include_initial_tile and bundle.get('initial_tile') is not None:
+                result['initial_tile'] = bundle['initial_tile']
+        else:
+            result['sheets'] = []
     if sheet_name:
         result['preferred_sheet'] = sheet_name
         result['metadata_url'] += '?' + urlencode({'sheet': sheet_name, 'context': context or 'motor'})
+    elif preferred_sheet:
+        result['preferred_sheet'] = preferred_sheet
+        params = {'preferred_sheet': preferred_sheet}
+        if context:
+            params['context'] = context
+        result['metadata_url'] += '?' + urlencode(params)
     result['plan_mode'] = document.plan_mode
     if context:
         result['context'] = context
     if user is not None:
         from .xlsx_package import read_sheet_origins
-        origins = read_sheet_origins(document.content)
+        content_bytes = raw if raw is not None else document.content
+        origins = read_sheet_origins(content_bytes)
         if origins:
             records = {str(record.uuid):record for record in SavedMotor.objects.filter(uuid__in=origins.values())}
             result['piece_registrations'] = {name:{'registered':True, 'is_motor':True, 'name':records[str(identifier)].name}
                 for name, identifier in origins.items() if str(identifier) in records}
         from .motor_service import registration_data
-        if document.plan_mode and sheet_name and context != 'listing':
-            from .plan_workbook import selected_motor_document, known_sheet
-            result['motor_registration'] = registration_data(selected_motor_document(document, sheet_name), inspect=True)
-            if not result['motor_registration'].get('registered') and result['motor_registration'].get('has_data'):
-                record = known_sheet(document.content, sheet_name)
-                if record:
-                    result['motor_registration'].update(registered=True, saved_motor_id=record.pk, name=record.name, can_register=False)
-        else:
-            result['motor_registration'] = registration_data(document, inspect=True)
+        try:
+            if document.plan_mode and sheet_name and context != 'listing':
+                row = document.plan_sheets.filter(name=sheet_name).first()
+                if row and row.is_listing:
+                    result['motor_registration'] = {'is_motor': False, 'can_register': False}
+                elif bundle is not None and bundle.get('motor_fingerprint') is not None and focused_name == sheet_name:
+                    fingerprint = bundle['motor_fingerprint']
+                    filled = bool(bundle['motor_filled'])
+                    data_fp = bundle['data_fingerprint']
+                    saved = SavedMotor.objects.filter(uuid=row.origin_uuid).first() if (row and row.origin_uuid) else None
+                    if saved is None:
+                        saved = SavedMotor.objects.filter(fingerprint=fingerprint).first()
+                    if saved is None and filled and data_fp:
+                        saved = SavedMotor.objects.filter(data_fingerprint=data_fp).first()
+                    result['motor_registration'] = {
+                        'is_motor': True, 'registered': bool(saved),
+                        'saved_motor_id': saved.pk if saved else None,
+                        'name': saved.name if saved else None, 'has_data': filled,
+                        'can_register': bool(not saved and filled),
+                    }
+                else:
+                    from .plan_workbook import selected_motor_document, known_sheet
+                    result['motor_registration'] = registration_data(selected_motor_document(document, sheet_name), inspect=True)
+                    if not result['motor_registration'].get('registered') and result['motor_registration'].get('has_data'):
+                        record = known_sheet(content_bytes, sheet_name)
+                        if record:
+                            result['motor_registration'].update(registered=True, saved_motor_id=record.pk, name=record.name, can_register=False)
+            elif not document.plan_mode and document.is_motor and bundle is not None and bundle.get('motor_fingerprint') is not None:
+                result['motor_registration'] = registration_data(
+                    document, inspect=True, fingerprint=bundle['motor_fingerprint'], filled=bundle['motor_filled'],
+                )
+            else:
+                result['motor_registration'] = registration_data(document, inspect=True)
+        except ValidationError:
+            result['motor_registration'] = {'is_motor': False, 'can_register': False}
     return result
 
 
-def marker_data(marker):
+def marker_data(marker, *, plan_workbook=None, plan_sheet_names=None):
     from .maintenance import schedule_data
-    from .plan_workbook import source_workbook_data
+    from .plan_workbook import resolve_button_workbook, source_workbook_data
 
     assign_url = reverse('assign_marker_workbook', args=[marker.pk])
-    if marker.source_workbook_id:
+    document, sheet_name, is_source = resolve_button_workbook(
+        marker, plan_workbook=plan_workbook, plan_sheet_names=plan_sheet_names,
+    )
+    if is_source:
         workbook = source_workbook_data(marker, assign_url)
+    elif document is not None:
+        workbook = workbook_data(document, sheets=False, sheet_name=sheet_name)
     else:
-        workbook = workbook_data(marker.workbook, sheets=False, sheet_name=marker.sheet_name) if marker.workbook_id and (marker.sheet_name or not marker.workbook.plan_mode) else None
+        workbook = None
     return {
         'id': marker.pk, 'page': marker.page, 'x': marker.x, 'y': marker.y, 'label': marker.label,
         'sector_id': marker.sector_id,
@@ -115,7 +189,7 @@ def marker_data(marker):
         'has_unscheduled_maintenance_result': marker.has_unscheduled_maintenance_result,
         'details_url': reverse('button_details', args=['pdf', marker.pk]),
         '_plan_button': True,
-        'sheet_name': marker.sheet_name,
+        'sheet_name': marker.sheet_name if is_source else (sheet_name or marker.sheet_name),
         'category_id': marker.category_id,
         'category_name': marker.category.name if marker.category_id else '',
         'has_area': bool(marker.has_area),
@@ -147,7 +221,14 @@ def pdf_data(plan, *, detail=True):
     from .project_views import project_plan_data
     result.update(project_plan_data('pdf', plan, document, detail=detail))
     if detail:
-        result['markers'] = [marker_data(marker) for marker in plan.markers.select_related('workbook', 'category', 'source_workbook').defer('workbook__content', 'source_workbook__content')]
+        plan_sheet_names = (
+            {row['name'] for row in result.get('sheet_options', []) if not row.get('is_listing')}
+            if document is not None and not result.get('workbook_error') else None
+        )
+        result['markers'] = [
+            marker_data(marker, plan_workbook=document, plan_sheet_names=plan_sheet_names)
+            for marker in plan.markers.select_related('workbook', 'category', 'source_workbook').defer('workbook__content', 'source_workbook__content')
+        ]
     return result
 
 
@@ -362,7 +443,8 @@ def list_workbooks(request):
 
 def uploaded_document(upload, user):
     validate_excel(upload)
-    content = upload.read()
+    from .workbook_service import sanitize_col_level
+    content = sanitize_col_level(upload.read())
     return WorkbookDocument.objects.create(name=upload.name, content=content, updated_by=user)
 
 
@@ -373,10 +455,12 @@ def upload_workbook(request):
     if not upload:
         return error_response('Seleccione un archivo .xlsx.')
     try:
-        document = uploaded_document(upload, request.user)
+        with transaction.atomic():
+            document = uploaded_document(upload, request.user)
+            payload = workbook_data(document)
     except ValidationError as exc:
         return error_response(exc)
-    return JsonResponse({'workbook': workbook_data(document)}, status=201)
+    return JsonResponse({'workbook': payload}, status=201)
 
 
 @require_POST
@@ -443,7 +527,28 @@ def assign_marker_workbook(request, marker_id):
 def workbook_metadata(request, workbook_id):
     document = get_object_or_404(WorkbookDocument, pk=workbook_id)
     try:
-        return JsonResponse(workbook_data(document, user=request.user, sheet_name=request.GET.get('sheet'), context=request.GET.get('context')))
+        layout_sheet = request.GET.get('layout_sheet')
+        if layout_sheet:
+            context = request.GET.get('context')
+            requested_sheet = request.GET.get('sheet')
+            if document.plan_mode and document.plan_mode != 'source':
+                if context == 'listing' and not document.plan_sheets.filter(name=layout_sheet, is_listing=True).exists():
+                    raise ValidationError('La hoja solicitada no existe.')
+                if requested_sheet and requested_sheet != layout_sheet:
+                    raise ValidationError('La hoja solicitada no existe.')
+            raw = bytes(document.content)
+            state = dict(sheet_names_and_states(raw)).get(layout_sheet, 'visible')
+            bundle = inspect_sheet_for_viewer(raw, layout_sheet, original_state=state, include_initial_tile=True)
+            return JsonResponse({
+                'sheet': bundle['sheet'],
+                'initial_tile': bundle['initial_tile'],
+                'revision': document.revision,
+            })
+        return JsonResponse(workbook_data(
+            document, user=request.user, sheet_name=request.GET.get('sheet'),
+            context=request.GET.get('context'), preferred_sheet=request.GET.get('preferred_sheet'),
+            include_initial_tile=True,
+        ))
     except OSError:
         return unavailable_workbook()
     except ValidationError as exc:
@@ -491,7 +596,7 @@ def workbook_save(request, workbook_id):
                     or not all(isinstance(edit, dict) and 'previous' in edit for edit in edits)):
                 return error_response('Otro usuario modificó este Excel. Recargue el libro antes de guardar.', status=409)
             revision = document.revision
-        content, sheets = edited_document(document.content, edits, operations, compare_previous=rebase)
+        content, _ = edited_document(document.content, edits, operations, compare_previous=rebase, include_sheets=False)
         from .plan_workbook import MAX_WORKBOOK_BYTES
         limit = MAX_WORKBOOK_BYTES if document.plan_mode else settings.PLAN_UPLOAD_MAX_BYTES
         if len(content) > limit:
@@ -514,7 +619,11 @@ def workbook_save(request, workbook_id):
             on_workbook_saved(WorkbookDocument, document, created=False)
         except Exception:
             pass
-        result = workbook_data(document, user=request.user, sheet_name=data.get('sheet'), context=data.get('context'))
+        result = workbook_data(
+            document, user=request.user, sheet_name=data.get('sheet'),
+            context=data.get('context'), preferred_sheet=data.get('sheet'),
+            include_initial_tile=True,
+        )
         return JsonResponse(result)
     except OSError:
         return unavailable_workbook()

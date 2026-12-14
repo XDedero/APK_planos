@@ -27,9 +27,12 @@ def _sheet_hashes(content, rows):
     parts = package(normalized)
     with ZipFile(BytesIO(normalized)) as archive:
         paths = _sheet_paths(archive)
-    styles = ET.fromstring(parts['xl/styles.xml'])
-    format_nodes = styles.find('{' + S + '}numFmts')
-    formats = {item.get('numFmtId'): item for item in (format_nodes if format_nodes is not None else [])}
+    styles = None
+    formats = None
+    styles_bytes = parts.get('xl/styles.xml', b'')
+    theme_bytes = parts.get('xl/theme/theme1.xml', b'')
+    strings_bytes = parts.get('xl/sharedStrings.xml', b'')
+    strings = None
 
     def serialized(node):
         return ET.canonicalize(ET.tostring(node, encoding='unicode')).encode()
@@ -51,27 +54,53 @@ def _sheet_hashes(content, rows):
                         value += graph(target, seen)
         return value
 
+    def safe_int(raw):
+        try:
+            return int(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            return None
+
     result = {}
     for row in rows:
         path = paths[aliases[row.name]]
+        if styles is None:
+            styles = ET.fromstring(styles_bytes) if styles_bytes else ET.Element('{' + S + '}styleSheet')
+            format_nodes = styles.find('{' + S + '}numFmts')
+            formats = {item.get('numFmtId'): item for item in (format_nodes if format_nodes is not None else [])}
         root = ET.fromstring(parts[path])
-        value = graph(path, set()) + parts.get('xl/theme/theme1.xml', b'')
-        indices = {int(node.get('s', node.get('style', '0'))) for node in root.iter() if node.tag.split('}')[-1] in ('c', 'row', 'col')}
+        value = graph(path, set()) + theme_bytes
+        cell_xfs = styles.find('{' + S + '}cellXfs')
+        indices = set()
+        for node in root.iter():
+            if node.tag.split('}')[-1] in ('c', 'row', 'col'):
+                idx = safe_int(node.get('s', node.get('style', '0')))
+                if idx is not None and idx >= 0:
+                    indices.add(idx)
         for index in sorted(indices):
-            xf = styles.find('{' + S + '}cellXfs')[index]
+            if cell_xfs is None or index >= len(cell_xfs):
+                continue
+            xf = cell_xfs[index]
             value += serialized(xf)
             for attr, group in [('fontId', 'fonts'), ('fillId', 'fills'), ('borderId', 'borders'), ('xfId', 'cellStyleXfs')]:
-                if xf.get(attr) is not None:
-                    value += serialized(styles.find('{' + S + '}' + group)[int(xf.get(attr))])
+                gid = safe_int(xf.get(attr))
+                group_el = styles.find('{' + S + '}' + group)
+                if gid is not None and group_el is not None and 0 <= gid < len(group_el):
+                    value += serialized(group_el[gid])
             if xf.get('numFmtId') in formats:
                 value += serialized(formats[xf.get('numFmtId')])
+        dxfs = styles.find('{' + S + '}dxfs')
         for node in root.iter():
-            if node.get('dxfId') is not None:
-                value += serialized(styles.find('{' + S + '}dxfs')[int(node.get('dxfId'))])
-        if 'xl/sharedStrings.xml' in parts:
-            strings = ET.fromstring(parts['xl/sharedStrings.xml'])
+            dxf_id = safe_int(node.get('dxfId'))
+            if dxf_id is not None and dxfs is not None and 0 <= dxf_id < len(dxfs):
+                value += serialized(dxfs[dxf_id])
+        if strings_bytes:
+            if strings is None:
+                strings = ET.fromstring(strings_bytes)
             for cell in root.findall('.//{' + S + '}c[@t="s"]'):
-                value += serialized(strings[int(cell.find('{' + S + '}v').text)])
+                v_node = cell.find('{' + S + '}v')
+                s_idx = safe_int(v_node.text if v_node is not None else None)
+                if s_idx is not None and 0 <= s_idx < len(strings):
+                    value += serialized(strings[s_idx])
         result[str(row.pk)] = _digest(value)
     return result
 

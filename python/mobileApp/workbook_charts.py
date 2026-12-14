@@ -10,7 +10,7 @@ import math
 import posixpath
 import re
 from xml.etree import ElementTree as ET
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 from openpyxl.utils.cell import range_to_tuple
 
@@ -25,17 +25,45 @@ SVG = 'http://www.w3.org/2000/svg'
 PALETTE = ['#000080', '#FF00FF', '#FFFF00', '#00FFFF', '#800080', '#800000']
 
 
-def relationships(archive, part):
+def _resolve_member(archive, by_lower, part, target):
+    normalized = (target or '').replace('\\', '/')
+    if not normalized:
+        return None
+    resolved = normalized.lstrip('/') if normalized.startswith('/') else posixpath.normpath(posixpath.join(posixpath.dirname(part), normalized))
+    return by_lower.get(resolved.lower())
+
+
+def relationships(archive, part, by_lower=None):
+    by_lower = by_lower or {name.lower(): name for name in archive.namelist()}
     path = posixpath.join(posixpath.dirname(part), '_rels', posixpath.basename(part) + '.rels')
-    if path not in archive.namelist():
+    member = by_lower.get(path.lower())
+    if not member:
         return {}
     result = {}
-    for relation in ET.fromstring(archive.read(path)):
+    try:
+        relations = ET.fromstring(archive.read(member))
+    except ET.ParseError:
+        return {}
+    for relation in relations:
         if relation.get('TargetMode') == 'External':
             continue
-        target = relation.get('Target', '')
-        result[relation.get('Id')] = target.lstrip('/') if target.startswith('/') else posixpath.normpath(posixpath.join(posixpath.dirname(part), target))
+        target_member = _resolve_member(archive, by_lower, part, relation.get('Target', ''))
+        if target_member and relation.get('Id'):
+            result[relation.get('Id')] = target_member
     return result
+
+
+def _float_attr(raw, default=0.0):
+    if raw is None:
+        return default
+    text = str(raw).strip()
+    if text.endswith('%'):
+        text = text[:-1].strip()
+    try:
+        value = float(text)
+        return value if math.isfinite(value) else default
+    except (ValueError, TypeError):
+        return default
 
 
 def number(element, path, default=0, attribute='val'):
@@ -67,8 +95,12 @@ def axis_offset(layout, axis, index):
     # anchors without iterating a million rows.
     total = default * index
     for key, size in sizes.items():
-        if 1 <= int(key) <= index:
-            total += (0 if int(key) in hidden else size) - default
+        try:
+            col_or_row = int(key)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= col_or_row <= index:
+            total += (0 if col_or_row in hidden else size) - default
     for key in hidden:
         if 1 <= key <= index and str(key) not in sizes:
             total -= default
@@ -81,7 +113,7 @@ def anchor_rect(anchor, layout):
         position = anchor.find('xdr:pos', NS)
         if position is None:
             return None
-        x, y = float(position.get('x', 0)) / 9525, float(position.get('y', 0)) / 9525
+        x, y = _float_attr(position.get('x'), 0) / 9525, _float_attr(position.get('y'), 0) / 9525
     else:
         x = axis_offset(layout, 'col', int(number(start, 'xdr:col', attribute=None))) + number(start, 'xdr:colOff', attribute=None) / 9525
         y = axis_offset(layout, 'row', int(number(start, 'xdr:row', attribute=None))) + number(start, 'xdr:rowOff', attribute=None) / 9525
@@ -91,7 +123,7 @@ def anchor_rect(anchor, layout):
         width = axis_offset(layout, 'col', int(number(end, 'xdr:col', attribute=None))) + number(end, 'xdr:colOff', attribute=None) / 9525 - x
         height = axis_offset(layout, 'row', int(number(end, 'xdr:row', attribute=None))) + number(end, 'xdr:rowOff', attribute=None) / 9525 - y
     elif extent is not None:
-        width, height = float(extent.get('cx', 0)) / 9525, float(extent.get('cy', 0)) / 9525
+        width, height = _float_attr(extent.get('cx'), 0) / 9525, _float_attr(extent.get('cy'), 0) / 9525
     else:
         return None
     if not all(math.isfinite(v) and 0 <= v <= 1e9 for v in (x, y, width, height)) or width == 0 or height == 0:
@@ -111,7 +143,10 @@ def reference_values(source, workbook, *, numeric=False):
     values = [None] * count
     if cache is not None:
         for point in cache.findall('c:pt', NS):
-            index = int(point.get('idx', '-1'))
+            try:
+                index = int(point.get('idx', '-1'))
+            except (TypeError, ValueError):
+                continue
             if 0 <= index < count:
                 values[index] = point.findtext('c:v', default='', namespaces=NS)
     formula = source.findtext('.//c:f', default='', namespaces=NS)
@@ -155,7 +190,7 @@ def paint(root, shape, identifier, default='#FFFFFF'):
     defs = svg_node(root, 'defs')
     fill = svg_node(defs, 'linearGradient', id=identifier, x1='0%', y1='0%', x2='0%', y2='100%')
     for stop in gradient.findall('a:gsLst/a:gs', NS):
-        svg_node(fill, 'stop', offset=f'{float(stop.get("pos", 0)) / 1000:g}%', stop_color=color(stop, default))
+        svg_node(fill, 'stop', offset=f'{_float_attr(stop.get("pos"), 0) / 1000:g}%', stop_color=color(stop, default))
     return f'url(#{identifier})'
 
 
@@ -163,14 +198,17 @@ def line_style(shape, default='#000000', width=.5):
     line = shape.find('a:ln', NS) if shape is not None else None
     if line is None:
         return {'stroke': default, 'stroke_width': width}
-    return {'stroke': 'none' if line.find('a:noFill', NS) is not None else color(line, default), 'stroke_width': float(line.get('w', width * 9525)) / 9525}
+    return {'stroke': 'none' if line.find('a:noFill', NS) is not None else color(line, default), 'stroke_width': _float_attr(line.get('w'), width * 9525) / 9525}
 
 
 def manual_rect(element, width, height, fallback):
     manual = element.find('c:layout/c:manualLayout', NS) if element is not None else None
-    if manual is None:
+    if manual is None or width <= 0 or height <= 0:
         return fallback
-    return tuple(number(manual, 'c:' + key, default) * extent for key, default, extent in zip(('x', 'y', 'w', 'h'), (fallback[0]/width, fallback[1]/height, fallback[2]/width, fallback[3]/height), (width, height, width, height)))
+    rect = tuple(number(manual, 'c:' + key, default) * extent for key, default, extent in zip(('x', 'y', 'w', 'h'), (fallback[0]/width, fallback[1]/height, fallback[2]/width, fallback[3]/height), (width, height, width, height)))
+    if not all(math.isfinite(val) for val in rect) or rect[2] <= 0 or rect[3] <= 0:
+        return fallback
+    return rect
 
 
 def axis_limits(axis, values):
@@ -265,9 +303,15 @@ def _render_pie_chart(chart_root, plot, chart, workbook, width, height, doughnut
     series, categories = _extract_series(chart, workbook)
     if not series:
         return None
-    values = [max(0.0, float(v)) if v is not None else 0.0 for v in series[0]['values']]
+    values = []
+    for v in series[0]['values']:
+        if v is None:
+            values.append(0.0)
+            continue
+        fv = float(v)
+        values.append(max(0.0, fv) if math.isfinite(fv) else 0.0)
     total = sum(values)
-    if total <= 0:
+    if not math.isfinite(total) or total <= 0:
         return None
     cx, cy = width * .42, height * .53
     radius = max(10.0, min(width * .32, height * .36))
@@ -507,29 +551,49 @@ def render_line_chart(chart_root, workbook, width, height):
 
 
 def add_chart_layouts(content, workbook, sheets):
-    with ZipFile(BytesIO(bytes(content))) as archive:
-        parts = relationships(archive, 'xl/workbook.xml')
-        metadata = {sheet['name']: sheet['layout'] for sheet in sheets}
-        workbook_xml = ET.fromstring(archive.read('xl/workbook.xml'))
-        for sheet in workbook_xml.findall('s:sheets/s:sheet', NS):
-            layout = metadata.get(sheet.get('name'))
-            part = parts.get(sheet.get('{' + NS['r'] + '}id'))
-            if layout is None or not part:
-                continue
-            targets = relationships(archive, part)
-            for drawing in ET.fromstring(archive.read(part)).findall('s:drawing', NS):
-                path = targets.get(drawing.get('{' + NS['r'] + '}id'))
-                if not path:
+    try:
+        with ZipFile(BytesIO(bytes(content))) as archive:
+            by_lower = {name.lower(): name for name in archive.namelist()}
+            wb_member = by_lower.get('xl/workbook.xml')
+            if not wb_member:
+                return
+            parts = relationships(archive, wb_member, by_lower)
+            metadata = {sheet['name']: sheet['layout'] for sheet in sheets}
+            workbook_xml = ET.fromstring(archive.read(wb_member))
+            for sheet in workbook_xml.findall('s:sheets/s:sheet', NS):
+                layout = metadata.get(sheet.get('name'))
+                part = parts.get(sheet.get('{' + NS['r'] + '}id'))
+                if layout is None or not part or part not in archive.namelist():
                     continue
-                charts = relationships(archive, path)
-                for anchor in ET.fromstring(archive.read(path)):
-                    reference = anchor.find('.//c:chart', NS)
-                    if reference is None:
+                try:
+                    targets = relationships(archive, part, by_lower)
+                    drawings = ET.fromstring(archive.read(part)).findall('s:drawing', NS)
+                except (KeyError, ET.ParseError):
+                    continue
+                for drawing in drawings:
+                    path = targets.get(drawing.get('{' + NS['r'] + '}id'))
+                    if not path:
                         continue
-                    chart_part = charts.get(reference.get('{' + NS['r'] + '}id'))
-                    rect = anchor_rect(anchor, layout)
-                    if not chart_part or not rect:
+                    try:
+                        charts = relationships(archive, path, by_lower)
+                        anchors = ET.fromstring(archive.read(path))
+                    except (KeyError, ET.ParseError):
                         continue
-                    rendered = render_chart(ET.fromstring(archive.read(chart_part)), workbook, rect['width'], rect['height'])
-                    if rendered:
-                        layout['charts'].append({**rect, 'src': 'data:image/svg+xml;base64,' + base64.b64encode(rendered).decode('ascii'), 'description': 'Gráfico de mediciones del Excel original'})
+                    for anchor in anchors:
+                        reference = anchor.find('.//c:chart', NS)
+                        if reference is None:
+                            continue
+                        chart_part = charts.get(reference.get('{' + NS['r'] + '}id'))
+                        if not chart_part:
+                            continue
+                        try:
+                            rect = anchor_rect(anchor, layout)
+                            if not rect:
+                                continue
+                            rendered = render_chart(ET.fromstring(archive.read(chart_part)), workbook, rect['width'], rect['height'])
+                            if rendered:
+                                layout['charts'].append({**rect, 'src': 'data:image/svg+xml;base64,' + base64.b64encode(rendered).decode('ascii'), 'description': 'Gráfico de mediciones del Excel original'})
+                        except (KeyError, ValueError, TypeError, ZeroDivisionError, ET.ParseError):
+                            continue
+    except (BadZipFile, KeyError, ValueError, TypeError, ET.ParseError):
+        return

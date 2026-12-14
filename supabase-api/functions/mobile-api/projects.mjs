@@ -97,11 +97,20 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
     return result;
   }
 
+  function mirrorHashExpr(schema) {
+    return `COALESCE((SELECT md5(COALESCE(p.name, '') || '|' || COALESCE(to_jsonb(p)->'display_settings', '{}'::jsonb)::text || '|' || COALESCE((SELECT json_agg(json_build_object('page', m.page, 'x', m.x, 'y', m.y, 'label', m.label, 'sheet', m.sheet_name, 'color', m.button_color, 'cat', m.category_id, 'area', m.has_area, 'rx', m.area_radius_x, 'ry', m.area_radius_y, 'shape', m.area_shape, 'scale', m.button_scale, 'desc', m.show_description, 'sector', to_jsonb(m)->>'sector_id') ORDER BY m.id)::text FROM ${table(schema, 'pdf_markers')} m WHERE m.plan_id = p.id), '[]'))), '')`;
+  }
+
+  function tenantHashExpr(tenantSchema) {
+    return `COALESCE((SELECT md5(COALESCE(p.name, '') || '|' || COALESCE(to_jsonb(p)->'sectors', '[]'::jsonb)::text || '|' || COALESCE(to_jsonb(p)->'display_settings', '{}'::jsonb)::text || '|' || COALESCE((SELECT json_agg(json_build_object('page', m.page, 'x', m.x, 'y', m.y, 'label', m.label, 'sheet', m.sheet_name, 'color', m.button_color, 'cat', m.category_id, 'area', m.has_area, 'rx', m.area_radius_x, 'ry', m.area_radius_y, 'shape', m.area_shape, 'scale', m.button_scale, 'desc', m.show_description, 'descs', m.descriptions, 'sector', to_jsonb(m)->>'sector_id', 'lm', m.last_maintenance, 'mi', m.maintenance_interval, 'mu', m.maintenance_unit) ORDER BY m.id)::text FROM ${table(tenantSchema, 'mobileApp_pdfmarker')} m WHERE m.plan_id = p.id), '[]'))), '')`;
+  }
+
   async function project(user, id, { versionOnly = false } = {}) {
     const schema = mirror(user);
     const tenantSchema = tenant(user);
     const [row] = await q(
-      `SELECT p.drive_file_id, p.association_key, p.name, p.imported_at, p.size_bytes, w.drive_file_id AS excel_id, w.name AS excel_name, w.updated_at AS excel_date
+      `SELECT p.drive_file_id, p.association_key, p.name, p.imported_at, p.size_bytes, w.drive_file_id AS excel_id, w.name AS excel_name, w.updated_at AS excel_date,
+              ${mirrorHashExpr(schema)} AS mirror_meta_hash
        FROM ${table(schema, 'pdf_plans')} p
        LEFT JOIN ${table(schema, 'workbook_documents')} w ON w.id=COALESCE(p.workbook_id, p.listing_id)
        WHERE p.drive_file_id=$1 OR p.association_key=$1
@@ -113,7 +122,8 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
     const repairs = getRepairs();
     const [localRows, mobileRows, source, workbook, state] = await Promise.all([
       q(
-        `SELECT p.owner_username, u.username, (to_jsonb(p)->>'auto_save') AS auto_save
+        `SELECT p.owner_username, u.username, (to_jsonb(p)->>'auto_save') AS auto_save,
+                ${tenantHashExpr(tenantSchema)} AS tenant_meta_hash
          FROM ${table(tenantSchema, 'mobileApp_pdfplan')} p
          LEFT JOIN ${table(tenantSchema, 'auth_user')} u ON u.id=p.imported_by_id
          WHERE (p.cloud_origin=$1 OR p.cloud_key=$2) AND p.draft_of_id IS NULL LIMIT 1`,
@@ -155,11 +165,13 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
       edit_sector_id: grant.sector_id,
       size: Number(row.size_bytes),
     };
+    const metadataRevision = localRows[0]?.tenant_meta_hash || row.mirror_meta_hash || '';
     return {
       ...baseRow,
       ...state,
       legacy_revision: baseRow.revision,
       revision: await publications.pairRevision(baseRow.projectKey, source, workbook),
+      metadata_revision: metadataRevision,
       sourceMetadata: source,
       workbookMetadata: workbook,
     };
@@ -189,7 +201,8 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
     const schema = mirror(user);
     const tenantSchema = tenant(user);
     const [row] = await q(
-      `SELECT p.drive_file_id, p.association_key, p.name, p.imported_at, p.size_bytes, w.drive_file_id AS excel_id, w.name AS excel_name, w.updated_at AS excel_date
+      `SELECT p.drive_file_id, p.association_key, p.name, p.imported_at, p.size_bytes, w.drive_file_id AS excel_id, w.name AS excel_name, w.updated_at AS excel_date,
+              ${mirrorHashExpr(schema)} AS mirror_meta_hash
        FROM ${table(schema, 'pdf_plans')} p
        LEFT JOIN ${table(schema, 'workbook_documents')} w ON w.id=COALESCE(p.workbook_id, p.listing_id)
        WHERE p.drive_file_id=$1 OR p.association_key=$1
@@ -199,7 +212,8 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
     requireValue(row && row.excel_id, 'El proyecto no existe o no pertenece a esta empresa.', 404);
     const [localRows, mobileRows] = await Promise.all([
       q(
-        `SELECT p.id AS plan_id, p.owner_username, u.username, (to_jsonb(p)->>'auto_save') AS auto_save
+        `SELECT p.id AS plan_id, p.owner_username, u.username, (to_jsonb(p)->>'auto_save') AS auto_save,
+                ${tenantHashExpr(tenantSchema)} AS tenant_meta_hash
          FROM ${table(tenantSchema, 'mobileApp_pdfplan')} p
          LEFT JOIN ${table(tenantSchema, 'auth_user')} u ON u.id=p.imported_by_id
          WHERE (p.cloud_origin=$1 OR p.cloud_key=$2) AND p.draft_of_id IS NULL LIMIT 1`,
@@ -214,11 +228,12 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
     const rawAutoSave = localRows[0]?.auto_save ?? mobileRows[0]?.auto_save ?? null;
     const autoSave = rawAutoSave === 'true' || rawAutoSave === true;
     const appRevision = mobileRows[0]?.app_revision || String(row.excel_date || row.imported_at || '');
-    return { schema, tenantSchema, row, owner, autoSave, appRevision, planId: localRows[0]?.plan_id ?? null };
+    const metadataRevision = localRows[0]?.tenant_meta_hash || row.mirror_meta_hash || '';
+    return { schema, tenantSchema, row, owner, autoSave, appRevision, planId: localRows[0]?.plan_id ?? null, metadataRevision };
   }
 
   async function liveState(user, id) {
-    const { tenantSchema, row, owner, autoSave, appRevision, planId } = await resolveBaseProject(user, id);
+    const { tenantSchema, row, owner, autoSave, appRevision, planId, metadataRevision } = await resolveBaseProject(user, id);
     const grant = await editGrantFor(user, row.association_key, owner);
     let liveRevision = '';
     let archivedRevision = '';
@@ -237,7 +252,8 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
         archivedRevision = liveRow?.archived_revision || '';
       }
     }
-    const contentRevision = `${row.drive_file_id}:${row.excel_id}:${appRevision}:${row.excel_date || ''}:${archivedRevision}`;
+    const baseContentRev = `${row.drive_file_id}:${row.excel_id}:${appRevision}:${row.excel_date || ''}:${archivedRevision}`;
+    const contentRevision = metadataRevision ? `${baseContentRev}:${metadataRevision}` : baseContentRev;
     const combinedRevision = `${autoSave ? 1 : 0}:${liveRevision || appRevision}:${contentRevision}`;
     return {
       id: row.drive_file_id,
@@ -246,6 +262,7 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
       auto_save: autoSave,
       revision: combinedRevision,
       content_revision: contentRevision,
+      metadata_revision: metadataRevision,
       source: row.drive_file_id,
       workbook: row.excel_id,
       date: row.excel_date || row.imported_at,
@@ -299,8 +316,8 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
         if (liveTable.length) {
           const livePlanTable = table(tenantSchema, 'mobileApp_liveplanstate');
           await tx.unsafe(
-            `INSERT INTO ${livePlanTable}(pdf_plan_id, cad_plan_id, revision, archived_revision, editor_id)
-             VALUES($1, NULL, 1, 1, $2)
+            `INSERT INTO ${livePlanTable}(pdf_plan_id, revision, archived_revision, editor_id)
+             VALUES($1, 1, 1, $2)
              ON CONFLICT (pdf_plan_id) DO UPDATE
              SET revision = ${livePlanTable}.revision + 1,
                  archived_revision = ${livePlanTable}.revision + 1,

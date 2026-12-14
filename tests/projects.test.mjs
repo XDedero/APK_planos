@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
 import { createProjects } from '../supabase-api/functions/mobile-api/projects.mjs';
+
+globalThis.crypto ??= webcrypto;
 
 function makeHarness() {
   const queries = [];
@@ -218,6 +221,7 @@ test('projects(), liveState(), and setAutoSave() handle auto_save and mobileApp_
     }
     if (s.includes('INSERT INTO "tenant_a"."mobileApp_liveplanstate"')) {
       assert.ok(s.includes('pdf_plan_id'));
+      assert.equal(s.includes('cad_plan_id'), false);
       assert.equal(s.includes('cloud_key'), false);
       const next = String(Number(liveStateRow.revision) + 1);
       liveStateRow.revision = next;
@@ -266,4 +270,52 @@ test('projects(), liveState(), and setAutoSave() handle auto_save and mobileApp_
 
   const listed = await api.projects(owner);
   assert.equal(listed[0].auto_save, true);
+});
+
+test('project() and liveState() propagate metadata_revision without exceeding query budget', async () => {
+  const row = {
+    drive_file_id: 'drive_pdf_meta',
+    association_key: `project_${'m'.padStart(32, '0')}`,
+    name: 'Plano Meta.pdf',
+    imported_at: '2026-12-10T10:00:00Z',
+    excel_id: 'drive_xls_meta',
+    excel_name: 'Plano Meta.xlsx',
+    excel_date: '2026-12-10T11:00:00Z',
+    size_bytes: 777,
+    mirror_meta_hash: 'mirrorhash123',
+  };
+  let tenantHash = 'tenanthash_v1';
+  const queries = [];
+  const execSql = async (sql) => {
+    queries.push(sql);
+    const s = sql.replace(/\s+/g, ' ').trim();
+    if (s.includes('FROM "public"."pdf_plans" p')) return [row];
+    if (s.includes('FROM "tenant_a"."mobileApp_pdfplan"')) {
+      return [{ id: 88, plan_id: 88, owner_username: 'owner_1', username: 'owner_1', auto_save: 'true', tenant_meta_hash: tenantHash }];
+    }
+    if (s.includes('FROM app_mobile.projects')) return [{ company_id: 'comp-1', project_key: row.association_key, owner_username: 'owner_1', app_revision: 'rev-1', auto_save: 'true' }];
+    if (s.includes('FROM "tenant_a"."auth_user"')) return [{ username: 'owner_1', first_name: 'Owner', last_name: 'Meta' }];
+    if (s.includes('information_schema.tables')) return [];
+    return [];
+  };
+  const api = createProjects({
+    q: execSql,
+    table: (s, t) => `"${s}"."${t}"`,
+    tenant: () => 'tenant_a',
+    mirror: () => 'public',
+    requireValue: (cond, msg, status = 400) => { if (!cond) throw Object.assign(new Error(msg), { status }); },
+    getPublications: () => ({ metadata: async (_u, id) => ({ id, trashed: false, appProperties: { associationKey: row.association_key } }), pairRevision: async () => 'pair-const' }),
+    getRepairs: () => ({ projectState: async () => ({}) }),
+    userId: async () => 7,
+  });
+  const worker = { company_id: 'comp-1', username: 'owner_1', role: 'worker', primary_administrator: false };
+  const p1 = await api.project(worker, 'drive_pdf_meta', { versionOnly: true });
+  assert.equal(p1.revision, 'pair-const');
+  assert.equal(p1.metadata_revision, 'tenanthash_v1');
+  assert.ok(queries.length <= 6);
+
+  tenantHash = 'tenanthash_v2';
+  const l2 = await api.liveState(worker, 'drive_pdf_meta');
+  assert.equal(l2.metadata_revision, 'tenanthash_v2');
+  assert.ok(l2.content_revision.endsWith(':tenanthash_v2'));
 });

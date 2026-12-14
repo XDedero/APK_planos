@@ -335,8 +335,13 @@ async function editGrants(user:any,id:string,req:Request) {
         FROM ${grants} g WHERE cloud_key=$1 FOR UPDATE`,[item.projectKey]);
       const previousUsers=new Set(previous.map(grant=>grant.user_id));
       const rank:Record<string,number>={sector:1,add:2,full:3};
+      const [hasCadTable] = await tx.unsafe(
+        "SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_plan'",
+        [schema],
+      );
+      const draftModels = hasCadTable ? ['mobileApp_pdfplan', 'mobileApp_plan'] : ['mobileApp_pdfplan'];
       const invalidate=async (uid:string)=>{
-        for(const model of ['mobileApp_pdfplan','mobileApp_plan']) {
+        for(const model of draftModels) {
           const plans=table(schema,model);
           await tx.unsafe(`UPDATE ${plans} AS draft SET draft_version='permission_changed' FROM ${plans} AS original
             WHERE draft.draft_of_id=original.id AND original.cloud_key=$1 AND draft.draft_user_id=$2`,[item.projectKey,uid]);
@@ -398,24 +403,73 @@ async function editGrants(user:any,id:string,req:Request) {
     })};
 }
 async function projectMetadata(user:any,id:string) {
-  const item=await project(user,id),schema=mirror(user);
+  const item=await project(user,id),schema=mirror(user),tenantSchema=tenant(user);
   requireValue(item.kind==='pdf'&&!item.archive,'Este proyecto utiliza su propio archivo portable.',400);
   const rows=await q(`SELECT p.id,p.name,p.display_settings,to_jsonb(p)->'sectors' AS sectors,w.plan_mode
     FROM ${table(schema,'pdf_plans')} p LEFT JOIN ${table(schema,'workbook_documents')} w ON w.drive_file_id=$2
     WHERE p.drive_file_id=$1 AND (p.workbook_id=w.id OR p.listing_id=w.id)`,[item.source,item.workbook]);
   requireValue(rows.length===1,'El PDF y el Excel ya no corresponden al mismo proyecto. Actualiza la lista.',409);
   const p=rows[0];
+  const sheets=await q(`SELECT s.name,s.is_listing,s.is_primary,s.is_protected,s.listing_order,s.origin_uuid::text
+    FROM ${table(schema,'plan_workbook_sheets')} s JOIN ${table(schema,'workbook_documents')} w ON w.id=s.workbook_id
+    WHERE w.drive_file_id=$1 ORDER BY s.id`,[item.workbook]);
+  const [tenantPlan]=await q(
+    `SELECT id,name,to_jsonb(p)->'sectors' AS sectors,display_settings,(to_jsonb(p)->>'auto_save') AS auto_save
+     FROM ${table(tenantSchema,'mobileApp_pdfplan')} p
+     WHERE (cloud_origin=$1 OR cloud_key=$2) AND draft_of_id IS NULL ORDER BY imported_at DESC LIMIT 1`,
+    [item.source,item.projectKey],
+  );
+  if (tenantPlan) {
+    const tenantMarkers=await q(
+      `SELECT m.page,m.x,m.y,m.label,m.sheet_name AS sheet,m.has_area,m.area_radius_x,m.area_radius_y,
+              to_jsonb(m)->>'sector_id' AS sector_id,m.area_color,m.area_shape,m.button_color,m.show_description,
+              m.piece_source,m.button_scale,m.category_id::text,c.name AS category_name,
+              m.descriptions,m.button_creator,m.last_maintenance::text AS last_date,m.maintenance_interval,
+              m.maintenance_unit,m.maintenance_key::text,m.maintenance_responsibles,m.maintenance_supervisors,
+              to_jsonb(m)->'maintenance_defects' AS maintenance_defects
+       FROM ${table(tenantSchema,'mobileApp_pdfmarker')} m
+       LEFT JOIN ${table(tenantSchema,'mobileApp_buttoncategory')} c ON c.id=m.category_id
+       WHERE m.plan_id=$1 ORDER BY m.id`,
+      [tenantPlan.id],
+    );
+    const markers=tenantMarkers.map((m:any)=>{
+      const out:any={
+        page:m.page,x:m.x,y:m.y,label:m.label||'',sheet:m.sheet||'',has_area:Boolean(m.has_area),
+        area_radius_x:m.area_radius_x??null,area_radius_y:m.area_radius_y??null,
+        sector_id:m.sector_id??null,area_color:m.area_color||'rgba(59, 130, 246, 0.25)',
+        area_shape:m.area_shape||'ellipse',button_color:m.button_color||'',
+        show_description:Boolean(m.show_description),piece_source:Boolean(m.piece_source),
+        button_scale:m.button_scale??1,category_id:m.category_id||null,category_name:m.category_name||'',
+        descriptions:Array.isArray(m.descriptions)?m.descriptions:undefined,
+        button_creator:m.button_creator||undefined,
+        maintenance_key:m.maintenance_key||undefined,
+        maintenance_responsibles:Array.isArray(m.maintenance_responsibles)?m.maintenance_responsibles:undefined,
+        maintenance_supervisors:Array.isArray(m.maintenance_supervisors)?m.maintenance_supervisors:undefined,
+        maintenance_defects:Array.isArray(m.maintenance_defects)?m.maintenance_defects:undefined,
+      };
+      if (m.last_date && m.maintenance_interval && m.maintenance_unit) {
+        out.maintenance={last_date:m.last_date,interval:Number(m.maintenance_interval),unit:m.maintenance_unit};
+      }
+      return out;
+    });
+    return {
+      name:tenantPlan.name||p.name,
+      display_settings:tenantPlan.display_settings||p.display_settings||{},
+      plan_mode:p.plan_mode||'imported',
+      auto_save:tenantPlan.auto_save==='true'||tenantPlan.auto_save===true,
+      markers,
+      sectors:tenantPlan.sectors||p.sectors||[],
+      sheets,
+      source:'tenant',
+    };
+  }
   const markers=await q(`SELECT m.page,m.x,m.y,m.label,m.sheet_name AS sheet,m.has_area,m.area_radius_x,m.area_radius_y,
     to_jsonb(m)->>'sector_id' AS sector_id,
     m.area_color,m.area_shape,m.button_color,m.show_description,m.piece_source,m.button_scale,m.category_id::text,c.name AS category_name
     FROM ${table(schema,'pdf_markers')} m LEFT JOIN ${table(schema,'button_categories')} c ON c.id=m.category_id
     WHERE m.plan_id=$1 ORDER BY m.id`,[p.id]);
-  const local=await q(`SELECT sectors FROM ${table(tenant(user),'mobileApp_pdfplan')} WHERE cloud_origin=$1 OR cloud_key=$2 ORDER BY imported_at DESC LIMIT 1`,[item.source,item.projectKey]);
-  const sheets=await q(`SELECT s.name,s.is_listing,s.is_primary,s.is_protected,s.listing_order,s.origin_uuid::text
-    FROM ${table(schema,'plan_workbook_sheets')} s JOIN ${table(schema,'workbook_documents')} w ON w.id=s.workbook_id
-    WHERE w.drive_file_id=$1 ORDER BY s.id`,[item.workbook]);
   return {name:p.name,display_settings:p.display_settings||{},plan_mode:p.plan_mode||'imported',
-    markers,sectors:p.sectors||local[0]?.sectors||[],sheets};
+    markers,sectors:p.sectors||[],sheets,source:'mirror'};
 }
 async function pieceCatalog(user:any) {
   const schema=mirror(user);

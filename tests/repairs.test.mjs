@@ -537,3 +537,79 @@ test('syncPublishedProject writes auto_save and bumps mobileApp_liveplanstate wh
   assert.equal(state.pdfplans[0].auto_save, false);
   assert.equal(state.liveStates.get(state.pdfplans[0].id).revision, 2);
 });
+
+test('dropped DXF schema works without cad_plan_id or mobileApp_plan/motor tables', async () => {
+  const queries = [];
+  const pdfPlans = [{
+    id: 10, cloud_key: 'project_nodxf', cloud_origin: 'pdf_nodxf', workbook_id: 55,
+    name: 'Plano Sin DXF', owner_username: 'company_owner', draft_of_id: null,
+  }];
+  const insertedMarkers = [];
+  const exec = async (sql, args = []) => {
+    const s = sql.replace(/\s+/g, ' ').trim();
+    queries.push(s);
+    if (s.includes('mobileApp_motor') || s.includes('mobileApp_plan"') || s.includes('mobileApp_planrole_cad_plans')) {
+      throw new Error(`Unexpected query against dropped DXF table: ${s}`);
+    }
+    if (s.includes('cad_plan_id')) {
+      throw new Error(`Unexpected reference to dropped cad_plan_id column: ${s}`);
+    }
+    if (s.includes('information_schema.tables')) {
+      if (args[1] === 'mobileApp_liveplanstate' || args[1] === 'mobileApp_pdfplan' || args[1] === 'mobileApp_pdfmarker' || args[1] === 'mobileApp_defectrepair') {
+        return [{ ok: 1 }];
+      }
+      return [];
+    }
+    if (s.includes('information_schema.columns')) return [{ column_name: 'auto_save' }, { column_name: 'sector_id' }];
+    if (s.startsWith('SELECT id, cloud_key, workbook_id FROM')) return pdfPlans;
+    if (s.startsWith('SELECT id, page, x, y, label')) return [];
+    if (s.startsWith('SELECT id FROM') && s.includes('auth_user')) return [{ id: 1 }];
+    if (s.includes('mobileApp_buttoncategory')) return [{ id: '44444444-4444-4444-8444-444444444444' }];
+    if (s.startsWith('INSERT INTO') && s.includes('mobileApp_pdfmarker"')) {
+      insertedMarkers.push({ sheet: args[5], workbook_id: args[6] });
+      return [];
+    }
+    if (s.includes('FROM') && s.includes('mobileApp_planrole"')) {
+      return [{ id: 1, all_plans: false, can_view: true }];
+    }
+    if (s.includes('mobileApp_defectrepair"') && s.includes("status='done'")) {
+      return [{ id: REPAIR_ID, assignee_id: 3, plan_key: 'project_nodxf', piece: 'Sello' }];
+    }
+    if (s.startsWith('SELECT to_char(') && s.includes('AS day')) return [{ day: '2026-12-07', revision: 'rev-1' }];
+    if (s.includes('planrole_pdf_plans')) return [{ cloud_key: 'project_nodxf' }];
+    return [];
+  };
+  const dbMock = { begin: async fn => fn({ unsafe: exec }), json: v => v };
+  const inbox = createInbox({
+    q: exec, db: dbMock, table: (s, t) => `"${s}"."${t}"`,
+    tenant: () => 'tenant_' + COMPANY.replaceAll('-', ''), userId: async () => 1,
+    drive: async () => ({ ok: true }), credentials: async () => ({ folders: {} }),
+    requireValue: (ok, msg, st = 400) => { if (!ok) throw new PublicError(msg, st); },
+  });
+  const repairs = createRepairs({
+    db: dbMock, q: exec, table: (s, t) => `"${s}"."${t}"`,
+    tenant: () => 'tenant_' + COMPANY.replaceAll('-', ''), drive: async () => ({ ok: true }),
+    credentials: async () => ({ folders: {} }), requireValue: (ok, msg, st = 400) => { if (!ok) throw new PublicError(msg, st); },
+    PublicError, inbox, directory: async () => [], recipientKeyFor: () => 'user:3',
+  });
+
+  const manifest = {
+    format: 'motor-plan-project', version: 3, kind: 'pdf', name: 'Plano Sin DXF',
+    owner_username: 'company_owner', auto_save: true, sectors: [], display_settings: {},
+    markers: [{ page: 1, x: 0.25, y: 0.35, label: 'B1', sheet: 'Hoja1' }],
+  };
+  const op = {
+    entity: 'project_nodxf',
+    payload: { name: 'Plano Sin DXF', owner_username: 'company_owner', manifest, pages: [{ width: 600, height: 800 }], files: { source: { size: 100 } } },
+  };
+  await exec('SELECT 1', []); // warmup
+  await repairs.syncPublishedProject(ownerUser, { unsafe: exec }, op, { source: { id: 'pdf_nodxf' }, workbook: { id: 'wb_nodxf' } }, 'rev1');
+  assert.equal(insertedMarkers.length, 1);
+  assert.equal(insertedMarkers[0].workbook_id, 55);
+
+  const hist = await repairs.history(workerUser, 3);
+  assert.equal(hist.items.length, 1);
+
+  const snap = await inbox.snapshot(workerUser, 3);
+  assert.ok(Array.isArray(snap.items));
+});

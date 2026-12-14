@@ -466,8 +466,9 @@ class PdfPlanViewer {
     }
 
     colorMarker(pin, color) {
-        pin.style.backgroundColor = color;
-        const rgb = color.slice(1).match(/../g).map(value => parseInt(value, 16));
+        const safeColor = /^#[0-9a-f]{6}$/i.test(String(color || '').trim()) ? String(color).trim() : '#2563eb';
+        pin.style.backgroundColor = safeColor;
+        const rgb = safeColor.slice(1).match(/../g).map(value => parseInt(value, 16));
         const luminance = rgb.reduce((sum, value, channel) => {
             const normalized = value / 255;
             return sum + [.2126, .7152, .0722][channel] * (normalized <= .04045 ? normalized / 12.92 : ((normalized + .055) / 1.055) ** 2.4);

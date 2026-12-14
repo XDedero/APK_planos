@@ -11,6 +11,18 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
   const query = (tx, text, args = []) => tx ? tx.unsafe(text, args) : q(text, args);
   const displayName = user => [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username;
 
+  const schemaTablesCache = new Set();
+
+  async function hasTable(user, tableName, tx) {
+    const schema = tenant(user);
+    const key = `${schema}:${tableName}`;
+    if (schemaTablesCache.has(key)) return true;
+    const rows = await query(tx, `SELECT 1 FROM information_schema.tables
+      WHERE table_schema=$1 AND table_name=$2`, [schema, tableName]);
+    if (rows.length) schemaTablesCache.add(key);
+    return rows.length > 0;
+  }
+
   async function hasRepairTables(user, tx) {
     const schema = tenant(user);
     if (repairSchemaCache.has(schema)) return true;
@@ -21,7 +33,11 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
   }
 
   async function button(user, key, tx) {
-    for (const [kind, marker, plan] of [['pdf', 'pdfmarker', 'pdfplan'], ['dxf', 'motor', 'plan']]) {
+    const models = [['pdf', 'pdfmarker', 'pdfplan']];
+    if (await hasTable(user, 'mobileApp_motor', tx) && await hasTable(user, 'mobileApp_plan', tx)) {
+      models.push(['dxf', 'motor', 'plan']);
+    }
+    for (const [kind, marker, plan] of models) {
       const rows = await query(tx, `SELECT b.*, b.last_maintenance::text AS last_day, b.next_maintenance::text AS due_day,
             p.name AS plan_name, p.imported_by_id, p.owner_username, p.id AS plan_pk, c.name AS category_name
         FROM ${model(user, marker)} b JOIN ${model(user, plan)} p ON p.id=b.plan_id
@@ -61,6 +77,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
       )`, [uid]);
     if (!roles.length || roles.some(role => role.can_view && role.all_plans)) return true;
     const link = current.kind === 'pdf' ? 'pdf_plans' : 'cad_plans';
+    if (current.kind !== 'pdf' && !(await hasTable(user, 'mobileApp_planrole_cad_plans', tx))) return false;
     const column = current.kind === 'pdf' ? 'pdfplan' : 'plan';
     for (const role of roles.filter(role => role.can_view)) {
       if ((await query(tx, `SELECT 1 FROM ${model(user, 'planrole_' + link)}
@@ -161,7 +178,11 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
 
   async function ensureOwnAlerts(user, uid) {
     if (!['administrator','worker'].includes(user.role) || user.primary_administrator) return;
-    for (const [marker, plan, label] of [['pdfmarker','pdfplan','label'], ['motor','plan','name']]) {
+    const models = [['pdfmarker','pdfplan','label']];
+    if (await hasTable(user, 'mobileApp_motor') && await hasTable(user, 'mobileApp_plan')) {
+      models.push(['motor','plan','name']);
+    }
+    for (const [marker, plan, label] of models) {
       const rows = await q(`SELECT DISTINCT ON (b.maintenance_key) b.maintenance_key, b.${label} AS button_name,
           p.name AS plan_name, b.last_maintenance::text AS last_maintenance,b.next_maintenance::text AS due_date,
           (${dates}) AS day, b.next_maintenance < (${dates})::date AS overdue, coalesce(c.name,'') AS category_name

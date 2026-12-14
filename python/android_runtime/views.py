@@ -549,6 +549,20 @@ def _has_unsynced_project_changes(plan):
     )
 
 
+def _same_remote_state(reference, item, *, allow_legacy=False):
+    if not reference:
+        return False
+    accepted = (item['revision'], item.get('legacy_revision')) if allow_legacy else (item['revision'],)
+    if reference.revision not in accepted:
+        return False
+    remote_meta = item.get('metadata_revision') or ''
+    if remote_meta:
+        local_meta = (reference.metadata or {}).get('metadata_revision') or ''
+        if local_meta != remote_meta:
+            return False
+    return True
+
+
 @require_POST
 def open_project(request,pdf_id):
     from tempfile import TemporaryDirectory
@@ -582,7 +596,7 @@ def open_project(request,pdf_id):
         with _open_project_lock(item['projectKey']):
             previous=model.objects.filter(cloud_key=item['projectKey'],draft_of__isnull=True).first()
             reference=RemoteReference.objects.filter(pk=item['projectKey']).first()
-            if previous and reference and reference.revision==item['revision']:
+            if previous and _same_remote_state(reference, item):
                 sync_project_repair_state(item, previous)
                 return result(item['kind'],previous)
             if previous and _has_unsynced_project_changes(previous):
@@ -771,7 +785,7 @@ def project_version(request,kind,plan_id):
                         result['auto_save'] = plan.auto_save
             if not has_pending:
                 previous=RemoteReference.objects.filter(pk=plan.cloud_key).first()
-                result['remote']=bool(previous and previous.revision not in (item['revision'],item.get('legacy_revision')))
+                result['remote']=bool(previous and not _same_remote_state(previous, item, allow_legacy=True))
                 result['stale']=result['remote'] if (request.GET.get('live') == '1' and plan.auto_save) else (result['stale'] or result['remote'])
         except CloudError as exc:
             result.update(verified=False,warning=str(exc))
@@ -796,7 +810,7 @@ def refresh_project(request,kind,plan_id):
                 try:
                     item=remote('/projects/'+plan.cloud_origin+'?meta=version',timeout=6)
                     cache_project_grant(item, request.user, plan)
-                    plan_already_current=previous.revision in (item['revision'],item.get('legacy_revision'))
+                    plan_already_current=_same_remote_state(previous, item, allow_legacy=True)
                 except CloudError as exc:
                     return error(exc)
             else:

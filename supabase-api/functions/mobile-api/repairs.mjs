@@ -173,7 +173,7 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
     const autoSave = Boolean(m.auto_save);
     const tablesReady = await hasTables(user, tx);
 
-    const [existingPlan] = await tx.unsafe(`SELECT id, cloud_key FROM ${model(user, 'pdfplan')}
+    const [existingPlan] = await tx.unsafe(`SELECT id, cloud_key, workbook_id FROM ${model(user, 'pdfplan')}
       WHERE cloud_key=$1 OR (cloud_origin=$2 AND draft_of_id IS NULL)
       ORDER BY (cloud_key=$1) DESC, id DESC LIMIT 1 FOR UPDATE`, [op.entity, files.source.id]);
 
@@ -307,7 +307,7 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
         'maintenance_unit', 'next_maintenance', 'maintenance_responsibles', 'maintenance_supervisors',
       ];
       const values = [
-        planId, b.page, b.x, b.y, b.label || '', b.sheet || '', null, categoryId,
+        planId, b.page, b.x, b.y, b.label || '', b.sheet || '', b.sheet ? (existingPlan?.workbook_id ?? null) : null, categoryId,
         !!b.has_area, b.area_radius_x ?? null, b.area_radius_y ?? null, b.area_color || 'rgba(59, 130, 246, 0.25)', b.area_shape || 'ellipse',
         b.button_color || '', !!b.show_description, !!b.piece_source, b.button_scale ?? 1,
         '', '', null, null, b.descriptions ? db.json(b.descriptions) : null,
@@ -345,8 +345,8 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
 
     if (planId != null && await hasTable(user, 'mobileApp_liveplanstate', tx)) {
       const livePlanTable = model(user, 'liveplanstate');
-      await tx.unsafe(`INSERT INTO ${livePlanTable}(pdf_plan_id, cad_plan_id, revision, archived_revision, editor_id)
-        VALUES ($1, NULL, 1, 1, $2)
+      await tx.unsafe(`INSERT INTO ${livePlanTable}(pdf_plan_id, revision, archived_revision, editor_id)
+        VALUES ($1, 1, 1, $2)
         ON CONFLICT (pdf_plan_id) DO UPDATE
         SET revision=${livePlanTable}.revision + 1,
             archived_revision=${livePlanTable}.revision + 1,
@@ -882,17 +882,23 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
     if (!restricted) {
       return {items: rows.map(({assignee_id: _a, ...rest}) => rest)};
     }
+    const hasCadPlan = await hasTable(user, 'mobileApp_plan');
+    const hasCadRoleLinks = hasCadPlan && await hasTable(user, 'mobileApp_planrole_cad_plans');
     for (const role of roles.filter(r => r.can_view)) {
       const pdfRows = await q(`SELECT p.cloud_key FROM ${model(user, 'pdfplan')} p
         JOIN ${model(user, 'planrole_pdf_plans')} l ON l.pdfplan_id=p.id WHERE l.planrole_id=$1 AND p.draft_of_id IS NULL`, [role.id]);
       for (const r of pdfRows) visibleKeys.add(r.cloud_key);
-      const cadRows = await q(`SELECT p.cloud_key FROM ${model(user, 'plan')} p
-        JOIN ${model(user, 'planrole_cad_plans')} l ON l.plan_id=p.id WHERE l.planrole_id=$1 AND p.draft_of_id IS NULL`, [role.id]);
-      for (const r of cadRows) visibleKeys.add(r.cloud_key);
+      if (hasCadRoleLinks) {
+        const cadRows = await q(`SELECT p.cloud_key FROM ${model(user, 'plan')} p
+          JOIN ${model(user, 'planrole_cad_plans')} l ON l.plan_id=p.id WHERE l.planrole_id=$1 AND p.draft_of_id IS NULL`, [role.id]);
+        for (const r of cadRows) visibleKeys.add(r.cloud_key);
+      }
     }
-    const ownRows = await q(`SELECT cloud_key FROM ${model(user, 'pdfplan')} WHERE draft_of_id IS NULL AND (owner_username=$1 OR (imported_by_id=$2 AND owner_username=''))
-      UNION SELECT cloud_key FROM ${model(user, 'plan')} WHERE draft_of_id IS NULL AND (owner_username=$1 OR (imported_by_id=$2 AND owner_username=''))`,
-      [user.username, uid]);
+    const ownSql = hasCadPlan
+      ? `SELECT cloud_key FROM ${model(user, 'pdfplan')} WHERE draft_of_id IS NULL AND (owner_username=$1 OR (imported_by_id=$2 AND owner_username=''))
+         UNION SELECT cloud_key FROM ${model(user, 'plan')} WHERE draft_of_id IS NULL AND (owner_username=$1 OR (imported_by_id=$2 AND owner_username=''))`
+      : `SELECT cloud_key FROM ${model(user, 'pdfplan')} WHERE draft_of_id IS NULL AND (owner_username=$1 OR (imported_by_id=$2 AND owner_username=''))`;
+    const ownRows = await q(ownSql, [user.username, uid]);
     for (const r of ownRows) visibleKeys.add(r.cloud_key);
 
     return {

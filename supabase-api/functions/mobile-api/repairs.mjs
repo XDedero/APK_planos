@@ -192,22 +192,31 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       : [];
     const ownerUid = ownerRow?.id ?? null;
     const workbookVersion = `${files.workbook.id}:${revision}`;
+    const mobileBaseState = db.json({
+      mobile_workbook: {
+        excel_id: files.workbook.id,
+        sha256: op.payload?.files?.workbook?.sha256 || '',
+        md5: files.workbook.md5Checksum || op.payload?.files?.workbook?.md5 || '',
+        version: workbookVersion,
+        modified_time: files.workbook.modifiedTime || '',
+      },
+    });
     let planId;
     if (existingPlan) {
       if (hasAutoSave) {
         await tx.unsafe(`UPDATE ${model(user, 'pdfplan')}
           SET cloud_key=$2, cloud_origin=$3, cloud_workbook_version=$4, name=$5, owner_username=$6, size=$7,
-              pages=$8::jsonb, sectors=$9::jsonb, display_settings=$10::jsonb, auto_save=$11, cloud_snapshot=NULL
+              pages=$8::jsonb, sectors=$9::jsonb, display_settings=$10::jsonb, auto_save=$11, cloud_base_state=$12::jsonb, cloud_snapshot=NULL
           WHERE id=$1`,
           [existingPlan.id, op.entity, files.source.id, workbookVersion, op.payload.name, op.payload.owner_username || '',
-           op.payload.files.source.size, db.json(op.payload.pages), db.json(m.sectors || []), db.json(m.display_settings || {}), autoSave]);
+           op.payload.files.source.size, db.json(op.payload.pages), db.json(m.sectors || []), db.json(m.display_settings || {}), autoSave, mobileBaseState]);
       } else {
         await tx.unsafe(`UPDATE ${model(user, 'pdfplan')}
           SET cloud_key=$2, cloud_origin=$3, cloud_workbook_version=$4, name=$5, owner_username=$6, size=$7,
-              pages=$8::jsonb, sectors=$9::jsonb, display_settings=$10::jsonb, cloud_snapshot=NULL
+              pages=$8::jsonb, sectors=$9::jsonb, display_settings=$10::jsonb, cloud_base_state=$11::jsonb, cloud_snapshot=NULL
           WHERE id=$1`,
           [existingPlan.id, op.entity, files.source.id, workbookVersion, op.payload.name, op.payload.owner_username || '',
-           op.payload.files.source.size, db.json(op.payload.pages), db.json(m.sectors || []), db.json(m.display_settings || {})]);
+           op.payload.files.source.size, db.json(op.payload.pages), db.json(m.sectors || []), db.json(m.display_settings || {}), mobileBaseState]);
       }
       planId = existingPlan.id;
     } else {
@@ -216,20 +225,20 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
           (name, source, size, imported_at, pages, imported_by_id, listing_id, workbook_id, cloud_snapshot,
            cloud_key, cloud_origin, cloud_workbook_version, owner_username, cloud_base_state, display_settings, sectors, auto_save,
            draft_dirty, draft_markers, draft_of_id, draft_user_id, draft_version)
-          VALUES ($1, '', $2, now(), $3::jsonb, $4, NULL, NULL, NULL, $5, $6, $7, $8, NULL, $9::jsonb, $10::jsonb, $11,
+          VALUES ($1, '', $2, now(), $3::jsonb, $4, NULL, NULL, NULL, $5, $6, $7, $8, $12::jsonb, $9::jsonb, $10::jsonb, $11,
                   false, '{}'::jsonb, NULL, NULL, '') RETURNING id`,
           [op.payload.name, op.payload.files.source.size, db.json(op.payload.pages), ownerUid, op.entity, files.source.id,
-           workbookVersion, op.payload.owner_username || '', db.json(m.display_settings || {}), db.json(m.sectors || []), autoSave]);
+           workbookVersion, op.payload.owner_username || '', db.json(m.display_settings || {}), db.json(m.sectors || []), autoSave, mobileBaseState]);
         planId = inserted.id;
       } else {
         const [inserted] = await tx.unsafe(`INSERT INTO ${model(user, 'pdfplan')}
           (name, source, size, imported_at, pages, imported_by_id, listing_id, workbook_id, cloud_snapshot,
            cloud_key, cloud_origin, cloud_workbook_version, owner_username, cloud_base_state, display_settings, sectors,
            draft_dirty, draft_markers, draft_of_id, draft_user_id, draft_version)
-          VALUES ($1, '', $2, now(), $3::jsonb, $4, NULL, NULL, NULL, $5, $6, $7, $8, NULL, $9::jsonb, $10::jsonb,
+          VALUES ($1, '', $2, now(), $3::jsonb, $4, NULL, NULL, NULL, $5, $6, $7, $8, $11::jsonb, $9::jsonb, $10::jsonb,
                   false, '{}'::jsonb, NULL, NULL, '') RETURNING id`,
           [op.payload.name, op.payload.files.source.size, db.json(op.payload.pages), ownerUid, op.entity, files.source.id,
-           workbookVersion, op.payload.owner_username || '', db.json(m.display_settings || {}), db.json(m.sectors || [])]);
+           workbookVersion, op.payload.owner_username || '', db.json(m.display_settings || {}), db.json(m.sectors || []), mobileBaseState]);
         planId = inserted.id;
       }
     }

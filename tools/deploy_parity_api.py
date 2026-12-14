@@ -6,7 +6,10 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-cli = ROOT / '.tools/supabase/supabase.exe'
+local_cli = ROOT / '.tools/supabase/supabase.exe'
+cli = str(local_cli) if local_cli.is_file() else (shutil.which('supabase.cmd') or shutil.which('supabase'))
+if not cli:
+    raise FileNotFoundError('Supabase CLI not found in .tools/supabase or PATH.')
 target = '--remote=xhfcldlrbcuvjngznsbg'
 slug = 'mobile-api-v2'
 pending_reports = ROOT / 'supabase-api/migrations/20261127010000_android_reports.sql'

@@ -318,4 +318,6 @@ test('project() and liveState() propagate metadata_revision without exceeding qu
   const l2 = await api.liveState(worker, 'drive_pdf_meta');
   assert.equal(l2.metadata_revision, 'tenanthash_v2');
   assert.ok(l2.content_revision.endsWith(':tenanthash_v2'));
+  assert.ok(queries.some(sql => sql.includes('ORDER BY (p.cloud_key=$2) DESC, p.id DESC LIMIT 1')));
+  assert.ok(queries.some(sql => sql.includes("'defects', to_jsonb(m)->'maintenance_defects'") && sql.includes("'id', m.id")));
 });

@@ -98,11 +98,11 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
   }
 
   function mirrorHashExpr(schema) {
-    return `COALESCE((SELECT md5(COALESCE(p.name, '') || '|' || COALESCE(to_jsonb(p)->'display_settings', '{}'::jsonb)::text || '|' || COALESCE((SELECT json_agg(json_build_object('page', m.page, 'x', m.x, 'y', m.y, 'label', m.label, 'sheet', m.sheet_name, 'color', m.button_color, 'cat', m.category_id, 'area', m.has_area, 'rx', m.area_radius_x, 'ry', m.area_radius_y, 'shape', m.area_shape, 'scale', m.button_scale, 'desc', m.show_description, 'sector', to_jsonb(m)->>'sector_id') ORDER BY m.id)::text FROM ${table(schema, 'pdf_markers')} m WHERE m.plan_id = p.id), '[]'))), '')`;
+    return `COALESCE((SELECT md5(COALESCE(p.name, '') || '|' || COALESCE(to_jsonb(p)->'display_settings', '{}'::jsonb)::text || '|' || COALESCE((SELECT json_agg(json_build_object('id', m.id, 'page', m.page, 'x', m.x, 'y', m.y, 'label', m.label, 'sheet', m.sheet_name, 'color', m.button_color, 'cat', m.category_id, 'area', m.has_area, 'rx', m.area_radius_x, 'ry', m.area_radius_y, 'shape', m.area_shape, 'scale', m.button_scale, 'desc', m.show_description, 'psrc', m.piece_source, 'sector', to_jsonb(m)->>'sector_id') ORDER BY m.id)::text FROM ${table(schema, 'pdf_markers')} m WHERE m.plan_id = p.id), '[]'))), '')`;
   }
 
   function tenantHashExpr(tenantSchema) {
-    return `COALESCE((SELECT md5(COALESCE(p.name, '') || '|' || COALESCE(to_jsonb(p)->'sectors', '[]'::jsonb)::text || '|' || COALESCE(to_jsonb(p)->'display_settings', '{}'::jsonb)::text || '|' || COALESCE((SELECT json_agg(json_build_object('page', m.page, 'x', m.x, 'y', m.y, 'label', m.label, 'sheet', m.sheet_name, 'color', m.button_color, 'cat', m.category_id, 'area', m.has_area, 'rx', m.area_radius_x, 'ry', m.area_radius_y, 'shape', m.area_shape, 'scale', m.button_scale, 'desc', m.show_description, 'descs', m.descriptions, 'sector', to_jsonb(m)->>'sector_id', 'lm', m.last_maintenance, 'mi', m.maintenance_interval, 'mu', m.maintenance_unit) ORDER BY m.id)::text FROM ${table(tenantSchema, 'mobileApp_pdfmarker')} m WHERE m.plan_id = p.id), '[]'))), '')`;
+    return `COALESCE((SELECT md5(COALESCE(p.name, '') || '|' || COALESCE(to_jsonb(p)->'sectors', '[]'::jsonb)::text || '|' || COALESCE(to_jsonb(p)->'display_settings', '{}'::jsonb)::text || '|' || COALESCE((SELECT json_agg(json_build_object('id', m.id, 'page', m.page, 'x', m.x, 'y', m.y, 'label', m.label, 'sheet', m.sheet_name, 'color', m.button_color, 'cat', m.category_id, 'area', m.has_area, 'rx', m.area_radius_x, 'ry', m.area_radius_y, 'shape', m.area_shape, 'scale', m.button_scale, 'desc', m.show_description, 'descs', m.descriptions, 'psrc', m.piece_source, 'ssheet', m.source_sheet, 'sector', to_jsonb(m)->>'sector_id', 'mkey', m.maintenance_key, 'lm', m.last_maintenance, 'mi', m.maintenance_interval, 'mu', m.maintenance_unit, 'resp', m.maintenance_responsibles, 'sup', m.maintenance_supervisors, 'defects', to_jsonb(m)->'maintenance_defects') ORDER BY m.id)::text FROM ${table(tenantSchema, 'mobileApp_pdfmarker')} m WHERE m.plan_id = p.id), '[]'))), '')`;
   }
 
   async function project(user, id, { versionOnly = false } = {}) {
@@ -126,7 +126,8 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
                 ${tenantHashExpr(tenantSchema)} AS tenant_meta_hash
          FROM ${table(tenantSchema, 'mobileApp_pdfplan')} p
          LEFT JOIN ${table(tenantSchema, 'auth_user')} u ON u.id=p.imported_by_id
-         WHERE (p.cloud_origin=$1 OR p.cloud_key=$2) AND p.draft_of_id IS NULL LIMIT 1`,
+         WHERE (p.cloud_origin=$1 OR p.cloud_key=$2) AND p.draft_of_id IS NULL
+         ORDER BY (p.cloud_key=$2) DESC, p.id DESC LIMIT 1`,
         [row.drive_file_id, row.association_key],
       ),
       q("SELECT owner_username, (manifest->>'auto_save') AS auto_save FROM app_mobile.projects WHERE company_id=$1::uuid AND project_key=$2 AND deleted_at IS NULL LIMIT 1", [user.company_id, row.association_key]),
@@ -216,7 +217,8 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
                 ${tenantHashExpr(tenantSchema)} AS tenant_meta_hash
          FROM ${table(tenantSchema, 'mobileApp_pdfplan')} p
          LEFT JOIN ${table(tenantSchema, 'auth_user')} u ON u.id=p.imported_by_id
-         WHERE (p.cloud_origin=$1 OR p.cloud_key=$2) AND p.draft_of_id IS NULL LIMIT 1`,
+         WHERE (p.cloud_origin=$1 OR p.cloud_key=$2) AND p.draft_of_id IS NULL
+         ORDER BY (p.cloud_key=$2) DESC, p.id DESC LIMIT 1`,
         [row.drive_file_id, row.association_key],
       ),
       q(

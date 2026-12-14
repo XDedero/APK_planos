@@ -53,6 +53,22 @@ def _overlay_remote_metadata(manifest, metadata, book_bytes):
         return manifest
     updated = dict(manifest)
     valid_sheets = set(sheet_names(book_bytes))
+    raw_sheets = metadata.get('sheets')
+    if (isinstance(raw_sheets, list) and raw_sheets
+            and all(isinstance(row, dict) and isinstance(row.get('name'), str) for row in raw_sheets)):
+        sheet_names_from_meta = {row['name'] for row in raw_sheets}
+        if len(raw_sheets) == len(sheet_names_from_meta) and sheet_names_from_meta == valid_sheets:
+            updated['sheets'] = [
+                {
+                    'name': row['name'],
+                    'is_listing': bool(row.get('is_listing')),
+                    'is_primary': bool(row.get('is_primary')),
+                    'is_protected': bool(row.get('is_protected', row.get('is_primary'))),
+                    'listing_order': int(row.get('listing_order') or 0),
+                    'origin_uuid': row.get('origin_uuid') or None,
+                }
+                for row in raw_sheets
+            ]
     listing_names = {row['name'] for row in (updated.get('sheets') or []) if isinstance(row, dict) and row.get('is_listing')}
     updated['markers'] = _normalize_remote_markers(
         metadata['markers'], valid_sheets, listing_names,
@@ -85,10 +101,7 @@ def download_project_files(item, temporary, *, client=None):
         book_future.result()
     remote_metadata = None
     if metadata_future is not None:
-        try:
-            remote_metadata = metadata_future.result()
-        except CloudError:
-            remote_metadata = None
+        remote_metadata = metadata_future.result()
     manifest=item.get('manifest')
     if not manifest:
         from .portable import read_manifest

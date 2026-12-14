@@ -272,7 +272,123 @@ try:
     assert 'Boton APK Nuevo' in labels and len(labels) == 4, labels
     print('[OK] 3. APK created button and published all 4 markers in manifest cleanly')
 
-    # 4. Defensive colorMarker JS check
+    # 4. Immediate live create & delete queueing, in-flight retry protection, and conflict discard
+    live_res = json.loads(engine.dispatch(json.dumps({
+        'url': ref_plan['markers_url'],
+        'method': 'POST',
+        'headers': {
+            'Content-Type': 'application/json',
+            'X-Live-Plan': f'pdf/{cloud_key}',
+            'X-Live-Token': str(uuid4()),
+        },
+        'body': json.dumps({
+            'page': 1, 'x': 0.35, 'y': 0.65, 'label': 'Boton Live Rapido',
+            'origin': 'blank', 'category_id': str(cat.pk),
+            'maintenance': {'last_date': '2026-10-01', 'interval': 3, 'unit': 'months'},
+        }),
+    })))
+    assert live_res['status'] == 201, live_res
+    live_marker = json.loads(live_res['text'])['marker']
+    import time
+    for _ in range(30):
+        if PendingOperation.objects.filter(entity=cloud_key, state='pending').exists():
+            break
+        time.sleep(0.05)
+    op_live1 = PendingOperation.objects.filter(entity=cloud_key, state='pending').order_by('-created_at').first()
+    assert op_live1 is not None, 'X-Live-Plan create_marker should enqueue PendingOperation within ~50ms'
+
+    # Deleting that button immediately queues/updates the pending operation; also ensure an
+    # already-started (attempts > 0) op is NOT coalesced into a later pending op.
+    PendingOperation.objects.filter(pk=op_live1.pk).update(attempts=1)
+    del_res = json.loads(engine.dispatch(json.dumps({
+        'url': live_marker['delete_url'],
+        'method': 'POST',
+        'headers': {
+            'Content-Type': 'application/json',
+            'X-Live-Plan': f'pdf/{cloud_key}',
+            'X-Live-Token': str(uuid4()),
+        },
+        'body': '{}',
+    })))
+    assert del_res['status'] == 200, del_res
+    for _ in range(30):
+        if PendingOperation.objects.filter(entity=cloud_key, state='pending', attempts=0).exists():
+            break
+        time.sleep(0.05)
+    op_live2 = PendingOperation.objects.filter(entity=cloud_key, state='pending', attempts=0).order_by('-created_at').first()
+    assert op_live2 is not None and op_live2.pk != op_live1.pk
+
+    order = []
+    class OrderFakeClient:
+        def __init__(self, sess):
+            self.session = sess
+        def request(self, path, data=None, **kwargs):
+            if path == '/publications/begin':
+                order.append(('begin', data['operation_id'], data['base_revision']))
+                return {'operation_id': data['operation_id']}
+            if '/upload/' in path:
+                return {'offset': len(kwargs.get('binary', b''))}
+            if path == '/publications/commit':
+                op_id = data['operation_id']
+                order.append(('commit', op_id))
+                return {
+                    'id': pdf_drive_id, 'projectKey': cloud_key, 'revision': f'rev-{op_id[:6]}',
+                    'name': 'Plano Sincronizado', 'kind': 'pdf',
+                    'source': pdf_drive_id, 'workbook': xlsx_drive_id,
+                    'owner_username': 'company_owner', 'files': {'source': {'id': pdf_drive_id}, 'workbook': {'id': xlsx_drive_id}},
+                }
+            raise AssertionError(path)
+
+    with patch('android_runtime.publication.SessionClient', OrderFakeClient):
+        publication.synchronize(publication.context())
+    assert [x[1] for x in order if x[0] == 'commit'] == [str(op_live1.pk), str(op_live2.pk)], order
+    assert order[2] == ('begin', str(op_live2.pk), f'rev-{str(op_live1.pk)[:6]}')
+    print('[OK] 4. Immediate live create/delete queueing and non-coalescing of attempts>0 ops verified')
+
+    # Conflict recovery: discarding a conflicted op clears unsynced blocker & resets remote ref
+    conflict_op = PendingOperation.objects.create(
+        entity=cloud_key, kind='project', state='conflict', error='Conflicto simulado',
+        payload={'plan_id': ref_plan['id'], 'saved_id': 1, 'name': 'Plano Sincronizado', 'kind': 'pdf'},
+    )
+    discard_res = json.loads(engine.dispatch(json.dumps({
+        'url': f'/api/native/operations/{conflict_op.pk}/discard/',
+        'method': 'POST',
+        'headers': {'Content-Type': 'application/json'},
+        'body': '{}',
+    })))
+    assert discard_res['status'] == 200, discard_res
+    assert not PendingOperation.objects.filter(pk=conflict_op.pk).exists()
+    from android_runtime.views import _has_unsynced_project_changes
+    from mobileApp.models import PdfPlan
+    assert not _has_unsynced_project_changes(PdfPlan.objects.get(pk=ref_plan['id']))
+
+    # download_project_files must NOT cache stale manifest if /metadata fails
+    from android_runtime.sync import download_project_files
+    from android_runtime.cloud import CloudError
+    def failing_meta_remote(path, **_kwargs):
+        base = path.split('?', 1)[0]
+        if base == f'/files/{pdf_drive_id}':
+            Path(_kwargs['output']).write_bytes(pdf_bytes)
+            return {}
+        if base == f'/files/{xlsx_drive_id}':
+            Path(_kwargs['output']).write_bytes(embedded_wb_bytes)
+            return {}
+        if base == f'/projects/{pdf_drive_id}/metadata':
+            raise CloudError('Temporal 503', 503)
+        raise AssertionError(path)
+    with TemporaryDirectory(prefix='dl-fail-') as tmpdl:
+        raised = False
+        try:
+            download_project_files({
+                'id': pdf_drive_id, 'projectKey': cloud_key, 'source': pdf_drive_id,
+                'workbook': xlsx_drive_id, 'metadata_revision': 'meta-hash-x', 'name': 'Plano.pdf',
+            }, tmpdl, client=failing_meta_remote)
+        except CloudError:
+            raised = True
+        assert raised, 'download_project_files must raise when metadata_revision requires /metadata'
+    print('[OK] 5. Conflict discard recovery and strict metadata fetch verification passed')
+
+    # 6. Defensive colorMarker JS check
     js_test = r"""
     const fs = require('node:fs');
     const code = fs.readFileSync(process.argv[1], 'utf8');
@@ -292,7 +408,7 @@ try:
         ['node', '-e', js_test, str(ROOT / 'android/app/src/main/assets/static/mobileApp/pdf-viewer.js')],
         check=True,
     )
-    print('[OK] 4. pdf-viewer.js colorMarker safely handles empty, null, and non-hex colors')
+    print('[OK] 6. pdf-viewer.js colorMarker safely handles empty, null, and non-hex colors')
 finally:
     from django.db import connections
     import logging

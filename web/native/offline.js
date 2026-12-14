@@ -97,17 +97,22 @@
       controls.append(exportLink);
     }
     if (project.discard_url) {
-      controls.append(action('Descartar', async () => {
+      const isConflict = project.state === 'conflict';
+      const titleLabel = isConflict ? 'Descartar cambios en conflicto' : 'Descartar borrador';
+      const bodyLabel = isConflict
+        ? `¿Descartar los cambios locales pendientes de «${project.name}» para recibir la versión de la nube? Puedes exportar una copia antes.`
+        : `¿Descartar el plano «${project.name}» de este dispositivo?`;
+      const actionLabel = isConflict ? 'Descartar cambios' : 'Descartar borrador';
+      controls.append(action(isConflict ? 'Descartar cambios' : 'Descartar', async () => {
         dialog.close();
-        const confirmed = await window.confirmAppAction('Descartar borrador',
-          `¿Descartar el plano «${project.name}» de este dispositivo?`, 'Descartar borrador', { danger: true });
+        const confirmed = await window.confirmAppAction(titleLabel, bodyLabel, actionLabel, { danger: true });
         open();
         if (!confirmed) return;
         const response = await fetch(project.discard_url, { method: 'POST' });
-        if (!response.ok) throw new Error('El borrador cambió. Vuelve a abrir Trabajo sin conexión.');
-        const {plan_id} = await response.json();
-        (kind === 'pdf' ? window.pdfWorkflow : window.planWorkflow)?.removeDeleted(plan_id);
-        message('Borrador descartado.');
+        if (!response.ok) throw new Error(isConflict ? 'No se pudo descartar el conflicto.' : 'El borrador cambió. Vuelve a abrir Trabajo sin conexión.');
+        const data = await response.json();
+        if (!isConflict && data.plan_id) (kind === 'pdf' ? window.pdfWorkflow : window.planWorkflow)?.removeDeleted(data.plan_id);
+        message(isConflict ? 'Conflicto descartado. Vuelve a abrir el plano para cargar la versión de la nube.' : 'Borrador descartado.');
         await refresh();
       }));
     }

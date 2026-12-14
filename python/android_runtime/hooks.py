@@ -12,11 +12,12 @@ def _live_timer_key(state_id):
     return active_directory, state_id
 
 
-def android_queue_backup(state_id):
+def android_queue_backup(state_id, immediate=False):
     from mobileApp import live_plans
     from .engine import account_scope
 
     directory, _ = key = _live_timer_key(state_id)
+    delay = 0.05 if immediate else 1.2
 
     def run():
         with _live_timers_lock:
@@ -33,9 +34,12 @@ def android_queue_backup(state_id):
             connections.close_all()
 
     with _live_timers_lock:
-        if key in _live_timers:
-            return
-        timer = threading.Timer(1.2, run)
+        previous = _live_timers.get(key)
+        if previous is not None:
+            if not immediate:
+                return
+            previous.cancel()
+        timer = threading.Timer(delay, run)
         timer.daemon = True
         _live_timers[key] = timer
     timer.start()

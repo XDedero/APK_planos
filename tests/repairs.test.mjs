@@ -545,6 +545,8 @@ test('dropped DXF schema works without cad_plan_id or mobileApp_plan/motor table
     name: 'Plano Sin DXF', owner_username: 'company_owner', draft_of_id: null,
   }];
   const insertedMarkers = [];
+  const insertedPlans = [];
+  const updatedBaseStates = [];
   const exec = async (sql, args = []) => {
     const s = sql.replace(/\s+/g, ' ').trim();
     queries.push(s);
@@ -562,6 +564,10 @@ test('dropped DXF schema works without cad_plan_id or mobileApp_plan/motor table
     }
     if (s.includes('information_schema.columns')) return [{ column_name: 'auto_save' }, { column_name: 'sector_id' }];
     if (s.startsWith('SELECT id, cloud_key, workbook_id FROM')) return pdfPlans;
+    if (s.startsWith('UPDATE') && s.includes('mobileApp_pdfplan"')) {
+      updatedBaseStates.push(args[11]);
+      return [];
+    }
     if (s.startsWith('SELECT id, page, x, y, label')) return [];
     if (s.startsWith('SELECT id FROM') && s.includes('auth_user')) return [{ id: 1 }];
     if (s.includes('mobileApp_buttoncategory')) return [{ id: '44444444-4444-4444-8444-444444444444' }];
@@ -606,6 +612,8 @@ test('dropped DXF schema works without cad_plan_id or mobileApp_plan/motor table
   await repairs.syncPublishedProject(ownerUser, { unsafe: exec }, op, { source: { id: 'pdf_nodxf' }, workbook: { id: 'wb_nodxf' } }, 'rev1');
   assert.equal(insertedMarkers.length, 1);
   assert.equal(insertedMarkers[0].workbook_id, 55);
+  assert.equal(updatedBaseStates.length, 1);
+  assert.equal(updatedBaseStates[0].mobile_workbook.excel_id, 'wb_nodxf');
 
   const hist = await repairs.history(workerUser, 3);
   assert.equal(hist.items.length, 1);

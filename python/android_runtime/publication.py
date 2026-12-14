@@ -82,7 +82,7 @@ def _synchronize(work,only_ids):
             operation.save(using=alias,update_fields=['state','error']);blocked.add(operation.entity);continue
         target=(SavedProject.objects.using(alias).filter(pk=operation.payload.get('saved_id'),saved_at=operation.payload.get('saved_at'))
                 if operation.kind=='project' else SavedProject.objects.using(alias).none())
-        if operation.kind=='project' and operation.payload.get('live') and operation.state=='pending':
+        if operation.kind=='project' and operation.payload.get('live') and operation.state=='pending' and operation.attempts==0:
             newer_live=any(
                 later.payload.get('live')
                 and later.payload.get('company_id')==identity['company_id']

@@ -416,7 +416,8 @@ async function projectMetadata(user:any,id:string) {
   const [tenantPlan]=await q(
     `SELECT id,name,to_jsonb(p)->'sectors' AS sectors,display_settings,(to_jsonb(p)->>'auto_save') AS auto_save
      FROM ${table(tenantSchema,'mobileApp_pdfplan')} p
-     WHERE (cloud_origin=$1 OR cloud_key=$2) AND draft_of_id IS NULL ORDER BY imported_at DESC LIMIT 1`,
+     WHERE (cloud_origin=$1 OR cloud_key=$2) AND draft_of_id IS NULL
+     ORDER BY (cloud_key=$2) DESC, id DESC LIMIT 1`,
     [item.source,item.projectKey],
   );
   if (tenantPlan) {

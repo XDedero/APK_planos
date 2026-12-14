@@ -259,7 +259,8 @@ def state(request):
                 kind, plan_id = payload['kind'], payload['plan_id']
                 row.update(name=payload['name'], plan_kind=kind,
                            detail_url=reverse('detail_pdf' if kind == 'pdf' else 'plan_detail', args=[plan_id]),
-                           export_url=reverse('download_saved_project', args=[payload['saved_id']]))
+                           export_url=reverse('download_saved_project', args=[payload['saved_id']]),
+                           discard_url=(f"/api/native/operations/{row['id']}/discard/" if row['state'] == 'conflict' else None))
         for kind, model in (('pdf', PdfPlan), ('dxf', Plan)):
             for plan in unpublished_plans(model, request.user):
                 drafts.append({
@@ -288,6 +289,33 @@ def discard_draft(request, kind, plan_id):
     plan = get_object_or_404(unpublished_plans(plan_model(kind), request.user), pk=plan_id)
     clear_plan_files(kind, plan)
     return JsonResponse({'deleted': True, 'plan_id': plan_id})
+
+
+@require_POST
+def discard_operation(request, operation_id):
+    from .models import PendingOperation, RemoteReference
+    from mobileApp.models import PdfPlan, SavedProject
+
+    if not request.user.is_authenticated:
+        return JsonResponse({'error': 'Inicia sesión para descartar el cambio en conflicto.'}, status=401)
+    operation = PendingOperation.objects.filter(pk=operation_id, state='conflict').first()
+    if operation is None:
+        return JsonResponse({'error': 'El conflicto ya no existe o ya fue resuelto.'}, status=404)
+    entity = operation.entity
+    payload = operation.payload or {}
+    plan_id = payload.get('plan_id')
+    with transaction.atomic():
+        PendingOperation.objects.filter(pk=operation.pk, state='conflict').delete()
+        remaining = PendingOperation.objects.filter(entity=entity).exclude(state='done').exists()
+        if not remaining:
+            SavedProject.objects.filter(pdf_plan__cloud_key=entity).update(
+                cloud_status='synced', cloud_stage='done', cloud_progress=100, cloud_error='',
+            )
+            reference = RemoteReference.objects.filter(pk=entity).first()
+            if reference:
+                meta = {**(reference.metadata or {}), 'live_revision': '', 'content_revision': '', 'metadata_revision': ''}
+                RemoteReference.objects.filter(pk=entity).update(revision='', metadata=meta)
+    return JsonResponse({'discarded': True, 'entity': entity, 'plan_id': plan_id})
 
 
 @api_permissions(allow_add=True)

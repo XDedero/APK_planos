@@ -25,13 +25,14 @@ EDIT_VIEWS = {
     'update_marker', 'delete_marker', 'assign_marker_workbook', 'workbook_save',
     'assign_plan_listing', 'plan_workbook',
 }
+IMMEDIATE_BACKUP_VIEWS = {'create_marker', 'delete_marker'}
 
 
 def target(plan):
     return {'pdf_plan_id' if isinstance(plan, PdfPlan) else 'cad_plan_id': plan.pk}
 
 
-def queue_backup(state_id):
+def queue_backup(state_id, immediate=False):
     company = workspace.get()
     key = (company.company_id if company else None, state_id)
     with _lock:
@@ -85,11 +86,14 @@ def backup(state_id):
     LivePlanState.objects.filter(pk=state.pk).update(archived_revision=target_revision)
 
 
-def changed(plan, user):
+def changed(plan, user, immediate=False):
     state, _ = LivePlanState.objects.get_or_create(**target(plan))
     LivePlanState.objects.filter(pk=state.pk).update(revision=F('revision') + 1, editor=user)
     state.refresh_from_db(fields=['revision'])
-    transaction.on_commit(lambda pk=state.pk: queue_backup(pk))
+    if immediate:
+        transaction.on_commit(lambda pk=state.pk: queue_backup(pk, immediate=True))
+    else:
+        transaction.on_commit(lambda pk=state.pk: queue_backup(pk))
     return state.revision
 
 
@@ -159,9 +163,10 @@ def edit(request, view, args, kwargs):
         receipt.save(update_fields=['kind', 'plan_id'])
         response['X-Live-Applied'] = str(receipt.token)
     latest_revision = 0
+    immediate = view.__name__ in IMMEDIATE_BACKUP_VIEWS
     for related_plan in related:
         if not related_plan.draft_of_id and related_plan.auto_save:
-            latest_revision = max(latest_revision, changed(related_plan, request.user))
+            latest_revision = max(latest_revision, changed(related_plan, request.user, immediate=immediate))
     if latest_revision:
         response['X-Live-Revision'] = str(latest_revision)
     return response

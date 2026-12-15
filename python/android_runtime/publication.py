@@ -41,16 +41,26 @@ def schedule(force=False):
             _thread.start()
 
 def _loop():
+    failure_streak = 0
     while _wake.wait(30):
         _wake.clear()
         try:
             result=synchronize()
             if result.get('retry'):
+                if result.get('syncing'):
+                    delay = 1.5
+                else:
+                    failure_streak += 1
+                    delay = (2, 5, 15, 30)[min(failure_streak - 1, 3)]
                 # The event can interrupt the retry delay when a new save arrives.
-                _wake.wait(30);_wake.set()
+                _wake.wait(delay);_wake.set()
+            else:
+                failure_streak = 0
         except Exception:
             logging.getLogger(__name__).exception('Background publication failed')
-            _wake.wait(30);_wake.set()
+            failure_streak += 1
+            delay = (2, 5, 15, 30)[min(failure_streak - 1, 3)]
+            _wake.wait(delay);_wake.set()
         finally:
             from django.db import connections
             connections.close_all()
@@ -253,7 +263,7 @@ def upload_file(begin,role,path,client,progress=lambda *_:None,*,resume=True):
     progress(offset/size)
     with path.open('rb') as source:
         while offset<size:
-            source.seek(offset);chunk=source.read(min(1024*1024,size-offset))
+            source.seek(offset);chunk=source.read(min(512*1024,size-offset))
             result=client.request(route,method='PUT',binary=chunk,content_type='application/octet-stream',
                 extra_headers={'Content-Range':f'bytes {offset}-{offset+len(chunk)-1}/{size}'})
             next_offset=result.get('offset')

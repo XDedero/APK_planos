@@ -34,31 +34,55 @@ class KeepAliveHTTPSHandler(HTTPSHandler):
 
     _lock = threading.Lock()
     _pool = {}
+    _IDLE_TTL = 15.0
 
     def _borrow(self, host, timeout):
         key = (host, id(self._context))
+        now = time.monotonic()
+        expired = []
+        borrowed = None
         with self._lock:
             bucket = self._pool.get(key)
             while bucket:
-                conn = bucket.pop()
-                if conn.sock is not None:
-                    conn.timeout = timeout
-                    return conn, True
+                released_at, conn = bucket.pop()
+                if conn.sock is None or now - released_at > self._IDLE_TTL:
+                    expired.append(conn)
+                    continue
+                borrowed = conn
+                break
+        for conn in expired:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        if borrowed is not None:
+            try:
+                borrowed.timeout = timeout
+                borrowed.sock.settimeout(timeout)
+                return borrowed, True
+            except OSError:
+                try:
+                    borrowed.close()
+                except OSError:
+                    pass
         return http.client.HTTPSConnection(host, timeout=timeout, context=self._context), False
 
     def _release(self, host, conn):
         if conn is None or conn.sock is None:
             return
         key = (host, id(self._context))
+        evicted = None
         with self._lock:
             bucket = self._pool.setdefault(key, [])
             if len(bucket) < 4:
-                bucket.append(conn)
+                bucket.append((time.monotonic(), conn))
                 return
-        try:
-            conn.close()
-        except OSError:
-            pass
+            evicted = conn
+        if evicted is not None:
+            try:
+                evicted.close()
+            except OSError:
+                pass
 
     def https_open(self, req):
         host = req.host
@@ -74,16 +98,19 @@ class KeepAliveHTTPSHandler(HTTPSHandler):
             return self.do_open(http.client.HTTPSConnection, req, context=self._context)
 
         retryable = req.data is None or isinstance(req.data, (bytes, bytearray))
+        idempotent_method = req.get_method().upper() in ('GET', 'HEAD', 'PUT')
         last_exc = None
         for attempt in range(2 if retryable else 1):
             conn, reused = self._borrow(host, req.timeout)
+            sent_request = False
             try:
                 conn.request(
                     req.get_method(), req.selector, req.data, headers,
                     encode_chunked=req.has_header('Transfer-encoding'),
                 )
+                sent_request = True
                 response = conn.getresponse()
-            except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError) as exc:
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError, ssl.SSLEOFError) as exc:
                 try:
                     conn.close()
                 except OSError:
@@ -97,6 +124,9 @@ class KeepAliveHTTPSHandler(HTTPSHandler):
                     conn.close()
                 except OSError:
                     pass
+                last_exc = err
+                if reused and attempt == 0 and (not sent_request or idempotent_method):
+                    continue
                 raise URLError(err)
 
             orig_close = response.close

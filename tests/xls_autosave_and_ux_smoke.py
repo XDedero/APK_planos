@@ -511,8 +511,8 @@ def run():
         pdf_bytes = build_pdf_bytes()
         with patch('android_runtime.publication.SessionClient', FakeClient), \
                 patch('android_runtime.publication.schedule', lambda: None), \
-                patch('mobileApp.live_plans.queue_backup', lambda pk: None), \
-                patch('android_runtime.hooks.android_queue_backup', lambda pk: None), \
+                patch('mobileApp.live_plans.queue_backup', lambda pk, immediate=False: None), \
+                patch('android_runtime.hooks.android_queue_backup', lambda pk, immediate=False: None), \
                 patch('android_runtime.cloud.request', side_effect=fake_cloud_request):
             engine.upload_chunk('a' * 32, base64.b64encode(pdf_bytes).decode())
             imported = call('/api/pdf/plans/import/', multipart=[

@@ -209,6 +209,11 @@ def saved_projects(request):
     project_list = list(projects)
     pdf_ids = [item.pdf_plan_id for item in project_list if item.pdf_plan_id]
     cad_ids = [item.cad_plan_id for item in project_list if item.cad_plan_id]
+    if status_only:
+        if 'pdf' in availability and availability['pdf']['id'] not in pdf_ids:
+            pdf_ids.append(availability['pdf']['id'])
+        if 'dxf' in availability and availability['dxf']['id'] not in cad_ids:
+            cad_ids.append(availability['dxf']['id'])
     live_states = {}
     if pdf_ids or cad_ids:
         from django.db.models import Q
@@ -220,6 +225,11 @@ def saved_projects(request):
                 live_states[('pdf', st['pdf_plan_id'])] = (st['revision'], st['archived_revision'])
             if st['cad_plan_id']:
                 live_states[('dxf', st['cad_plan_id'])] = (st['revision'], st['archived_revision'])
+    if status_only:
+        for kind, state in availability.items():
+            rev, arch = live_states.get((kind, state['id']), (0, 0))
+            state['live_revision'] = rev
+            state['live_archived_revision'] = arch
     # Check working plans as well as saved copies: a newly imported plan is
     # intentionally absent from the library until the user saves it.
     return JsonResponse({'plans': [saved_data(saved, request.user, live_states) for saved in project_list

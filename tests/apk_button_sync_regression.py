@@ -409,6 +409,363 @@ try:
         check=True,
     )
     print('[OK] 6. pdf-viewer.js colorMarker safely handles empty, null, and non-hex colors')
+
+    # 7. KeepAliveHTTPSHandler socket timeout propagation, idle eviction, and stale socket retry
+    import email.message
+    import http.client
+    import socket
+    import time as _time
+    import urllib.request
+    from android_runtime.cloud import KeepAliveHTTPSHandler
+
+    handler = KeepAliveHTTPSHandler()
+    s1, s2 = socket.socketpair()
+    s_exp1, s_exp2 = socket.socketpair()
+    s_retry1, s_retry2 = socket.socketpair()
+    try:
+        s1.settimeout(6.0)
+        pooled_conn = http.client.HTTPSConnection('cloud.example.com', timeout=6)
+        pooled_conn.sock = s1
+        handler._release('cloud.example.com', pooled_conn)
+        borrowed, reused = handler._borrow('cloud.example.com', 120)
+        assert reused is True and borrowed is pooled_conn
+        assert borrowed.timeout == 120
+        assert borrowed.sock.gettimeout() is not None and abs(borrowed.sock.gettimeout() - 120.0) < 0.05
+
+        expired_conn = http.client.HTTPSConnection('expired.example.com', timeout=6)
+        expired_conn.sock = s_exp1
+        exp_key = ('expired.example.com', id(handler._context))
+        with handler._lock:
+            handler._pool[exp_key] = [(_time.monotonic() - handler._IDLE_TTL - 1.0, expired_conn)]
+        fresh_after_exp, reused_after_exp = handler._borrow('expired.example.com', 30)
+        assert reused_after_exp is False and fresh_after_exp is not expired_conn
+        assert s_exp1.fileno() == -1
+        fresh_after_exp.close()
+
+        for exc_factory in (
+            lambda: http.client.RemoteDisconnected('Remote end closed connection without response'),
+            lambda: BrokenPipeError(32, 'Broken pipe'),
+        ):
+            retry_handler = KeepAliveHTTPSHandler()
+            stale_conn = http.client.HTTPSConnection('retry.example.com', timeout=8)
+            s_tmp, s_peer = socket.socketpair()
+            try:
+                s_tmp.settimeout(8.0)
+                stale_conn.sock = s_tmp
+                calls = []
+
+                def stale_request(*args, **kwargs):
+                    calls.append(('stale', args[0]))
+                    raise exc_factory()
+
+                stale_conn.request = stale_request
+                retry_handler._release('retry.example.com', stale_conn)
+
+                class FreshConn:
+                    def __init__(self, host, timeout=None, context=None):
+                        self.host = host
+                        self.timeout = timeout
+                        self.sock = None
+
+                    def request(self, method, url, body=None, headers=None, encode_chunked=False):
+                        calls.append(('fresh', method))
+
+                    def getresponse(self):
+                        class _Resp:
+                            status = 200
+                            reason = 'OK'
+                            version = 11
+                            headers = email.message.Message()
+                            msg = headers
+                            will_close = True
+                            fp = None
+
+                            def isclosed(self):
+                                return True
+
+                            def read(self, amt=None):
+                                return b'{"ok":true}'
+
+                            def close(self):
+                                pass
+
+                        return _Resp()
+
+                    def close(self):
+                        pass
+
+                req = urllib.request.Request(
+                    'https://retry.example.com/publications/begin',
+                    data=b'{"operation_id":"op-1"}',
+                    headers={'Content-Type': 'application/json'},
+                    method='POST',
+                )
+                req.timeout = 120
+                with patch('android_runtime.cloud.http.client.HTTPSConnection', FreshConn):
+                    resp = retry_handler.https_open(req)
+                    assert resp.status == 200 and resp.read() == b'{"ok":true}'
+                assert calls == [('stale', 'POST'), ('fresh', 'POST')], calls
+                stale_conn.sock = None
+            finally:
+                for sock in (s_tmp, s_peer):
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+    finally:
+        with handler._lock:
+            for pool_key in list(handler._pool.keys()):
+                if pool_key[0] in {'cloud.example.com', 'expired.example.com', 'retry.example.com'}:
+                    handler._pool.pop(pool_key, None)
+        for sock in (s1, s2, s_exp1, s_exp2, s_retry1, s_retry2):
+            try:
+                sock.close()
+            except OSError:
+                pass
+    print('[OK] 7. KeepAliveHTTPSHandler propagates borrow timeout, evicts expired sockets, and retries stale connections')
+
+    # 8. Adding buttons with Excel (.xlsx single/multi-sheet, .xls, direct multipart) & >512 KB chunked publication
+    from django.conf import settings as django_settings
+    from django.test import Client
+    from mobileApp.models import SavedProject
+
+    allowed_host = next((h for h in getattr(django_settings, 'ALLOWED_HOSTS', []) if h and h != '*'), '127.0.0.1')
+    django_client = Client(HTTP_HOST=allowed_host)
+
+    def make_xlsx_bytes(sheet_specs):
+        book = Workbook()
+        first = True
+        for sheet_title, rows in sheet_specs:
+            sheet = book.active if first else book.create_sheet(sheet_title)
+            if first:
+                sheet.title = sheet_title
+                first = False
+            for r_idx, row_vals in enumerate(rows, start=1):
+                for c_idx, val in enumerate(row_vals, start=1):
+                    sheet.cell(row=r_idx, column=c_idx, value=val)
+        buf = io.BytesIO()
+        book.save(buf)
+        book.close()
+        return buf.getvalue()
+
+    single_xlsx = make_xlsx_bytes([('FichaUnica', [['Equipo', 'BOMBA-1'], ['Potencia', 15]])])
+    multi_xlsx = make_xlsx_bytes([
+        ('Resumen', [['Motor', 'M-100']]),
+        ('Electrico', [['Corriente', 42], ['Voltaje', 380]]),
+    ])
+    direct_xlsx = make_xlsx_bytes([('Directo', [['Tag', 'P-202'], ['Estado', 'Operativo']])])
+    xml_xls = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<?mso-application progid="Excel.Sheet"?>'
+        '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" '
+        'xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">'
+        '<Worksheet ss:Name="HojaXLS"><Table>'
+        '<Row><Cell><Data ss:Type="String">Motor XLS</Data></Cell>'
+        '<Cell><Data ss:Type="Number">77</Data></Cell></Row>'
+        '</Table></Worksheet></Workbook>'
+    ).encode('utf-8')
+
+    # (a) Pre-staged single-sheet .xlsx
+    st1 = django_client.post('/api/pdf/workbooks/stage-upload/', {
+        'file': SimpleUploadedFile('single.xlsx', single_xlsx, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'),
+    })
+    assert st1.status_code in (200, 201), st1.content
+    st1_data = st1.json()
+    m1 = django_client.post(
+        ref_plan['markers_url'],
+        data=json.dumps({
+            'page': 1, 'x': 0.15, 'y': 0.25, 'label': 'Btn Excel Single',
+            'origin': 'upload', 'category_id': str(cat.pk),
+            'staged_file_id': st1_data['staged_file_id'],
+            'source_sheet': 'FichaUnica',
+            'maintenance': {'last_date': '2026-10-01', 'interval': 3, 'unit': 'months'},
+        }),
+        content_type='application/json',
+        HTTP_X_LIVE_PLAN=f'pdf/{cloud_key}',
+        HTTP_X_LIVE_TOKEN=str(uuid4()),
+    )
+    assert m1.status_code == 201, m1.content
+
+    # (b) Pre-staged multi-sheet .xlsx
+    st2 = django_client.post('/api/pdf/workbooks/stage-upload/', {
+        'file': SimpleUploadedFile('multi.xlsx', multi_xlsx, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'),
+    })
+    assert st2.status_code in (200, 201), st2.content
+    st2_data = st2.json()
+    assert len(st2_data.get('sheets') or []) == 2, st2_data
+    m2 = django_client.post(
+        ref_plan['markers_url'],
+        data=json.dumps({
+            'page': 1, 'x': 0.25, 'y': 0.35, 'label': 'Btn Excel Multi',
+            'origin': 'upload', 'category_id': str(cat.pk),
+            'staged_file_id': st2_data['staged_file_id'],
+            'source_sheet': 'Electrico',
+            'maintenance': {'last_date': '2026-10-01', 'interval': 3, 'unit': 'months'},
+        }),
+        content_type='application/json',
+        HTTP_X_LIVE_PLAN=f'pdf/{cloud_key}',
+        HTTP_X_LIVE_TOKEN=str(uuid4()),
+    )
+    assert m2.status_code == 201, m2.content
+    m2_marker = m2.json()['marker']
+    m2_wb = m2_marker.get('workbook') or {}
+    if m2_wb.get('select_source_url'):
+        sel2 = django_client.post(
+            m2_wb['select_source_url'],
+            data=json.dumps({
+                'action': 'select_source',
+                'source_workbook_id': m2_wb['id'],
+                'source_sheet': 'Electrico',
+            }),
+            content_type='application/json',
+            HTTP_X_LIVE_PLAN=f'pdf/{cloud_key}',
+            HTTP_X_LIVE_TOKEN=str(uuid4()),
+        )
+        assert sel2.status_code == 200, sel2.content
+        assert sel2.json()['marker'].get('source_sheet') == 'Electrico', sel2.json()
+
+    # (c) Pre-staged .xls
+    st3 = django_client.post('/api/pdf/workbooks/stage-upload/', {
+        'file': SimpleUploadedFile('legacy.xls', xml_xls, content_type='application/vnd.ms-excel'),
+    })
+    assert st3.status_code in (200, 201), st3.content
+    st3_data = st3.json()
+    m3 = django_client.post(
+        ref_plan['markers_url'],
+        data=json.dumps({
+            'page': 1, 'x': 0.35, 'y': 0.45, 'label': 'Btn Excel XLS',
+            'origin': 'upload', 'category_id': str(cat.pk),
+            'staged_file_id': st3_data['staged_file_id'],
+            'source_sheet': st3_data['sheets'][0] if st3_data.get('sheets') else 'HojaXLS',
+            'maintenance': {'last_date': '2026-10-01', 'interval': 3, 'unit': 'months'},
+        }),
+        content_type='application/json',
+        HTTP_X_LIVE_PLAN=f'pdf/{cloud_key}',
+        HTTP_X_LIVE_TOKEN=str(uuid4()),
+    )
+    assert m3.status_code == 201, m3.content
+
+    # (d) Direct multipart upload (File without staged_file_id)
+    m4 = django_client.post(
+        ref_plan['markers_url'],
+        data={
+            'placement': json.dumps({
+                'page': 1, 'x': 0.45, 'y': 0.55, 'label': 'Btn Excel Directo',
+                'origin': 'upload', 'category_id': str(cat.pk),
+                'maintenance': {'last_date': '2026-10-01', 'interval': 3, 'unit': 'months'},
+            }),
+            'file': SimpleUploadedFile('directo.xlsx', direct_xlsx, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'),
+        },
+        HTTP_X_LIVE_PLAN=f'pdf/{cloud_key}',
+        HTTP_X_LIVE_TOKEN=str(uuid4()),
+    )
+    assert m4.status_code == 201, m4.content
+
+    # (e) Ensure chunked workbook upload (>512 KB -> 2+ aligned PUT chunks) & synchronize cleanly
+    import base64
+    rng = os.urandom
+    heavy_rows = [
+        [f'Item {i}', base64.b64encode(rng(192)).decode('ascii')]
+        for i in range(3600)
+    ]
+    heavy_xlsx = make_xlsx_bytes([('DatosPesados', heavy_rows)])
+    assert len(heavy_xlsx) > 512 * 1024, len(heavy_xlsx)
+    st5 = django_client.post('/api/pdf/workbooks/stage-upload/', {
+        'file': SimpleUploadedFile('pesado.xlsx', heavy_xlsx, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'),
+    })
+    assert st5.status_code in (200, 201), st5.content
+    st5_data = st5.json()
+    m5 = django_client.post(
+        ref_plan['markers_url'],
+        data=json.dumps({
+            'page': 1, 'x': 0.55, 'y': 0.65, 'label': 'Btn Excel Pesado',
+            'origin': 'upload', 'category_id': str(cat.pk),
+            'staged_file_id': st5_data['staged_file_id'],
+            'source_sheet': 'DatosPesados',
+            'maintenance': {'last_date': '2026-10-01', 'interval': 3, 'unit': 'months'},
+        }),
+        content_type='application/json',
+        HTTP_X_LIVE_PLAN=f'pdf/{cloud_key}',
+        HTTP_X_LIVE_TOKEN=str(uuid4()),
+    )
+    assert m5.status_code == 201, m5.content
+
+    # Check status=1 availability includes live_revision/live_archived_revision BEFORE sync finishes
+    status_res = django_client.get(f"/api/projects/?status=1&pdf={ref_plan['id']}")
+    assert status_res.status_code == 200, status_res.content
+    avail = status_res.json().get('availability') or {}
+    assert avail.get('pdf', {}).get('live_revision') is not None, avail
+    assert 'live_archived_revision' in (avail.get('pdf') or {}), avail
+
+    import zipfile as _zipfile
+    media_root = Path(publication.context()['media']).resolve()
+    ready_op = None
+    for _ in range(100):
+        cand_op = PendingOperation.objects.filter(entity=cloud_key, state='pending').order_by('-created_at').first()
+        if cand_op is not None and isinstance(cand_op.payload, dict) and cand_op.payload.get('content'):
+            arch = (media_root / cand_op.payload['content']).resolve()
+            if arch.exists():
+                try:
+                    with _zipfile.ZipFile(arch) as zf:
+                        mf = json.loads(zf.read('manifest.json'))
+                        lbls = {m.get('label') for m in mf.get('markers', [])}
+                        if 'Btn Excel Pesado' in lbls:
+                            ready_op = cand_op
+                            break
+                except Exception:
+                    pass
+        _time.sleep(0.05)
+    assert ready_op is not None, 'PendingOperation archive with Btn Excel Pesado did not materialize in time'
+
+    chunk_ranges = []
+    commit_payload = {}
+
+    class ChunkRecordingClient:
+        def __init__(self, sess):
+            self.session = sess
+
+        def request(self, path, data=None, **kwargs):
+            if path == '/publications/begin':
+                commit_payload['begin'] = data
+                return {'operation_id': data['operation_id']}
+            if '/upload/' in path:
+                headers = kwargs.get('extra_headers') or kwargs.get('headers') or {}
+                if 'Content-Range' in headers:
+                    chunk_ranges.append((path, headers['Content-Range']))
+                binary = kwargs.get('binary', b'')
+                if 'Content-Range' in headers and '/' in headers['Content-Range']:
+                    rng = headers['Content-Range'].split(' ', 1)[1].split('/', 1)[0]
+                    start_s, end_s = rng.split('-')
+                    return {'offset': int(end_s) + 1}
+                return {'offset': len(binary)}
+            if path == '/publications/commit':
+                commit_payload['commit'] = data
+                return {
+                    'id': pdf_drive_id, 'projectKey': cloud_key, 'revision': 'rev-excel-chunked',
+                    'name': 'Plano Sincronizado', 'kind': 'pdf',
+                    'source': pdf_drive_id, 'workbook': xlsx_drive_id,
+                    'owner_username': 'company_owner', 'files': {'source': {'id': pdf_drive_id}, 'workbook': {'id': xlsx_drive_id}},
+                }
+            raise AssertionError(path)
+
+    with patch('android_runtime.publication.SessionClient', ChunkRecordingClient):
+        sync_res = publication.synchronize(publication.context())
+    wb_chunks = [rng for p, rng in chunk_ranges if p.endswith('/upload/workbook')]
+    assert len(wb_chunks) >= 2, f'Expected >=2 aligned workbook chunks (>512 KB), got {chunk_ranges}'
+    assert wb_chunks[0].startswith('bytes 0-524287/'), wb_chunks[0]
+    manifest_markers = {m['label']: m for m in commit_payload['begin']['manifest']['markers']}
+    for expected_label in ('Btn Excel Single', 'Btn Excel Multi', 'Btn Excel XLS', 'Btn Excel Directo', 'Btn Excel Pesado'):
+        assert expected_label in manifest_markers, manifest_markers.keys()
+    manifest_sheets = {s.get('name') for s in commit_payload['begin']['manifest']['sheets']}
+    assert 'Electrico' in manifest_sheets and len(manifest_sheets) >= 5, manifest_sheets
+    saved_obj = SavedProject.objects.filter(pdf_plan_id=ref_plan['id']).first()
+    assert saved_obj is not None and saved_obj.cloud_status == 'synced', getattr(saved_obj, 'cloud_status', None)
+
+    subprocess.run(
+        ['node', '--check', str(ROOT / 'android/app/src/main/assets/static/mobileApp/project-workflow.js')],
+        check=True,
+    )
+    print('[OK] 8. Excel button imports (.xlsx single/multi, .xls, multipart), >512KB chunked sync, and availability check passed')
 finally:
     from django.db import connections
     import logging

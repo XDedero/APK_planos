@@ -388,13 +388,16 @@
         positionAutoSaveBar();
         autoSaveHideTimer = setTimeout(() => { if (autoSaveJobId === jobId) hideAutoSaveBar(); }, hideAfterMs);
     }
+    function isRetryableCloudError(message) {
+        return /sin conexión con la nube|no se pudo completar el envío|otra operación en curso|no se pudo conectar al servicio compartido|servidor temporalmente/i.test(String(message || ''));
+    }
     async function awaitAutoSaveCloud(jobId, plan, targetRevision, startedAt, doneLabel) {
         const kind = plan.kind;
         const originalId = plan.original_plan_id || plan.id;
         const statusUrl = `/api/projects/?status=1&${encodeURIComponent(kind)}=${encodeURIComponent(originalId)}`;
         const deadline = Date.now() + 120_000;
         const pollDelays = [150, 150, 200, 250, 400];
-        let uploadedSince = 0, pollIndex = 0;
+        let uploadedSince = 0, pollIndex = 0, errorGraceUntil = 0;
         while (autoSaveJobId === jobId && Date.now() < deadline) {
             const delayMs = pollDelays[Math.min(pollIndex++, pollDelays.length - 1)];
             await new Promise(resolve => setTimeout(resolve, delayMs));
@@ -403,14 +406,29 @@
                 const data = await request(statusUrl);
                 if (autoSaveJobId !== jobId) return;
                 const saved = (data.plans || []).find(item => item.kind === kind && item.plan_id === originalId);
+                const avail = data.availability?.[kind];
                 if (!saved) {
-                    if ((!targetRevision && performance.now() - startedAt > 1200) || (performance.now() - startedAt > 3000)) {
+                    const liveRev = Number(avail?.live_revision || 0);
+                    const liveArch = Number(avail?.live_archived_revision || 0);
+                    const backupPending = liveRev > liveArch || (targetRevision && liveArch < targetRevision);
+                    if (backupPending) {
+                        autoSaveProgressEl.value = 25;
+                        autoSaveDetailEl.textContent = 'Preparando archivos para la nube…';
+                        continue;
+                    }
+                    if ((!targetRevision && performance.now() - startedAt > 1200) || (performance.now() - startedAt > 5000)) {
                         finishAutoSaveBar(jobId, 'done', { label: doneLabel, elapsedMs: performance.now() - startedAt });
                         return;
                     }
                     continue;
                 }
                 if (saved.cloud_status === 'error') {
+                    if (isRetryableCloudError(saved.cloud_error) && (!errorGraceUntil || Date.now() < errorGraceUntil)) {
+                        errorGraceUntil ||= Date.now() + 6500;
+                        autoSaveProgressEl.value = Math.max(40, autoSaveProgressEl.value || 40);
+                        autoSaveDetailEl.textContent = 'Reintentando conexión con la nube…';
+                        continue;
+                    }
                     finishAutoSaveBar(jobId, 'error', {
                         detail: saved.cloud_error || 'Error al subir a la nube.',
                         elapsedMs: performance.now() - startedAt,
@@ -418,6 +436,7 @@
                     });
                     return;
                 }
+                errorGraceUntil = 0;
                 const archived = Number(saved.live_archived_revision || 0);
                 if (targetRevision && archived < targetRevision) {
                     autoSaveProgressEl.value = 35;

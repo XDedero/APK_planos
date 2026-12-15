@@ -147,7 +147,16 @@ def _synchronize(work,only_ids):
                 continue
             if operation.kind!='project':raise CloudError('Esta sincronización no es un guardado de plano. Se conserva pendiente para revisar su adaptación.',409)
             receipt=publish_project(operation,work,client,progress,first_attempt=(operation.attempts<=1))
-            RemoteReference.objects.using(alias).update_or_create(pk=operation.entity,defaults={'revision':receipt['revision'],'metadata':receipt})
+            prior_ref=RemoteReference.objects.using(alias).filter(pk=operation.entity).first()
+            merged_meta=dict(prior_ref.metadata or {}) if prior_ref and isinstance(prior_ref.metadata,dict) else {}
+            merged_meta.update(receipt)
+            receipt_files=receipt.get('files') or {}
+            src_info=receipt_files.get('source') or {}
+            wb_info=receipt_files.get('workbook') or {}
+            if src_info.get('md5Checksum'):merged_meta['source_md5']=src_info['md5Checksum']
+            if src_info.get('size'):merged_meta['source_size']=int(src_info['size'])
+            if wb_info.get('md5Checksum'):merged_meta['workbook_md5']=wb_info['md5Checksum']
+            RemoteReference.objects.using(alias).update_or_create(pk=operation.entity,defaults={'revision':receipt['revision'],'metadata':merged_meta})
             target.update(cloud_status='synced',cloud_stage='done',cloud_progress=100,cloud_error='',cloud_receipt=receipt)
             PdfPlan.objects.using(alias).filter(
                 Q(pk=operation.payload['plan_id']) | Q(draft_of_id=operation.payload['plan_id'])

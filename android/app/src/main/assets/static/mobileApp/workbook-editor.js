@@ -98,6 +98,9 @@
             this.pending = new Map();
             this.offlineDraft = new Map();
             this.tiles = new Map();
+            this.openCache = new Map();
+            this.prefetchInflight = new Map();
+            this.currentSheetRevision = '';
             this.inflight = new Map();
             this.sheetPositions = new Map();
             this.epoch = 0;
@@ -325,7 +328,104 @@
             this.panel.classList.toggle('is-readonly', !this.canEdit);
         }
 
-        async open(metadata) {
+        cacheBaseUrl(metadata) {
+            return String(metadata?.metadata_url || (metadata?.id ? `/api/pdf/workbooks/${metadata.id}/metadata/` : '')).split('?')[0];
+        }
+
+        cacheKey(metadata, sheet = '') {
+            const base = this.cacheBaseUrl(metadata);
+            const targetSheet = sheet || metadata?.preferred_sheet || '';
+            return base ? `${base}::${targetSheet}` : '';
+        }
+
+        expectedSheetRevision(metadata, sheet = '') {
+            const targetSheet = sheet || metadata?.preferred_sheet || '';
+            return String(metadata?.sheet_revision || (targetSheet && metadata?.sheet_revisions?.[targetSheet]) || '');
+        }
+
+        cachedSheetRevision(fresh, sheet = '') {
+            const targetSheet = sheet || fresh?.preferred_sheet || '';
+            const match = fresh?.sheets?.find((item) => item.name === targetSheet) || fresh?.sheets?.[0];
+            return String(match?.sheet_revision || fresh?.sheet_revision || '');
+        }
+
+        cacheEntryMatches(entry, metadata, sheet = '') {
+            if (!entry || !metadata) return false;
+            const nextSheetRev = this.expectedSheetRevision(metadata, sheet);
+            if (nextSheetRev && entry.sheetRevision) return nextSheetRev === entry.sheetRevision;
+            return Boolean(metadata.revision && entry.revision === metadata.revision);
+        }
+
+        storeCache(metadata, sheet, fresh, tiles = null) {
+            if (!fresh || this.context === 'piece-import' || this.pieceEdit) return;
+            const key = this.cacheKey(metadata || fresh, sheet);
+            if (!key) return;
+            const savedTiles = new Map();
+            if (tiles) {
+                for (const [tileKey, cellMap] of tiles) savedTiles.set(tileKey, new Map(cellMap));
+            }
+            if (!this.openCache.has(key) && this.openCache.size >= 16) {
+                const oldest = this.openCache.keys().next().value;
+                if (oldest) this.openCache.delete(oldest);
+            }
+            this.openCache.delete(key);
+            this.openCache.set(key, {
+                baseUrl: this.cacheBaseUrl(metadata || fresh),
+                sheet: sheet || fresh?.preferred_sheet || '',
+                revision: fresh.revision || metadata?.revision || '',
+                sheetRevision: this.cachedSheetRevision(fresh, sheet || fresh?.preferred_sheet) || this.expectedSheetRevision(metadata, sheet),
+                fresh,
+                tiles: savedTiles,
+            });
+        }
+
+        invalidateCache(metadata = null, sheetOnly = '') {
+            if (!metadata) {
+                this.openCache.clear();
+                this.prefetchInflight.clear();
+                return;
+            }
+            const base = this.cacheBaseUrl(metadata);
+            if (!base) return;
+            for (const [key, entry] of this.openCache) {
+                if (entry.baseUrl === base && (!sheetOnly || entry.sheet === sheetOnly || !entry.sheet)) {
+                    this.openCache.delete(key);
+                }
+            }
+            for (const key of this.prefetchInflight.keys()) {
+                if (key.startsWith(`${base}::`) && (!sheetOnly || key.endsWith(`::${sheetOnly}`) || key.endsWith('::'))) {
+                    this.prefetchInflight.delete(key);
+                }
+            }
+        }
+
+        prefetch(metadata) {
+            if (!metadata || (!metadata.metadata_url && !metadata.id)) return Promise.resolve(null);
+            const sheet = metadata.preferred_sheet || '';
+            const key = this.cacheKey(metadata, sheet);
+            if (!key) return Promise.resolve(null);
+            const existing = this.openCache.get(key);
+            if (this.cacheEntryMatches(existing, metadata, sheet)) return Promise.resolve(existing.fresh);
+            if (this.prefetchInflight.has(key)) return this.prefetchInflight.get(key);
+            const url = metadata.metadata_url || `/api/pdf/workbooks/${metadata.id}/metadata/`;
+            const promise = this.request(url).then((fresh) => {
+                if (fresh) {
+                    const cachedTiles = new Map();
+                    const prevTiles = this.tiles;
+                    this.tiles = cachedTiles;
+                    this.seedInitialTile(fresh.initial_tile);
+                    this.tiles = prevTiles;
+                    this.storeCache(metadata, sheet, fresh, cachedTiles);
+                }
+                return fresh;
+            }).catch(() => null).finally(() => {
+                if (this.prefetchInflight.get(key) === promise) this.prefetchInflight.delete(key);
+            });
+            this.prefetchInflight.set(key, promise);
+            return promise;
+        }
+
+        async open(metadata, { forceFresh = false } = {}) {
             if (this.visible && !(await this.requestClose())) return false;
             const epoch = ++this.epoch;
             this.returnFocus = document.activeElement;
@@ -355,6 +455,7 @@
             this.staleRevision = false;
             this.formulaTarget = null;
             this.sheet = null;
+            this.currentSheetRevision = '';
             this.fitMode = null;
             this.zoom = 1;
             this.previousBodyOverflow = document.body.style.overflow;
@@ -364,7 +465,22 @@
             this.setStatus('Abriendo libro Excel…');
             this.closeButton.focus();
             try {
-                const fresh = await this.request(metadata.metadata_url || `/api/pdf/workbooks/${metadata.id}/metadata/`);
+                const requestedSheet = metadata.preferred_sheet || '';
+                const key = this.cacheKey(metadata, requestedSheet);
+                const cached = !forceFresh && this.context !== 'piece-import' && !this.pieceEdit && key ? this.openCache.get(key) : null;
+                let fresh = null;
+                if (this.cacheEntryMatches(cached, metadata, requestedSheet)) {
+                    fresh = {
+                        ...cached.fresh,
+                        revision: metadata.revision || cached.fresh.revision,
+                        metadata_url: metadata.metadata_url || cached.fresh.metadata_url,
+                    };
+                    for (const [tileKey, cellMap] of cached.tiles) this.tiles.set(tileKey, new Map(cellMap));
+                } else {
+                    const inflightPrefetch = !forceFresh && key ? this.prefetchInflight.get(key) : null;
+                    if (inflightPrefetch) fresh = await inflightPrefetch;
+                    if (!fresh) fresh = await this.request(metadata.metadata_url || `/api/pdf/workbooks/${metadata.id}/metadata/`);
+                }
                 if (epoch !== this.epoch || !this.visible) return false;
                 this.metadata = fresh;
                 this.offlineDraft.clear();
@@ -374,9 +490,12 @@
                 this.applyPermissions();
                 this.filename.textContent = fresh.name;
                 this.populateSheets();
-                this.seedInitialTile(fresh.initial_tile);
-                await this.changeSheet(this.visibleSheets().find((sheet) => sheet.name === metadata.preferred_sheet)?.name || this.visibleSheets()[0]?.name);
+                if (!this.tiles.size) this.seedInitialTile(fresh.initial_tile);
+                const targetSheet = this.visibleSheets().find((sheet) => sheet.name === metadata.preferred_sheet)?.name || this.visibleSheets()[0]?.name;
+                await this.changeSheet(targetSheet);
                 if (epoch !== this.epoch || !this.visible) return false;
+                this.currentSheetRevision = this.cachedSheetRevision(fresh, this.sheet || requestedSheet) || this.expectedSheetRevision(metadata, this.sheet || requestedSheet);
+                this.storeCache(metadata, this.sheet || requestedSheet, fresh, this.tiles);
                 if (this.canEdit && this.selectSourceUrl) {
                     this.sheetSelect.setAttribute('aria-label', 'Hoja que se incorporará al guardar el plano');
                     this.setStatus(`Se incorporará «${this.sheet}» al guardar el plano. Puede elegir otra hoja en el menú.`);
@@ -419,6 +538,9 @@
             this.commitAll();
             if (!force && this.busy) { this.setStatus('Espere a que termine la operación antes de cerrar.'); return false; }
             if (!force && (this.hasUnsavedChanges || this.pieceUnpublished)) return false;
+            if (!this.staleRevision && !this.hasUnsavedChanges && this.metadata && this.sheet) {
+                this.storeCache(this.metadata, this.sheet, this.metadata, this.tiles);
+            }
             this.visible = false;
             this.epoch += 1;
             clearTimeout(this.autoSaveTimer);
@@ -431,6 +553,7 @@
             this.selectSourceUrl = '';
             this.removeMarker = null;
             this.sheet = null;
+            this.currentSheetRevision = '';
             this.pending.clear();
             this.tiles.clear();
             this.inflight.clear();
@@ -600,6 +723,7 @@
             if (this.sheet) this.sheetPositions.set(this.sheet, { top: this.viewport.scrollTop, left: this.viewport.scrollLeft, row: this.selectedRow, col: this.selectedCol, zoom: this.zoom, fitMode: this.fitMode, formMode: this.formMode });
             if (!(await this.ensureSheetLayout(name)) || epoch !== this.epoch || !this.visible) return;
             this.sheet = name;
+            this.currentSheetRevision = this.cachedSheetRevision(this.metadata, name) || this.expectedSheetRevision(this.metadata, name);
             this.applyPermissions();
             this.addressDirty = false;
             this.sheetSelect.value = name;
@@ -1126,12 +1250,14 @@
                     const draft=await window.relOffline.draftsFor(result);
                     for(const edit of draft?.body.edits||[]) this.offlineDraft.set(this.cellKey(edit.sheet,edit.row,edit.col),edit);
                 } else {
+                    this.invalidateCache(this.metadata, this.sheet);
                     this.prepareLayout();
                     this.tiles.clear();
                     this.seedInitialTile(result.initial_tile);
                     this.inflight.clear();
                     this.populateSheets();
                     this.sheetSelect.value = this.sheet;
+                    this.currentSheetRevision = this.cachedSheetRevision(result, this.sheet);
                 }
                 const plan = window.projectWorkspace?.active?.plan;
                 const savedForPlan = this.metadata.id === plan?.workbook?.id || this.context === 'button-source';
@@ -1183,12 +1309,14 @@
                     body: JSON.stringify({ revision: this.metadata.revision, edits, operations: [operation], sheet: this.sheet, context: this.context }),
                 });
                 if (epoch !== this.epoch || !this.visible) return;
+                this.invalidateCache(this.metadata, this.sheet);
                 this.metadata = result;
                 this.applyPermissions();
                 this.prepareLayout();
                 this.tiles.clear();
                 this.seedInitialTile(result.initial_tile);
                 this.inflight.clear();
+                this.currentSheetRevision = this.cachedSheetRevision(result, this.sheet);
                 this.rowCount = Math.min(MAX_ROWS, Math.max(this.rowCount, this.currentSheet().rows + 30));
                 this.colCount = Math.min(MAX_COLUMNS, Math.max(this.colCount, this.currentSheet().columns + 5));
                 this.selectCell(isRow ? index : motorListing ? 7 : this.selectedRow, isRow ? motorListing ? 3 : this.selectedCol : index);
@@ -1200,12 +1328,14 @@
 
         notifySaved(metadata) {
             if (this.pieceEdit) { this.pieceUnpublished = true; this.updatePending(); return; }
+            this.invalidateCache(metadata || this.metadata, this.sheet);
             try { this.onSaved?.(metadata); } catch (_) { /* A host callback must not hide a successful save. */ }
             document.dispatchEvent(new CustomEvent('workbook:saved', { detail: metadata }));
         }
 
         markStale() {
             this.staleRevision = true;
+            this.invalidateCache(this.metadata);
             this.setStatus('Otro usuario guardó cambios en este Excel. Sus cambios siguen aquí. Copie los valores que necesite y use Recargar para abrir la versión actual.', 'error');
             this.rowButton.disabled = true;
             this.colButton.disabled = true;
@@ -1217,8 +1347,29 @@
         refreshLive(plan) {
             if (!this.visible || this.busy || this.hasUnsavedChanges || this.activeEdit || this.formulaDirty || this.pieceEdit || this.context === 'piece-import') return;
             const books = [plan.workbook, plan.listing, ...(plan.markers || plan.motors || []).map(button => button.workbook || button.excel)];
-            const book = books.find(item => item?.id === this.metadata?.id);
-            if (book && book.revision !== this.metadata.revision) this.reload();
+            const matchedBooks = books.filter(item => item?.id === this.metadata?.id);
+            if (!matchedBooks.length) return;
+            const latestBook = matchedBooks[0];
+            if (latestBook.revision === this.metadata.revision) return;
+            const curSheet = this.sheet || this.metadata.preferred_sheet || '';
+            const nextSheetRev = (curSheet && plan.sheet_revisions?.[curSheet])
+                || (curSheet && matchedBooks.find(item => (item.preferred_sheet || '') === curSheet)?.sheet_revision)
+                || latestBook.sheet_revision
+                || '';
+            if (nextSheetRev && this.currentSheetRevision && nextSheetRev === this.currentSheetRevision) {
+                this.metadata.revision = latestBook.revision;
+                if (plan.sheet_revisions) {
+                    const base = this.cacheBaseUrl(this.metadata);
+                    for (const [key, entry] of this.openCache) {
+                        if (entry.baseUrl === base && entry.sheet && plan.sheet_revisions[entry.sheet] && plan.sheet_revisions[entry.sheet] !== entry.sheetRevision) {
+                            this.openCache.delete(key);
+                        }
+                    }
+                }
+                return;
+            }
+            this.invalidateCache(this.metadata, curSheet);
+            this.reload();
         }
 
         async reload() {
@@ -1228,12 +1379,13 @@
             if (this.hasUnsavedChanges &&
                 !(await window.confirmAppAction('Recargar ficha', 'Al recargar se descartarán los cambios sin guardar.', 'Recargar ficha', { danger: true }))) return;
             if (epoch !== this.epoch || this.busy) return;
+            this.invalidateCache(this.metadata, this.sheet);
             const metadata = { ...this.metadata, context: this.context, preferred_sheet: this.sheet || this.metadata.preferred_sheet,
                 piece_edit:this.pieceEdit, piece_unpublished:this.pieceUnpublished,
                 piece_name:this.context === 'piece-import' ? this.pieceNameInput.value : this.pieceDraftName, piece_category_id:this.pieceCategoryId,
                 removeMarker: this.removeMarker, select_source_url: this.selectSourceUrl };
             this.close(true);
-            await this.open(metadata);
+            await this.open(metadata, { forceFresh: true });
         }
 
         async download(format = 'xlsx') {

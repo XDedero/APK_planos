@@ -1,9 +1,12 @@
 """Compose XLSX sheets at the package level, preserving drawings and charts."""
+from collections import OrderedDict
 from copy import deepcopy
+import hashlib
 from io import BytesIO
 import posixpath
 import re
 import json
+from threading import Lock
 from uuid import UUID, uuid4
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import quoteattr
@@ -588,3 +591,250 @@ def remove_sheet(content, name):
             types.remove(item)
     parts['[Content_Types].xml'] = xml(types)
     return packed({name: payload for name, payload in parts.items() if name in keep})
+
+
+_SHEET_REV_LOCK = Lock()
+_SHEET_REV_CACHE = OrderedDict()
+_MAX_SHEET_REV_CACHE = 64
+
+
+def sheet_revisions_bytes(content):
+    """Return deterministic {sheet_name: sha256_hex} per worksheet without modifying the XLSX."""
+    raw = bytes(content or b'')
+    if not raw:
+        return {}
+    wb_digest = hashlib.sha256(raw).hexdigest()
+    with _SHEET_REV_LOCK:
+        cached = _SHEET_REV_CACHE.get(wb_digest)
+        if cached is not None:
+            _SHEET_REV_CACHE.move_to_end(wb_digest)
+            return dict(cached)
+
+    with ZipFile(BytesIO(raw)) as archive:
+        names_list = archive.namelist()
+        by_lower = {item.lower(): item for item in names_list}
+        wb_member = by_lower.get('xl/workbook.xml', 'xl/workbook.xml')
+        rels_member = by_lower.get('xl/_rels/workbook.xml.rels', 'xl/_rels/workbook.xml.rels')
+        book_root = ET.fromstring(archive.read(wb_member))
+        rels_root = ET.fromstring(archive.read(rels_member))
+        rel_targets = {
+            item.get('Id'): resolve('xl/workbook.xml', (item.get('Target') or '').replace('\\', '/'))
+            for item in rels_root
+            if item.get('TargetMode') != 'External'
+        }
+
+        styles_raw = archive.read(by_lower['xl/styles.xml']) if 'xl/styles.xml' in by_lower else b''
+        theme_raw = archive.read(by_lower['xl/theme/theme1.xml']) if 'xl/theme/theme1.xml' in by_lower else b''
+        strings_raw = archive.read(by_lower['xl/sharedStrings.xml'.lower()]) if 'xl/sharedstrings.xml' in by_lower else b''
+        theme_digest = hashlib.sha256(theme_raw).digest() if theme_raw else b''
+
+        fonts = fills = borders = style_xfs = cell_xfs = dxfs = ()
+        num_fmts = {}
+        if styles_raw:
+            styles_root = ET.fromstring(styles_raw)
+            def _el_bytes(group):
+                node = styles_root.find('{' + S + '}' + group)
+                return tuple(ET.tostring(child, encoding='utf-8') for child in node) if node is not None else ()
+            fonts = _el_bytes('fonts')
+            fills = _el_bytes('fills')
+            borders = _el_bytes('borders')
+            style_xfs = _el_bytes('cellStyleXfs')
+            cell_xfs = []
+            xfs_node = styles_root.find('{' + S + '}cellXfs')
+            if xfs_node is not None:
+                for child in xfs_node:
+                    cell_xfs.append((child, ET.tostring(child, encoding='utf-8')))
+            dxfs = _el_bytes('dxfs')
+            fmts_node = styles_root.find('{' + S + '}numFmts')
+            if fmts_node is not None:
+                for child in fmts_node:
+                    fid = child.get('numFmtId')
+                    if fid is not None:
+                        num_fmts[fid] = ET.tostring(child, encoding='utf-8')
+
+        shared_strings = ()
+        if strings_raw:
+            sst_root = ET.fromstring(strings_raw)
+            shared_strings = tuple(ET.tostring(item, encoding='utf-8') for item in sst_root)
+
+        part_hashes = {}
+        def _graph_digest(part, seen):
+            if not part or part in seen:
+                return b''
+            seen.add(part)
+            actual = by_lower.get(part.lower(), part)
+            if actual not in archive.namelist():
+                return b''
+            digest = part_hashes.get(actual)
+            if digest is None:
+                digest = hashlib.sha256(archive.read(actual)).digest()
+                part_hashes[actual] = digest
+            rp = by_lower.get(relpath(actual).lower())
+            if not rp:
+                return digest
+            h = hashlib.sha256()
+            h.update(digest)
+            for rel in ET.fromstring(archive.read(rp)):
+                if rel.get('TargetMode') == 'External':
+                    h.update((rel.get('Type', '') + ':' + (rel.get('Target') or '')).encode())
+                else:
+                    dest = resolve(actual, (rel.get('Target') or '').replace('\\', '/'))
+                    h.update((rel.get('Type', '') + ':').encode())
+                    h.update(_graph_digest(dest, seen))
+            return h.digest()
+
+        def _safe_int(val):
+            try:
+                return int(val) if val is not None else None
+            except (TypeError, ValueError):
+                return None
+
+        revisions = {}
+        sheets_node = book_root.find('{' + S + '}sheets')
+        for sheet_el in (sheets_node if sheets_node is not None else ()):
+            name = sheet_el.get('name') or ''
+            rid = sheet_el.get('{' + R + '}id') or ''
+            target_part = rel_targets.get(rid, '')
+            actual_ws = by_lower.get(target_part.lower(), target_part)
+            h = hashlib.sha256()
+            h.update((sheet_el.get('state', 'visible') + '|').encode())
+            h.update(theme_digest)
+            h.update(b'|')
+            h.update(_graph_digest(actual_ws, set()))
+            if actual_ws in archive.namelist():
+                ws_root = ET.fromstring(archive.read(actual_ws))
+                used_xfs = set()
+                used_dxfs = set()
+                used_strs = set()
+                for el in ws_root.iter():
+                    local = el.tag.split('}')[-1]
+                    if local in ('c', 'row', 'col'):
+                        idx = _safe_int(el.get('s', el.get('style')))
+                        if idx is not None and idx >= 0:
+                            used_xfs.add(idx)
+                    if local == 'c' and el.get('t') == 's':
+                        v_el = el.find('{' + S + '}v')
+                        sidx = _safe_int(v_el.text if v_el is not None else None)
+                        if sidx is not None and 0 <= sidx < len(shared_strings):
+                            used_strs.add(sidx)
+                    dxf = _safe_int(el.get('dxfId'))
+                    if dxf is not None and dxf >= 0:
+                        used_dxfs.add(dxf)
+                for idx in sorted(used_xfs):
+                    if 0 <= idx < len(cell_xfs):
+                        xf_el, xf_bytes = cell_xfs[idx]
+                        h.update(b'|xf:')
+                        h.update(xf_bytes)
+                        for attr, table in (('fontId', fonts), ('fillId', fills), ('borderId', borders), ('xfId', style_xfs)):
+                            gid = _safe_int(xf_el.get(attr))
+                            if gid is not None and 0 <= gid < len(table):
+                                h.update(table[gid])
+                        nf_id = xf_el.get('numFmtId')
+                        if nf_id in num_fmts:
+                            h.update(num_fmts[nf_id])
+                for idx in sorted(used_dxfs):
+                    if 0 <= idx < len(dxfs):
+                        h.update(b'|dxf:')
+                        h.update(dxfs[idx])
+                for idx in sorted(used_strs):
+                    h.update(b'|s:')
+                    h.update(shared_strings[idx])
+            revisions[name] = h.hexdigest()
+
+    with _SHEET_REV_LOCK:
+        _SHEET_REV_CACHE[wb_digest] = dict(revisions)
+        while len(_SHEET_REV_CACHE) > _MAX_SHEET_REV_CACHE:
+            _SHEET_REV_CACHE.popitem(last=False)
+    return revisions
+
+
+def sheet_revisions_for_document(document):
+    """Compute/cache per-sheet hashes for a WorkbookDocument without unnecessary reads."""
+    if document is None:
+        return {}
+    ref = document.__dict__.get('content')
+    if isinstance(ref, str) and ref:
+        stem = posixpath.splitext(posixpath.basename(ref))[0]
+        if len(stem) == 64:
+            with _SHEET_REV_LOCK:
+                cached = _SHEET_REV_CACHE.get(stem)
+                if cached is not None:
+                    _SHEET_REV_CACHE.move_to_end(stem)
+                    return dict(cached)
+    try:
+        return sheet_revisions_bytes(document.content)
+    except (OSError, ValidationError, BadZipFile, KeyError, ET.ParseError, ValueError):
+        return {}
+
+
+def strip_project_manifest(content):
+    """Remove any embedded customXml/reloncavi-project envelope from a merged XLSX."""
+    part = 'customXml/reloncavi-project.xml'
+    rels = 'xl/_rels/workbook.xml.rels'
+    parts = package(content)
+    if part not in parts and rels not in parts:
+        return bytes(content)
+    changed = False
+    if part in parts:
+        parts.pop(part, None)
+        changed = True
+    if rels in parts:
+        relations = ET.fromstring(parts[rels])
+        for rel in list(relations):
+            target = (rel.get('Target') or '').replace('\\', '/')
+            if 'reloncavi-project.xml' in target:
+                relations.remove(rel)
+                changed = True
+        if changed:
+            parts[rels] = xml(relations)
+    if '[Content_Types].xml' in parts:
+        types = ET.fromstring(parts['[Content_Types].xml'])
+        for item in list(types):
+            if item.tag.endswith('Override') and (item.get('PartName') or '').lstrip('/') == part:
+                types.remove(item)
+                changed = True
+        if changed:
+            parts['[Content_Types].xml'] = xml(types)
+    return packed(parts) if changed else bytes(content)
+
+
+def merge_sheet_delta(base_content, delta_content=b'', *, deleted_sheets=(), sheet_order=(), sheet_origins=None):
+    """Replace or add changed sheets from a subset delta XLSX and remove deleted sheets safely."""
+    working = bytes(base_content)
+    working_names = sheet_names(working)
+    delta_names = sheet_names(delta_content) if delta_content else []
+    renames = {}
+
+    for name in delta_names:
+        if name in working_names:
+            temp_name = unique_name(working_names, f'__upd_{uuid4().hex[:6]}')
+            working, inserted = append_sheet(working, delta_content, name, requested=temp_name)
+            working = remove_sheet(working, name)
+            renames[inserted] = name
+            working_names = [inserted if item == name else item for item in working_names]
+        else:
+            working, inserted = append_sheet(working, delta_content, name, requested=name)
+            working_names = sheet_names(working)
+            if inserted != name and name not in working_names:
+                renames[inserted] = name
+
+    current_after_add = sheet_names(working)
+    for dead in (deleted_sheets or ()):
+        if dead in current_after_add and len(sheet_names(working)) > 1:
+            working = remove_sheet(working, dead)
+
+    current_names = sheet_names(working)
+    if sheet_order:
+        inverse = {final: current for current, final in renames.items()}
+        expected_order = [inverse.get(final, final) for final in sheet_order]
+        if len(expected_order) != len(current_names) or set(expected_order) != set(current_names):
+            raise ValidationError('El orden resultante de hojas no coincide con la versión de la nube.')
+        working = arrange_sheets(working, renames, expected_order)
+    elif renames:
+        working = arrange_sheets(working, renames, current_names)
+
+    working = strip_project_manifest(working)
+    if sheet_origins is not None:
+        cleaned_origins = {k: v for k, v in sheet_origins.items() if v}
+        working = write_sheet_origins(working, cleaned_origins)
+    return working

@@ -634,6 +634,7 @@ def open_project(request,pdf_id):
                 manifest=None
                 source_bytes=None
                 book_bytes=None
+                update_meta={}
                 if item.get('archive'):
                     archive=Path(temporary)/'project.planproj'
                     remote('/files/'+item['archive'],output=archive)
@@ -645,16 +646,24 @@ def open_project(request,pdf_id):
                     except (BadZipFile, KeyError, UnicodeError, ValueError) as exc:
                         raise ValidationError('El proyecto descargado está dañado o incompleto.') from exc
                 else:
-                    from .sync import download_project_files
-                    manifest, source_bytes, book_bytes = download_project_files(item, temporary)
+                    from .sync import fetch_project_update
+                    update_meta = fetch_project_update(item, temporary, previous=previous, reference=reference)
+                    manifest = update_meta['manifest']
+                    source_bytes = update_meta['source_bytes']
+                    book_bytes = update_meta['book_bytes']
                 if (not isinstance(manifest,dict) or manifest.get('format')!='motor-plan-project'
                         or not isinstance(manifest.get('markers'),list) or len(manifest['markers'])>5000
                         or any(not isinstance(marker,dict) for marker in manifest['markers'])):
                     raise ValidationError('El archivo no contiene una configuración de proyecto válida.')
                 from django.core.files import File
                 from django.db import transaction
-                from mobileApp.models import ButtonCategory
+                from django.utils import timezone
+                from mobileApp.models import ButtonCategory, SavedProject
+                from .sync import reference_metadata_for
                 with transaction.atomic():
+                    locked_prev=model.objects.select_for_update().filter(cloud_key=item['projectKey'],draft_of__isnull=True).first()
+                    if locked_prev is not None:
+                        previous = locked_prev
                     if previous and _has_unsynced_project_changes(previous):
                         return result(item['kind'], previous, pending_warning)
                     # Referenced category tags are a device-local cache of this
@@ -671,32 +680,64 @@ def open_project(request,pdf_id):
                             if not ButtonCategory.objects.filter(pk=identifier).exists() and not ButtonCategory.objects.filter(name__iexact=name).exists():
                                 ButtonCategory.objects.create(pk=identifier,name=name)
                     sync_project_repair_state(item)
-                    if archive is not None:
-                        with archive.open('rb') as stream:
-                            kind,plan=import_project(File(stream,name='proyecto.planproj'),user,restore_maintenance=True)
-                    else:
-                        kind,plan=import_downloaded_project(manifest,source_bytes,book_bytes,user,restore_maintenance=True)
-                    if kind!=item['kind']:
-                        raise ValidationError('El archivo recibido no corresponde al formato del proyecto.')
-                    if previous:
-                        model.objects.filter(pk=previous.pk).update(cloud_key='replaced_'+uuid4().hex)
-                    plan.cloud_key=item['projectKey']
-                    if hasattr(plan,'cloud_origin'):
-                        plan.cloud_origin=item['id']
-                    plan.auto_save = bool(item['auto_save']) if 'auto_save' in item else bool(manifest.get('auto_save', False))
-                    plan.owner_username=item.get('owner_username') or manifest.get('owner_username') or 'remote-owner-unknown'
-                    plan.save()
-                    RemoteReference.objects.update_or_create(pk=plan.cloud_key,defaults={'revision':item['revision'],'metadata':item})
-                    if plan.auto_save:
-                        from mobileApp import live_plans
-                        from mobileApp.models import LivePlanState
-                        live_state, _ = LivePlanState.objects.get_or_create(**live_plans.target(plan))
-                        LivePlanState.objects.filter(pk=live_state.pk).update(
-                            revision=F('revision') + 1, archived_revision=F('revision') + 1, editor=user,
+                    if previous and archive is None and item['kind'] == 'pdf':
+                        kind = 'pdf'
+                        plan = _apply_remote_live_snapshot(
+                            previous, item, manifest, source_bytes, book_bytes, user,
+                            edge_sheet_hashes=update_meta.get('edge_sheet_hashes'),
+                            source_md5=update_meta.get('source_md5', ''),
+                            source_size=update_meta.get('source_size', 0),
+                            workbook_md5=update_meta.get('workbook_md5', ''),
                         )
-                    if previous:
-                        from mobileApp.project_views import clear_plan_files
-                        clear_plan_files(kind,previous)
+                        saved_row = SavedProject.objects.filter(pdf_plan=plan).first()
+                        if saved_row is not None:
+                            from mobileApp.project_service import export_project
+                            saved_row.name = plan.name
+                            saved_row.content = export_project('pdf', plan)
+                            saved_row.saved_at = timezone.now()
+                            saved_row.cloud_status = 'synced'
+                            saved_row.cloud_error = ''
+                            saved_row.cloud_stage = 'done'
+                            saved_row.cloud_progress = 100
+                            saved_row.save()
+                    else:
+                        if archive is not None:
+                            with archive.open('rb') as stream:
+                                kind,plan=import_project(File(stream,name='proyecto.planproj'),user,restore_maintenance=True)
+                        else:
+                            kind,plan=import_downloaded_project(manifest,source_bytes,book_bytes,user,restore_maintenance=True)
+                        if kind!=item['kind']:
+                            raise ValidationError('El archivo recibido no corresponde al formato del proyecto.')
+                        if previous:
+                            model.objects.filter(pk=previous.pk).update(cloud_key='replaced_'+uuid4().hex)
+                        plan.cloud_key=item['projectKey']
+                        if hasattr(plan,'cloud_origin'):
+                            plan.cloud_origin=item['id']
+                        if hasattr(plan,'cloud_workbook_version') and item.get('workbook'):
+                            plan.cloud_workbook_version=f"{item['workbook']}:{item['revision']}"
+                        plan.auto_save = bool(item['auto_save']) if 'auto_save' in item else bool(manifest.get('auto_save', False))
+                        plan.owner_username=item.get('owner_username') or manifest.get('owner_username') or 'remote-owner-unknown'
+                        plan.save()
+                        ref_meta = reference_metadata_for(
+                            item,
+                            previous_meta=(reference.metadata if reference else None),
+                            plan=plan,
+                            source_md5=update_meta.get('source_md5', ''),
+                            source_size=update_meta.get('source_size', 0),
+                            workbook_md5=update_meta.get('workbook_md5', ''),
+                            edge_sheet_hashes=update_meta.get('edge_sheet_hashes'),
+                        )
+                        RemoteReference.objects.update_or_create(pk=plan.cloud_key,defaults={'revision':item['revision'],'metadata':ref_meta})
+                        if plan.auto_save:
+                            from mobileApp import live_plans
+                            from mobileApp.models import LivePlanState
+                            live_state, _ = LivePlanState.objects.get_or_create(**live_plans.target(plan))
+                            LivePlanState.objects.filter(pk=live_state.pk).update(
+                                revision=F('revision') + 1, archived_revision=F('revision') + 1, editor=user,
+                            )
+                        if previous:
+                            from mobileApp.project_views import clear_plan_files
+                            clear_plan_files(kind,previous)
                     if kind=='pdf':
                         from mobileApp.project_views import clear_plan_files
                         known_remote_keys = set(RemoteReference.objects.exclude(pk=item['projectKey']).values_list('pk', flat=True))
@@ -852,7 +893,8 @@ def refresh_project(request,kind,plan_id):
     return JsonResponse({'plan':data,'warning':''})
 
 
-def _apply_remote_live_snapshot(plan, item, manifest, source_bytes, book_bytes, user, live_info=None):
+def _apply_remote_live_snapshot(plan, item, manifest, source_bytes, book_bytes, user, live_info=None,
+                                *, edge_sheet_hashes=None, source_md5='', source_size=0, workbook_md5=''):
     from django.core.files.uploadedfile import SimpleUploadedFile
     from django.utils import timezone
     from mobileApp import live_plans
@@ -866,6 +908,7 @@ def _apply_remote_live_snapshot(plan, item, manifest, source_bytes, book_bytes, 
     from mobileApp.sectors import button_sector, clean_sectors
     from mobileApp.views import validate_excel
     from .models import RemoteReference
+    from .sync import reference_metadata_for
 
     if not isinstance(manifest, dict) or manifest.get('format') != 'motor-plan-project' or not isinstance(manifest.get('markers'), list):
         raise ValidationError('El archivo no es un proyecto compatible de esta aplicación.')
@@ -902,8 +945,10 @@ def _apply_remote_live_snapshot(plan, item, manifest, source_bytes, book_bytes, 
         if book_bytes is not None:
             mode = manifest.get('workbook_mode') or (document.plan_mode if document else 'imported')
             if document is not None:
+                from mobileApp.file_content import write_content
+                written_ref = write_content(book_bytes, 'xlsx') if book_bytes else b''
                 WorkbookDocument.objects.filter(pk=document.pk).update(
-                    name=book_name, content=book_bytes, plan_mode=mode,
+                    name=book_name, content=written_ref, plan_mode=mode,
                     revision=F('revision') + 1, updated_by=user, updated_at=timezone.now(),
                 )
                 document.refresh_from_db()
@@ -921,15 +966,54 @@ def _apply_remote_live_snapshot(plan, item, manifest, source_bytes, book_bytes, 
                 )
                 for row in specs
             ])
+        elif document is not None and isinstance(specs, list) and specs:
+            existing_sheets = {row.name: row for row in document.plan_sheets.all()}
+            spec_names = [row.get('name') for row in specs if isinstance(row, dict) and row.get('name')]
+            if len(spec_names) == len(specs) and set(spec_names) == set(existing_sheets):
+                for row in specs:
+                    cur = existing_sheets[row['name']]
+                    changed_sheet_fields = []
+                    desired = {
+                        'is_listing': bool(row.get('is_listing')),
+                        'is_primary': bool(row.get('is_primary')),
+                        'listing_order': int(row.get('listing_order') or 0),
+                        'is_protected': bool(row.get('is_protected', row.get('is_primary'))),
+                        'origin_uuid': UUID(str(row['origin_uuid'])) if row.get('origin_uuid') else None,
+                    }
+                    for fname, fval in desired.items():
+                        if getattr(cur, fname) != fval:
+                            setattr(cur, fname, fval)
+                            changed_sheet_fields.append(fname)
+                    if changed_sheet_fields:
+                        cur.save(update_fields=changed_sheet_fields)
 
-        if source_bytes and len(source_bytes) != plan.size:
-            plan.pages = validate_pdf_source(source_bytes)
-            plan.size = len(source_bytes)
-            plan.source.save('plan.pdf', SimpleUploadedFile('plan.pdf', source_bytes), save=False)
+        if source_bytes:
+            new_src_md5 = hashlib.md5(source_bytes).hexdigest()
+            existing_src_md5 = ''
+            if plan.source:
+                try:
+                    with plan.source.open('rb') as stream:
+                        h = hashlib.md5()
+                        while chunk := stream.read(256 * 1024):
+                            h.update(chunk)
+                        existing_src_md5 = h.hexdigest()
+                except OSError:
+                    existing_src_md5 = ''
+            if not existing_src_md5 or new_src_md5 != existing_src_md5 or len(source_bytes) != plan.size:
+                old_storage, old_name = (plan.source.storage, plan.source.name) if plan.source else (None, None)
+                plan.pages = validate_pdf_source(source_bytes)
+                plan.size = len(source_bytes)
+                plan.source.save('plan.pdf', SimpleUploadedFile('plan.pdf', source_bytes), save=False)
+                if old_storage and old_name and old_name != plan.source.name:
+                    transaction.on_commit(lambda st=old_storage, nm=old_name: st.delete(nm))
 
         plan.name = (manifest.get('name') or plan.name)[:255]
         plan.sectors = clean_sectors(manifest.get('sectors', []), pages=len(plan.pages or []))
         plan.display_settings = clean_display(manifest.get('display_settings', {}))
+        if item.get('id'):
+            plan.cloud_origin = item['id']
+        if item.get('workbook') and item.get('revision'):
+            plan.cloud_workbook_version = f"{item['workbook']}:{item['revision']}"
         if 'auto_save' in item:
             plan.auto_save = bool(item['auto_save'])
         elif isinstance(manifest.get('auto_save'), bool):
@@ -937,7 +1021,8 @@ def _apply_remote_live_snapshot(plan, item, manifest, source_bytes, book_bytes, 
         owner_username = item.get('owner_username') or manifest.get('owner_username') or ''
         if owner_username:
             plan.owner_username = owner_username
-        plan.workbook = plan.listing = document
+        plan.workbook = document
+        plan.listing = document if manifest.get('listing') or (document and document.plan_sheets.filter(is_listing=True).exists()) else None
         plan.save()
 
         categories = list(ButtonCategory.objects.values_list('id', 'name'))
@@ -995,10 +1080,16 @@ def _apply_remote_live_snapshot(plan, item, manifest, source_bytes, book_bytes, 
             }
             existing = take_match(marker_item, detail)
             if existing is not None:
+                changed_fields = []
                 for field_name, field_value in fields.items():
-                    setattr(existing, field_name, field_value)
-                existing.plan = plan
-                existing.save()
+                    if getattr(existing, field_name) != field_value:
+                        setattr(existing, field_name, field_value)
+                        changed_fields.append(field_name)
+                if existing.plan_id != plan.pk:
+                    existing.plan = plan
+                    changed_fields.append('plan')
+                if changed_fields:
+                    existing.save(update_fields=changed_fields)
             else:
                 PdfMarker.objects.create(plan=plan, **fields)
 
@@ -1012,10 +1103,17 @@ def _apply_remote_live_snapshot(plan, item, manifest, source_bytes, book_bytes, 
         LivePlanState.objects.filter(pk=live_state.pk).update(
             revision=F('revision') + 1, archived_revision=F('revision') + 1, editor=user,
         )
-        metadata = {**item}
-        if live_info:
-            metadata['live_revision'] = live_info.get('revision', '')
-            metadata['content_revision'] = live_info.get('content_revision', '')
+        existing_ref = RemoteReference.objects.filter(pk=plan.cloud_key).first()
+        metadata = reference_metadata_for(
+            item,
+            previous_meta=(existing_ref.metadata if existing_ref else None),
+            plan=plan,
+            source_md5=source_md5,
+            source_size=source_size,
+            workbook_md5=workbook_md5,
+            edge_sheet_hashes=edge_sheet_hashes,
+            live_info=live_info,
+        )
         RemoteReference.objects.update_or_create(
             pk=plan.cloud_key,
             defaults={'revision': item.get('revision', ''), 'metadata': metadata},
@@ -1077,6 +1175,7 @@ def _poll_remote_live_once(directory, plan_id, cloud_id, cloud_key):
         manifest = None
         source_bytes = None
         book_bytes = None
+        update_meta = {}
         if item.get('archive'):
             archive = Path(temporary) / 'project.planproj'
             remote('/files/' + item['archive'], output=archive, timeout=20)
@@ -1091,8 +1190,20 @@ def _poll_remote_live_once(directory, plan_id, cloud_id, cloud_key):
             except (BadZipFile, KeyError, UnicodeError, ValueError):
                 return
         else:
-            from .sync import download_project_files
-            manifest, source_bytes, book_bytes = download_project_files(item, temporary, client=remote)
+            from .sync import fetch_project_update
+            with engine.account_scope(directory) as active:
+                if not active:
+                    return
+                fresh_plan = queryset.select_related('workbook').first()
+                fresh_ref = RemoteReference.objects.filter(pk=cloud_key).first()
+                if not fresh_plan or _has_unsynced_project_changes(fresh_plan):
+                    return
+                if fresh_ref and fresh_ref.revision != base_revision:
+                    return
+                update_meta = fetch_project_update(item, temporary, previous=fresh_plan, reference=fresh_ref, client=remote)
+                manifest = update_meta['manifest']
+                source_bytes = update_meta['source_bytes']
+                book_bytes = update_meta['book_bytes']
         with engine.account_scope(directory) as active:
             if not active:
                 return
@@ -1106,7 +1217,14 @@ def _poll_remote_live_once(directory, plan_id, cloud_id, cloud_key):
                     return
                 sync_project_repair_state(item)
                 cache_project_grant(item, user, fresh_plan)
-                _apply_remote_live_snapshot(fresh_plan, item, manifest, source_bytes, book_bytes, user, live_info=info)
+                _apply_remote_live_snapshot(
+                    fresh_plan, item, manifest, source_bytes, book_bytes, user,
+                    live_info=info,
+                    edge_sheet_hashes=update_meta.get('edge_sheet_hashes'),
+                    source_md5=update_meta.get('source_md5', ''),
+                    source_size=update_meta.get('source_size', 0),
+                    workbook_md5=update_meta.get('workbook_md5', ''),
+                )
 
 
 def _schedule_remote_live_poll(plan_id, cloud_id, cloud_key):

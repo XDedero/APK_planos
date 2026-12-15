@@ -6,7 +6,10 @@ class PdfPlanViewer {
         this.markers = [];
         this.pendingMarker = null;
         this.buttons = new Map();
+        this.areas = new Map();
         this.pointers = new Map();
+        this.sourceUrl = '';
+        this.sourceRevision = '';
         this.interactionNeedsRender = false;
         this.version = 0;
         this.pageVersion = 0;
@@ -105,7 +108,19 @@ class PdfPlanViewer {
         return failure;
     }
 
-    async load(sourceUrl, markers = [], initialPage = 1, localSource = null) {
+    hasLoadedSource(sourceUrl, sourceRevision = '') {
+        if (!this.document || !this.page || !sourceUrl || sourceUrl !== this.sourceUrl) return false;
+        if (sourceRevision) return sourceRevision === this.sourceRevision;
+        return !this.sourceRevision;
+    }
+
+    async load(sourceUrl, markers = [], initialPage = 1, localSource = null, sourceRevision = '') {
+        if (!localSource && this.hasLoadedSource(sourceUrl, sourceRevision)) {
+            this.setMarkers(markers);
+            const targetPage = Math.max(1, Math.min(this.pageCount || 1, Number(initialPage) || 1));
+            if (targetPage !== this.pageNumber) await this.setPage(targetPage);
+            return true;
+        }
         this.clear();
         const version = this.version;
         this.showMessage('Abriendo plano PDF…');
@@ -137,6 +152,8 @@ class PdfPlanViewer {
             if (version !== this.version) { await document.destroy(); return false; }
             this.document = document;
             this.pageCount = document.numPages;
+            this.sourceUrl = sourceUrl || '';
+            this.sourceRevision = sourceRevision || '';
             this.setMarkers(markers);
             phase = 'render';
             await this.setPage(initialPage);
@@ -405,55 +422,103 @@ class PdfPlanViewer {
 
     setDisplaySettings(settings) { this.displaySettings = settings; }
 
+    applyAreaElement(area, marker) {
+        const rx = marker.area_radius_x || 0.05;
+        const ry = marker.area_radius_y || rx;
+        const left = `${Math.max(0, Math.min(1, Number(marker.x))) * 100}%`;
+        const top = `${Math.max(0, Math.min(1, Number(marker.y))) * 100}%`;
+        const width = `${rx * 200}%`;
+        const height = `${ry * 200}%`;
+        const color = marker.button_color || defaultPlanButtonColor;
+        const radius = marker.area_shape === 'rectangle' ? '0' : '50%';
+        if (area.style.left !== left) area.style.left = left;
+        if (area.style.top !== top) area.style.top = top;
+        if (area.style.width !== width) area.style.width = width;
+        if (area.style.height !== height) area.style.height = height;
+        if (area._areaColor !== color) {
+            area.style.backgroundColor = color;
+            area.style.borderColor = color;
+            area._areaColor = color;
+        }
+        if (area.style.borderRadius !== radius) area.style.borderRadius = radius;
+        if (area.style.boxShadow !== 'none') area.style.boxShadow = 'none';
+    }
+
     renderMarkers() {
-        this.container.dispatchEvent(new Event('plan-view-changed'));
-        this.layer.replaceChildren();
-        this.buttons.clear();
+        const activeIds = new Set();
+        const activeAreaIds = new Set();
         for (const [index, marker] of this.markers.entries()) {
             if (Number(marker.page) !== this.pageNumber) continue;
+            const id = Number(marker.id);
+            activeIds.add(id);
 
             // Renderizar área de cobertura circular / elíptica si está activa
+            let area = this.areas.get(id);
             if (marker.has_area) {
-                const area = document.createElement('div');
-                area.className = 'pdf-marker-coverage-area';
-                area.dataset.areaMarkerId = marker.id;
-                const rx = marker.area_radius_x || 0.05;
-                const ry = marker.area_radius_y || rx;
-                area.style.left = `${Math.max(0, Math.min(1, Number(marker.x))) * 100}%`;
-                area.style.top = `${Math.max(0, Math.min(1, Number(marker.y))) * 100}%`;
-                area.style.width = `${rx * 200}%`;
-                area.style.height = `${ry * 200}%`;
-                area.style.backgroundColor = marker.button_color || defaultPlanButtonColor;
-                area.style.borderColor = marker.button_color || defaultPlanButtonColor;
-                area.style.borderRadius = marker.area_shape === 'rectangle' ? '0' : '50%';
-                area.style.boxShadow = 'none';
-                this.layer.append(area);
+                activeAreaIds.add(id);
+                if (!area) {
+                    area = document.createElement('div');
+                    area.className = 'pdf-marker-coverage-area';
+                    area.dataset.areaMarkerId = marker.id;
+                    this.layer.prepend(area);
+                    this.areas.set(id, area);
+                }
+                this.applyAreaElement(area, marker);
+            } else if (area) {
+                area.remove();
+                this.areas.delete(id);
             }
 
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.className = `pdf-plan-marker${marker.workbook ? ' has-workbook' : ''}`;
-            button.dataset.pdfMarkerId = marker.id;
+            let button = this.buttons.get(id);
+            if (!button) {
+                button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'pdf-plan-marker';
+                button.dataset.pdfMarkerId = marker.id;
+                const highlightArea = (className, highlighted) => {
+                    (this.areas.get(id) || this.layer.querySelector(`[data-area-marker-id="${marker.id}"]`))?.classList.toggle(className, highlighted);
+                };
+                button.addEventListener('pointerenter', event => {
+                    if (event.pointerType !== 'touch') highlightArea('hovered', true);
+                });
+                button.addEventListener('pointerleave', () => highlightArea('hovered', false));
+                button.addEventListener('focus', () => highlightArea('focused', button.matches(':focus-visible')));
+                button.addEventListener('blur', () => highlightArea('focused', false));
+                this.layer.append(button);
+                this.buttons.set(id, button);
+            }
             const customLabel = (marker.label || '').trim();
-            button.textContent = customLabel ? '' : String(index + 1);
-            button.style.setProperty('--button-scale', marker.button_scale ?? 1);
-            this.colorMarker(button, marker.button_color || defaultPlanButtonColor);
+            const text = customLabel ? '' : String(index + 1);
+            const scale = String(marker.button_scale ?? 1);
+            const color = marker.button_color || defaultPlanButtonColor;
             const label = customLabel || `Botón ${index + 1}`;
-            button.dataset.hoverName = label;
-            button.title = `${label} · ${marker.workbook ? marker.workbook.name : 'Sin Excel asignado'}`;
-            button.setAttribute('aria-label', button.title);
-            const highlightArea = (className, highlighted) => {
-                this.layer.querySelector(`[data-area-marker-id="${marker.id}"]`)?.classList.toggle(className, highlighted);
-            };
-            button.addEventListener('pointerenter', event => {
-                if (event.pointerType !== 'touch') highlightArea('hovered', true);
-            });
-            button.addEventListener('pointerleave', () => highlightArea('hovered', false));
-            button.addEventListener('focus', () => highlightArea('focused', button.matches(':focus-visible')));
-            button.addEventListener('blur', () => highlightArea('focused', false));
+            const title = `${label} · ${marker.workbook ? marker.workbook.name : 'Sin Excel asignado'}`;
+            button.classList.toggle('has-workbook', Boolean(marker.workbook));
+            if (button.textContent !== text) button.textContent = text;
+            if (button._buttonScale !== scale) {
+                button.style.setProperty('--button-scale', marker.button_scale ?? 1);
+                button._buttonScale = scale;
+            }
+            if (button._buttonColor !== color) {
+                this.colorMarker(button, color);
+                button._buttonColor = color;
+            }
+            if (button.dataset.hoverName !== label) button.dataset.hoverName = label;
+            if (button.title !== title) {
+                button.title = title;
+                button.setAttribute('aria-label', title);
+            }
             this.positionButton(button, marker.x, marker.y);
-            this.layer.append(button);
-            this.buttons.set(Number(marker.id), button);
+        }
+        for (const [id, button] of this.buttons) {
+            if (activeIds.has(id)) continue;
+            button.remove();
+            this.buttons.delete(id);
+        }
+        for (const [id, area] of this.areas) {
+            if (activeAreaIds.has(id)) continue;
+            area.remove();
+            this.areas.delete(id);
         }
         this.select(this.selectedId);
         this.renderPendingMarker();
@@ -494,12 +559,13 @@ class PdfPlanViewer {
         if (!button) return;
         const left = `${Math.max(0, Math.min(1, Number(x))) * 100}%`;
         const top = `${Math.max(0, Math.min(1, Number(y))) * 100}%`;
-        button.style.left = left;
-        button.style.top = top;
-        const area = this.layer.querySelector(`[data-area-marker-id="${button.dataset?.pdfMarkerId}"]`);
+        if (button.style.left !== left) button.style.left = left;
+        if (button.style.top !== top) button.style.top = top;
+        const markerId = Number(button.dataset?.pdfMarkerId);
+        const area = this.areas.get(markerId) || this.layer.querySelector(`[data-area-marker-id="${button.dataset?.pdfMarkerId}"]`);
         if (area) {
-            area.style.left = left;
-            area.style.top = top;
+            if (area.style.left !== left) area.style.left = left;
+            if (area.style.top !== top) area.style.top = top;
         }
     }
 
@@ -509,21 +575,23 @@ class PdfPlanViewer {
             const selected = markerId === this.selectedId;
             button.classList.toggle('selected', selected);
             button.setAttribute('aria-pressed', String(selected));
-            const area = this.layer.querySelector(`[data-area-marker-id="${markerId}"]`);
+            const area = this.areas.get(markerId) || this.layer.querySelector(`[data-area-marker-id="${markerId}"]`);
             if (area) area.classList.toggle('selected', selected);
         }
     }
 
     previewMarkerArea(markerId, hasArea, rx, ry) {
-        const marker = this.markers.find(m => m.id === Number(markerId));
+        const numericId = Number(markerId);
+        const marker = this.markers.find(m => m.id === numericId);
         if (marker) {
             marker.has_area = Boolean(hasArea);
             marker.area_radius_x = rx;
             marker.area_radius_y = ry;
         }
-        let area = this.layer.querySelector(`[data-area-marker-id="${markerId}"]`);
+        let area = this.areas.get(numericId) || this.layer.querySelector(`[data-area-marker-id="${markerId}"]`);
         if (!hasArea) {
             if (area) area.remove();
+            this.areas.delete(numericId);
             return;
         }
         if (!area) {
@@ -536,13 +604,14 @@ class PdfPlanViewer {
             }
             this.layer.prepend(area);
         }
+        this.areas.set(numericId, area);
         area.style.width = `${(rx || 0.05) * 200}%`;
         area.style.height = `${(ry || 0.05) * 200}%`;
         area.style.backgroundColor = marker?.button_color || defaultPlanButtonColor;
         area.style.borderColor = marker?.button_color || defaultPlanButtonColor;
         area.style.borderRadius = marker?.area_shape === 'rectangle' ? '0' : '50%';
         area.style.boxShadow = 'none';
-        area.classList.toggle('selected', Number(markerId) === this.selectedId);
+        area.classList.toggle('selected', numericId === this.selectedId);
     }
 
     setPlacing(value) {
@@ -744,6 +813,9 @@ class PdfPlanViewer {
         this.markers = [];
         this.pendingMarker = null;
         this.buttons.clear();
+        this.areas.clear();
+        this.sourceUrl = '';
+        this.sourceRevision = '';
         this.layer.replaceChildren();
         this.stage.hidden = true;
         this.selectedId = null;

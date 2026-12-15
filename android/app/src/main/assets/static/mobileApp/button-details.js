@@ -302,6 +302,8 @@
         pendingAction = null;
         closingForAction = false;
         const context = current = { button, options, user: appState.user?.id, data: null, editing: false, saving: false };
+        const initialWorkbook = options.workbook || options.getWorkbook?.(button) || null;
+        if (initialWorkbook) window.workbookEditor?.prefetch?.(initialWorkbook);
         status('Cargando datos del botón…');
         render(context);
         modal.show();
@@ -309,6 +311,8 @@
             const data = await request(button.details_url);
             if (!isCurrent(context)) return;
             context.data = data;
+            const resolvedWorkbook = options.workbook || options.getWorkbook?.(data) || options.getWorkbook?.(button) || null;
+            if (resolvedWorkbook) window.workbookEditor?.prefetch?.(resolvedWorkbook);
             render(context);
             status(resolveOpenExcel(context) ? '' : 'Este botón todavía no tiene una hoja vinculada.');
             if (options.edit && data.can_edit) startEdit(typeof options.edit === 'string' ? options.edit : 'description');

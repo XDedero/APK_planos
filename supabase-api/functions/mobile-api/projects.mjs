@@ -130,7 +130,11 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
          ORDER BY (p.cloud_key=$2) DESC, p.id DESC LIMIT 1`,
         [row.drive_file_id, row.association_key],
       ),
-      q("SELECT owner_username, (manifest->>'auto_save') AS auto_save FROM app_mobile.projects WHERE company_id=$1::uuid AND project_key=$2 AND deleted_at IS NULL LIMIT 1", [user.company_id, row.association_key]),
+      q(
+        `SELECT owner_username, (manifest->>'auto_save') AS auto_save${versionOnly ? '' : ", files->'workbook_sheet_cache' AS sheet_cache"}
+         FROM app_mobile.projects WHERE company_id=$1::uuid AND project_key=$2 AND deleted_at IS NULL LIMIT 1`,
+        [user.company_id, row.association_key],
+      ),
       publications.metadata(user, row.drive_file_id),
       publications.metadata(user, row.excel_id),
       versionOnly ? Promise.resolve({}) : repairs.projectState(user, row.association_key),
@@ -167,12 +171,22 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
       size: Number(row.size_bytes),
     };
     const metadataRevision = localRows[0]?.tenant_meta_hash || row.mirror_meta_hash || '';
+    const sheetCache = !versionOnly ? mobileRows[0]?.sheet_cache : null;
+    const cachedSheetHashes = (sheetCache && workbook.md5Checksum && sheetCache.md5 === workbook.md5Checksum && sheetCache.hashes && typeof sheetCache.hashes === 'object')
+      ? sheetCache.hashes
+      : undefined;
     return {
       ...baseRow,
       ...state,
       legacy_revision: baseRow.revision,
       revision: await publications.pairRevision(baseRow.projectKey, source, workbook),
       metadata_revision: metadataRevision,
+      source_md5: source.md5Checksum || '',
+      source_size: Number(source.size || row.size_bytes || 0),
+      workbook_md5: workbook.md5Checksum || '',
+      workbook_size: Number(workbook.size || 0),
+      supports_sheet_delta: true,
+      ...(cachedSheetHashes ? { sheet_hashes: cachedSheetHashes } : {}),
       sourceMetadata: source,
       workbookMetadata: workbook,
     };
@@ -264,6 +278,7 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
       auto_save: autoSave,
       revision: combinedRevision,
       content_revision: contentRevision,
+      binary_revision: baseContentRev,
       metadata_revision: metadataRevision,
       source: row.drive_file_id,
       workbook: row.excel_id,

@@ -54,36 +54,45 @@
         const result = await request(url);
         if (appState.user?.id !== user) return null;
         const autoSave = result.auto_save === true || (plan.auto_save === true && result.auto_save !== false);
-        if (autoSave) {
+        const hasDirtyLocal = Boolean(plan.has_pending_changes || plan._projectDirty || plan._queuedOfflineSave || plan.is_draft);
+        const staleKey = key(plan) + '.stale';
+        const staleClearedByNewVersion = Boolean(current && cached && current !== cached && current === result.latest_version);
+        if (!autoSave) {
+            if (!result.remote && current && result.latest_version && current === result.latest_version) {
+                let hadCachedStale = false;
+                try { hadCachedStale = Boolean(localStorage.getItem(staleKey)); } catch (_) {}
+                if (result.verified || staleClearedByNewVersion || !hadCachedStale) result.stale = false;
+            }
+            try {
+                if (!result.verified && !staleClearedByNewVersion && localStorage.getItem(staleKey)) result.stale = true;
+                if (result.stale) localStorage.setItem(staleKey, '1');
+                else if (result.verified || staleClearedByNewVersion) localStorage.removeItem(staleKey);
+            } catch (_) {}
+        }
+        if (autoSave || (result.stale && !hasDirtyLocal)) {
             if (pending) finish(null);
-            if (!result.stale && result.auto_save === Boolean(plan.auto_save)) {
+            if (!result.stale && (!autoSave || result.auto_save === Boolean(plan.auto_save))) {
                 remember(plan);
                 return plan;
             }
             try {
                 const target = result.remote ? result.refresh_url : (plan.published_detail_url || plan.detail_url);
-                const data = await request(target, Boolean(result.remote));
-                if (appState.user?.id !== user) return null;
-                const fresh = data.plan || data;
-                remember(fresh);
-                return fresh;
+                if (!target) {
+                    if (autoSave) { remember(plan); return plan; }
+                } else {
+                    const data = await request(target, Boolean(result.remote));
+                    if (appState.user?.id !== user) return null;
+                    const fresh = data.plan || data;
+                    try { localStorage.removeItem(staleKey); } catch (_) {}
+                    remember(fresh);
+                    if (result.remote) window.projectWorkspace?.listSaved?.({quiet: true});
+                    return fresh;
+                }
             } catch (_) {
                 remember(plan);
                 return plan;
             }
         }
-        const staleKey = key(plan) + '.stale';
-        const staleClearedByNewVersion = Boolean(current && cached && current !== cached && current === result.latest_version);
-        if (!result.remote && current && result.latest_version && current === result.latest_version) {
-            let hadCachedStale = false;
-            try { hadCachedStale = Boolean(localStorage.getItem(staleKey)); } catch (_) {}
-            if (result.verified || staleClearedByNewVersion || !hadCachedStale) result.stale = false;
-        }
-        try {
-            if (!result.verified && !staleClearedByNewVersion && localStorage.getItem(staleKey)) result.stale = true;
-            if (result.stale) localStorage.setItem(staleKey, '1');
-            else if (result.verified || staleClearedByNewVersion) localStorage.removeItem(staleKey);
-        } catch (_) {}
         if (!result.stale) { remember(plan); return plan; }
         if (pending) finish(null);
         $('planUpdateName').textContent = plan.name;

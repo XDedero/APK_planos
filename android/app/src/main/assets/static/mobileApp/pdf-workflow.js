@@ -259,6 +259,8 @@
         await window.buttonDetails.open(marker, {
             kind: 'pdf', name: markerName(marker), edit,
             defaultName: `Botón ${plan.markers.findIndex(item => item.id === marker.id) + 1}`,
+            workbook: initialWorkbook,
+            getWorkbook: (button) => markerWorkbook(button, currentPlan),
             openExcel: initialWorkbook ? () => openWorkbook(initialWorkbook) : null,
             getOpenExcel: (button) => {
                 const resolved = markerWorkbook(button, currentPlan);
@@ -520,29 +522,38 @@
             else nextPlan = await window.planVersions.beforeOpen(nextPlan);
         }
         if (!nextPlan) return false;
-        const sourcePromise = nextPlan._localSourceFile
-            ? Promise.resolve(nextPlan._localSourceFile)
-            : (window.relOffline?.planSource(nextPlan).catch(() => null) || Promise.resolve(null));
         nextPlan = await window.projectWorkspace.preparePlan(nextPlan, { resumeDraft });
         if (currentRevision !== revision || !appState.user) return;
+        const samePdf = !nextPlan._localSourceFile && Boolean(viewer.hasLoadedSource?.(nextPlan.source_url, nextPlan.source_revision || ''));
+        const sourcePromise = samePdf
+            ? Promise.resolve(null)
+            : (nextPlan._localSourceFile
+                ? Promise.resolve(nextPlan._localSourceFile)
+                : (window.relOffline?.planSource(nextPlan).catch(() => null) || Promise.resolve(null)));
         closeAreaControls();
         hideDialog();
-        editor.close(true);
+        if (!samePdf) editor.close(true);
+        else editor.refreshLive?.(nextPlan);
         plan = nextPlan;
-        selectedId = null;
-        page = 1;
+        if (!samePdf || (selectedId && !(plan.markers || []).some(item => item.id === selectedId))) {
+            selectedId = null;
+            byId('pdfSelectedMarker').hidden = true;
+        }
+        page = samePdf ? Math.max(1, Math.min(plan.pages?.length || 1, page || 1)) : 1;
         byId('pdfPlanSection').hidden = false;
-        byId('pdfSelectedMarker').hidden = true;
         byId('pdfPlanName').textContent = plan.name;
-        pageSelect.replaceChildren();
-        for (let index = 1; index <= plan.pages.length; index += 1) pageSelect.append(new Option(`Página ${index} / ${plan.pages.length}`, String(index)));
-        setMode('explore');
+        if (!samePdf || pageSelect.options.length !== plan.pages.length) {
+            pageSelect.replaceChildren();
+            for (let index = 1; index <= plan.pages.length; index += 1) pageSelect.append(new Option(`Página ${index} / ${plan.pages.length}`, String(index)));
+        }
+        if (page <= plan.pages.length) pageSelect.value = String(page);
+        if (!samePdf) setMode('explore');
         setBusy(true);
         activateProject();
         try {
             const source = nextPlan._localSourceFile || await sourcePromise;
             if (currentRevision !== revision) return;
-            const loaded = await viewer.load(nextPlan.source_url, nextPlan.markers, 1, source);
+            const loaded = await viewer.load(nextPlan.source_url, nextPlan.markers, samePdf ? page : 1, source, nextPlan.source_revision || '');
             if (currentRevision !== revision || !loaded) return;
             updateMarkers();
             activateProject();

@@ -1,9 +1,12 @@
 """Authenticated PDF plans, manually placed markers and editable XLSX library."""
 
 from io import BytesIO
+from collections import OrderedDict
+import hashlib
 import json
 import math
 from pathlib import Path
+from threading import Lock
 from urllib.parse import urlencode
 
 from django.conf import settings
@@ -45,14 +48,55 @@ def json_body(request):
     return data
 
 
+_SOURCE_DIGEST_LOCK = Lock()
+_SOURCE_DIGEST_CACHE = OrderedDict()
+
+
+def _source_revision_for_plan(plan):
+    base_state = getattr(plan, 'cloud_base_state', None)
+    if isinstance(base_state, dict) and base_state.get('source'):
+        return base_state['source']
+    source_field = getattr(plan, 'source', None)
+    source_name = getattr(source_field, 'name', '') or ''
+    if not source_name:
+        return ''
+    cache_key = (source_name, getattr(plan, 'size', 0))
+    with _SOURCE_DIGEST_LOCK:
+        cached = _SOURCE_DIGEST_CACHE.get(cache_key)
+        if cached is not None:
+            _SOURCE_DIGEST_CACHE.move_to_end(cache_key)
+            return cached
+    digest = ''
+    try:
+        from .project_service import open_plan_source
+        with open_plan_source('pdf', plan) as stream:
+            sha = hashlib.sha256()
+            while chunk := stream.read(256 * 1024):
+                sha.update(chunk)
+            digest = sha.hexdigest()
+    except (OSError, ValidationError):
+        digest = ''
+    if digest:
+        with _SOURCE_DIGEST_LOCK:
+            _SOURCE_DIGEST_CACHE[cache_key] = digest
+            while len(_SOURCE_DIGEST_CACHE) > 64:
+                _SOURCE_DIGEST_CACHE.popitem(last=False)
+    return digest
+
+
 def workbook_data(document, *, sheets=True, user=None, sheet_name=None, context=None,
-                  preferred_sheet=None, include_initial_tile=False):
+                  preferred_sheet=None, include_initial_tile=False, sheet_revisions=None):
+    from .xlsx_package import sheet_revisions_for_document
     if document.plan_mode == 'source':
         context = 'button-source'
         preferred_sheet = preferred_sheet or sheet_name
         sheet_name = None
     plans = workbook_plans(document) if user is not None else []
     snapshot = bool(user is not None and SavedMotor.objects.filter(workbook_id=document.pk).exists())
+    revs = sheet_revisions
+    target_sheet = sheet_name or preferred_sheet
+    if revs is None and (sheets or (document.plan_mode != 'source' and target_sheet)):
+        revs = sheet_revisions_for_document(document) if document.plan_mode != 'source' else {}
     result = {
         'id': document.pk, 'name': document.name, 'revision': document.revision,
         'is_draft': any(plan.draft_of_id for plan in plans),
@@ -66,6 +110,8 @@ def workbook_data(document, *, sheets=True, user=None, sheet_name=None, context=
         'is_motor': bool(document.is_motor or (document.plan_mode and sheet_name and context != 'listing')),
         'is_piece': bool(context != 'listing' and (document.is_motor or document.plan_mode == 'source' or sheet_name)),
     }
+    if target_sheet and document.plan_mode != 'source' and isinstance(revs, dict) and target_sheet in revs:
+        result['sheet_revision'] = revs[target_sheet]
     raw = None
     bundle = None
     focused_name = None
@@ -165,7 +211,7 @@ def workbook_data(document, *, sheets=True, user=None, sheet_name=None, context=
     return result
 
 
-def marker_data(marker, *, plan_workbook=None, plan_sheet_names=None):
+def marker_data(marker, *, plan_workbook=None, plan_sheet_names=None, plan_sheet_revisions=None):
     from .maintenance import schedule_data
     from .plan_workbook import resolve_button_workbook, source_workbook_data
 
@@ -176,7 +222,8 @@ def marker_data(marker, *, plan_workbook=None, plan_sheet_names=None):
     if is_source:
         workbook = source_workbook_data(marker, assign_url)
     elif document is not None:
-        workbook = workbook_data(document, sheets=False, sheet_name=sheet_name)
+        revs = plan_sheet_revisions if (plan_workbook is not None and document.pk == plan_workbook.pk) else None
+        workbook = workbook_data(document, sheets=False, sheet_name=sheet_name, sheet_revisions=revs)
     else:
         workbook = None
     return {
@@ -207,13 +254,14 @@ def marker_data(marker, *, plan_workbook=None, plan_sheet_names=None):
 
 
 def pdf_data(plan, *, detail=True):
+    from .xlsx_package import sheet_revisions_for_document
     document = plan.workbook if plan.workbook_id else None
     result = {
         'id': plan.pk, 'name': plan.name, 'size': plan.size, 'date': plan.imported_at.isoformat(),
         'pages': plan.pages, 'page_count': len(plan.pages),
         'detail_url': reverse('detail_pdf', args=[plan.pk]),
         'source_url': reverse('source_pdf', args=[plan.pk]),
-        'source_revision': (plan.cloud_base_state or {}).get('source', ''),
+        'source_revision': _source_revision_for_plan(plan),
         'markers_url': reverse('create_marker', args=[plan.pk]),
         'update_url': reverse('update_pdf_plan', args=[plan.pk]),
         'delete_url': reverse('delete_pdf_plan', args=[plan.pk]),
@@ -225,8 +273,13 @@ def pdf_data(plan, *, detail=True):
             {row['name'] for row in result.get('sheet_options', []) if not row.get('is_listing')}
             if document is not None and not result.get('workbook_error') else None
         )
+        plan_sheet_revisions = (
+            sheet_revisions_for_document(document)
+            if document is not None and not result.get('workbook_error') else {}
+        )
+        result['sheet_revisions'] = plan_sheet_revisions
         result['markers'] = [
-            marker_data(marker, plan_workbook=document, plan_sheet_names=plan_sheet_names)
+            marker_data(marker, plan_workbook=document, plan_sheet_names=plan_sheet_names, plan_sheet_revisions=plan_sheet_revisions)
             for marker in plan.markers.select_related('workbook', 'category', 'source_workbook').defer('workbook__content', 'source_workbook__content')
         ]
     return result
@@ -539,10 +592,12 @@ def workbook_metadata(request, workbook_id):
             raw = bytes(document.content)
             state = dict(sheet_names_and_states(raw)).get(layout_sheet, 'visible')
             bundle = inspect_sheet_for_viewer(raw, layout_sheet, original_state=state, include_initial_tile=True)
+            from .xlsx_package import sheet_revisions_for_document
             return JsonResponse({
                 'sheet': bundle['sheet'],
                 'initial_tile': bundle['initial_tile'],
                 'revision': document.revision,
+                'sheet_revision': sheet_revisions_for_document(document).get(layout_sheet, ''),
             })
         return JsonResponse(workbook_data(
             document, user=request.user, sheet_name=request.GET.get('sheet'),

@@ -5,6 +5,7 @@ import { createInbox } from "./inbox.mjs";
 import { createRepairs } from "./repairs.mjs";
 import { createAccountAdministration } from "./accounts.mjs";
 import { createProjects } from "./projects.mjs";
+import { computeSheetDelta, uint8ToBase64 } from "./xlsx_delta.mjs";
 
 const db = postgres(Deno.env.get("MOBILE_DATABASE_URL") || Deno.env.get("SUPABASE_DB_URL") || "", {
   prepare: false, max: 2, idle_timeout: 20, connect_timeout: 12, ssl: "require",
@@ -402,8 +403,8 @@ async function editGrants(user:any,id:string,req:Request) {
         can_edit:Boolean(grant),level:grant?.level||(grant?'add':''),sector_id:grant?.sector_id||''};
     })};
 }
-async function projectMetadata(user:any,id:string) {
-  const item=await project(user,id),schema=mirror(user),tenantSchema=tenant(user);
+async function projectMetadata(user:any,id:string,prefetchedItem:any=null) {
+  const item=prefetchedItem||await project(user,id),schema=mirror(user),tenantSchema=tenant(user);
   requireValue(item.kind==='pdf'&&!item.archive,'Este proyecto utiliza su propio archivo portable.',400);
   const rows=await q(`SELECT p.id,p.name,p.display_settings,to_jsonb(p)->'sectors' AS sectors,w.plan_mode
     FROM ${table(schema,'pdf_plans')} p LEFT JOIN ${table(schema,'workbook_documents')} w ON w.drive_file_id=$2
@@ -471,6 +472,61 @@ async function projectMetadata(user:any,id:string) {
     WHERE m.plan_id=$1 ORDER BY m.id`,[p.id]);
   return {name:p.name,display_settings:p.display_settings||{},plan_mode:p.plan_mode||'imported',
     markers,sectors:p.sectors||[],sheets,source:'mirror'};
+}
+async function projectSheetsDelta(user:any,id:string,value:any) {
+  requireValue(value&&typeof value==='object'&&!Array.isArray(value),'Solicitud delta no válida.');
+  const rawHashes=value.sheet_hashes;
+  requireValue(rawHashes==null||(typeof rawHashes==='object'&&!Array.isArray(rawHashes)),'Las huellas de hojas no son válidas.');
+  const clientHashes:Record<string,string>={};
+  if(rawHashes) {
+    const entries=Object.entries(rawHashes);
+    requireValue(entries.length<=5005,'Demasiadas hojas en la consulta delta.');
+    for(const [k,v] of entries) {
+      requireValue(typeof k==='string'&&k.length>0&&k.length<=31&&typeof v==='string'&&/^[a-f0-9]{16,128}$/i.test(v),'Huella de hoja no válida.');
+      clientHashes[k]=v.toLowerCase();
+    }
+  }
+  const item=await project(user,id);
+  const metadata=await projectMetadata(user,id,item);
+  const wbMd5=String(item.workbook_md5||item.workbookMetadata?.md5Checksum||'');
+  const [cachedRow]=await q("SELECT files->'workbook_sheet_cache' AS cache FROM app_mobile.projects WHERE company_id=$1::uuid AND project_key=$2 AND deleted_at IS NULL LIMIT 1",[user.company_id,item.projectKey]);
+  const cache=cachedRow?.cache;
+  if(wbMd5&&cache?.md5===wbMd5&&cache?.hashes&&Array.isArray(cache.order)&&Object.keys(clientHashes).length>0) {
+    const remoteSet=new Set<string>(cache.order);
+    const changed=cache.order.filter((name:string)=>clientHashes[name]!==cache.hashes[name]);
+    const deleted=Object.keys(clientHashes).filter(name=>!remoteSet.has(name));
+    if(!changed.length&&!deleted.length) {
+      return {mode:'metadata',full_required:false,workbook_md5:wbMd5,sheet_order:cache.order,sheet_hashes:cache.hashes,changed_sheets:[],deleted_sheets:[],metadata};
+    }
+  }
+  const driveRes=await drive(user,'/files/'+item.workbook+'?alt=media');
+  requireValue(driveRes.ok,'No se pudo descargar el Excel compartido para comparar cambios.',driveRes.status===404?404:503);
+  const wbBytes=new Uint8Array(await driveRes.arrayBuffer());
+  try {
+    const delta=await computeSheetDelta(wbBytes,clientHashes);
+    if(wbMd5) {
+      await q("UPDATE app_mobile.projects SET files=jsonb_set(COALESCE(files,'{}'::jsonb),'{workbook_sheet_cache}',$3::jsonb,true) WHERE company_id=$1::uuid AND project_key=$2 AND deleted_at IS NULL",
+        [user.company_id,item.projectKey,db.json({md5:wbMd5,order:delta.sheet_order,hashes:delta.sheet_hashes})]).catch(()=>{});
+    }
+    if(delta.mode==='full') {
+      return {mode:'full',full_required:true,workbook_md5:wbMd5,sheet_order:delta.sheet_order,sheet_hashes:delta.sheet_hashes,
+        changed_sheets:delta.changed_sheets,deleted_sheets:delta.deleted_sheets,metadata};
+    }
+    return {
+      mode:delta.mode,
+      full_required:false,
+      workbook_md5:wbMd5,
+      sheet_order:delta.sheet_order,
+      sheet_hashes:delta.sheet_hashes,
+      changed_sheets:delta.changed_sheets,
+      deleted_sheets:delta.deleted_sheets,
+      delta_xlsx_base64:delta.deltaBytes?uint8ToBase64(delta.deltaBytes):'',
+      metadata,
+    };
+  } catch (err) {
+    console.warn('sheets-delta fallback to full workbook', err instanceof Error ? err.message : String(err));
+    return {mode:'full',full_required:true,workbook_md5:wbMd5,metadata};
+  }
 }
 async function pieceCatalog(user:any) {
   const schema=mirror(user);
@@ -560,7 +616,7 @@ Deno.serve(async(req:Request)=>{
   try {
     const url = new URL(req.url);
     const pathname=url.pathname.replace(/^.*\/mobile-api(?:-v2)?(?=\/|$)/,'').replace(/\/$/,'')||'/';
-    if(pathname==='/health') return response({status:'ok',protocol:2,features:['inbox','maintenance-reports','account-administration','plan-edit-levels','plan-edit-sectors','maintenance-defects','defect-repairs','live-auto-save']});
+    if(pathname==='/health') return response({status:'ok',protocol:2,features:['inbox','maintenance-reports','account-administration','plan-edit-levels','plan-edit-sectors','maintenance-defects','defect-repairs','live-auto-save','sheet-delta']});
     if(pathname==='/auth/login'&&req.method==='POST') {
       const data=await body(req);
       requireValue(typeof data.identifier==='string'&&typeof data.password==='string'&&data.password.length<=256,'Ingresa usuario y contraseña.');
@@ -656,6 +712,8 @@ Deno.serve(async(req:Request)=>{
     if(edit&&['GET','POST'].includes(req.method)) return response(await editGrants(user,edit[1],req));
     const metadata=/^\/projects\/([A-Za-z0-9_-]+)\/metadata$/.exec(pathname);
     if(metadata&&req.method==='GET')return response(await projectMetadata(user,metadata[1]));
+    const sheetsDelta=/^\/projects\/([A-Za-z0-9_-]+)\/sheets-delta$/.exec(pathname);
+    if(sheetsDelta&&req.method==='POST')return response(await projectSheetsDelta(user,sheetsDelta[1],await body(req)));
     const live=/^\/projects\/([A-Za-z0-9_-]+)\/live$/.exec(pathname);
     if(live&&req.method==='GET')return response(await liveState(user,live[1]));
     const autoSaveRoute=/^\/projects\/([A-Za-z0-9_-]+)\/auto-save$/.exec(pathname);

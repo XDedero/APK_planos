@@ -55,10 +55,40 @@
       </div>
       <label class="small d-flex align-items-center gap-2">Color del sector <input type="color" id="sectorEditColor" class="form-control form-control-color"></label>`;
     document.body.append(dock);
-    const legend=document.createElement('ul');
+    const legend=document.createElement('section');
     legend.className='plan-sector-legend';legend.hidden=true;
     legend.setAttribute('aria-label','Leyenda de sectores');
+    const legendHeader=document.createElement('div');
+    legendHeader.className='plan-sector-legend-header';
+    const legendTitle=document.createElement('span');
+    legendTitle.className='plan-sector-legend-title';
+    legendTitle.textContent='Sectores';
+    const legendToggle=document.createElement('button');
+    legendToggle.type='button';
+    legendToggle.className='plan-sector-legend-toggle';
+    const legendList=document.createElement('ul');
+    legendList.className='plan-sector-legend-list';
+    legendList.setAttribute('role','listbox');
+    legendList.setAttribute('aria-label','Etiquetas de sectores');
+    legendHeader.append(legendTitle,legendToggle);
+    legend.append(legendHeader,legendList);
     let current=null,layer=null,selecting=false,editing=null,gesture=null,vertexTap=null,saving=false,paint=false,memberSector=null,configTarget=null;
+    let legendCollapsed=false,selectedLegendKey=null,drawnSignature='',legendSignature='',legendOutsidePress=null;
+    const sectorGroupsByKey=new Map(),legendButtonsByKey=new Map(),legendSectorsByKey=new Map();
+    const legendKeyOf=sector=>`${sector.name}\0${String(sector.color||'').toLowerCase()}`;
+    function syncLegendCollapsed() {
+        legend.classList.toggle('is-collapsed',legendCollapsed);
+        legendList.hidden=legendCollapsed;
+        legendToggle.setAttribute('aria-expanded',String(!legendCollapsed));
+        legendToggle.setAttribute('aria-label',legendCollapsed?'Maximizar sectores':'Minimizar sectores');
+        legendToggle.title=legendCollapsed?'Mostrar sectores':'Minimizar sectores';
+        legendToggle.textContent=legendCollapsed?'+':'−';
+    }
+    syncLegendCollapsed();
+    legendToggle.addEventListener('click',()=>{
+        legendCollapsed=!legendCollapsed;
+        syncLegendCollapsed();
+    });
     const canAdd=()=>Boolean(current?.plan.permissions?.can_create_sectors ?? current?.plan.permissions?.can_assign);
     const editable=()=>Boolean(current?.plan.permissions?.can_edit_sectors);
     const selectable=()=>selecting && editable() && !editing && !saving && !current.isBusy?.() &&
@@ -115,8 +145,12 @@
         else if(sector.shape==='polygon') content.append(svgNode('polygon',{points:sector.points.join(' ')}));
         else content.append(svgNode('rect',{x:-.5,y:-.5,width:1,height:1}));
         content.setAttribute('opacity',.3);group.append(content);
-        const text=svgNode('text',{x:0,y:0,'class':'sector-label','text-anchor':'middle'});text.textContent=sector.name;
-        group.append(text);
+        if(!editing) {
+            const key=legendKeyOf(sector);
+            let entries=sectorGroupsByKey.get(key);
+            if(!entries) {entries=[];sectorGroupsByKey.set(key,entries);}
+            entries.push({sector,group});
+        }
         if(selected) {
             const width=sector.width,height=sector.height;
             const rect=svgNode('rect',{x:-width/2,y:-height/2,width,height,'class':'sector-selection','data-sector-handle':'move'});
@@ -133,6 +167,70 @@
         }
         layer.append(group);
     }
+    function decorateLegendGroup(entry,active) {
+        const {sector,group}=entry;
+        if(!group) return;
+        group.classList.toggle('is-legend-selected',active);
+        for(const node of group.querySelectorAll('.sector-legend-frame, .sector-label')) node.remove();
+        if(!active) return;
+        const width=Math.max(1,Number(sector.width)||1);
+        const height=Math.max(1,Number(sector.height)||1);
+        const pad=4;
+        const frame=svgNode('rect',{x:-width/2-pad,y:-height/2-pad,width:width+pad*2,height:height+pad*2,rx:4,class:'sector-legend-frame'});
+        const label=svgNode('text',{x:0,y:0,class:'sector-label','text-anchor':'middle','dominant-baseline':'central'});
+        label.textContent=sector.name;
+        group.append(frame,label);
+    }
+    function combinedSectorBounds(sectors,dims) {
+        let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+        for(const s of sectors) {
+            const rad=(Number(s.rotation)||0)*Math.PI/180;
+            const cos=Math.abs(Math.cos(rad)),sin=Math.abs(Math.sin(rad));
+            const w=Math.max(1,Number(s.width)||1),h=Math.max(1,Number(s.height)||1);
+            const hw=(w*cos+h*sin)/2,hh=(w*sin+h*cos)/2;
+            minX=Math.min(minX,s.x-hw);maxX=Math.max(maxX,s.x+hw);
+            minY=Math.min(minY,s.y-hh);maxY=Math.max(maxY,s.y+hh);
+        }
+        if(!Number.isFinite(minX)||!dims?.width||!dims?.height) return null;
+        return {minX:minX/dims.width,maxX:maxX/dims.width,minY:minY/dims.height,maxY:maxY/dims.height};
+    }
+    function syncLegendVisualState() {
+        for(const [key,button] of legendButtonsByKey) {
+            const active=key===selectedLegendKey;
+            button.classList.toggle('is-selected',active);
+            button.setAttribute('aria-selected',String(active));
+        }
+    }
+    function setSelectedLegendKey(nextKey,{focus=false}={}) {
+        const resolved=nextKey && legendSectorsByKey.has(nextKey) ? nextKey : null;
+        const prevKey=selectedLegendKey;
+        if(prevKey && prevKey!==resolved) {
+            for(const entry of sectorGroupsByKey.get(prevKey)||[]) decorateLegendGroup(entry,false);
+            const prevButton=legendButtonsByKey.get(prevKey);
+            if(prevButton) {prevButton.classList.remove('is-selected');prevButton.setAttribute('aria-selected','false');}
+        }
+        selectedLegendKey=resolved;
+        if(resolved) {
+            if(prevKey!==resolved) {
+                for(const entry of sectorGroupsByKey.get(resolved)||[]) decorateLegendGroup(entry,true);
+                const nextButton=legendButtonsByKey.get(resolved);
+                if(nextButton) {nextButton.classList.add('is-selected');nextButton.setAttribute('aria-selected','true');}
+            }
+            if(focus && current?.viewer?.focusNormalizedBox) {
+                const dims=dimensions();
+                const bounds=combinedSectorBounds(legendSectorsByKey.get(resolved)||[],dims);
+                if(bounds) current.viewer.focusNormalizedBox(bounds);
+            }
+        }
+        if(prevKey===resolved) syncLegendVisualState();
+    }
+    legendList.addEventListener('click',event=>{
+        const button=event.target.closest('.sector-legend-item');
+        if(!button || editing) return;
+        const key=button.dataset.legendKey || '';
+        if(!key) return;
+        setSelectedLegendKey(selectedLegendKey===key ? null : key,{focus:selectedLegendKey!==key});
+    });
     function tracedPolygon() {
         const points=editing.vertices;
         if(points.length!==6) return null;
@@ -181,35 +279,89 @@
         if(!(await window.workbookEditor.requestClose())||!valid(context)||!editable()) return;
         await context.setMode('explore');
         if(!valid(context)||!editable()) return;
+        setSelectedLegendKey(null);
         selecting=true;
         draw();
     }
-    function draw() {
+    function buildSvgSignature(sectors,dims) {
+        const parts=[current?.kind||'pdf',dims.page,dims.width.toFixed(2),dims.height.toFixed(2),dims.unit.toFixed(4),selectable()?'1':'0',editing?`e:${editing.draft.id}`:''];
+        for(const s of sectors) {
+            parts.push(`${s.id}|${s.x}|${s.y}|${s.width}|${s.height}|${s.rotation}|${s.shape}|${s.color}|${s.name}|${s.strokes?.length||0}|${s.points?.length||0}`);
+        }
+        return parts.join(';');
+    }
+    function draw(force=false) {
         updateEditButtons();
-        legend.hidden=true;
-        if(!current||!ensureLayer()) return;
-        layer.replaceChildren();
+        if(!current) {legend.hidden=true;return;}
         const dims=dimensions();
+        if(!dims) {legend.hidden=true;return;}
         const sectors=(current.plan.sectors||[]).filter(sector=>sector.page===dims.page && sector.id!==editing?.draft.id);
-        for(const sector of sectors) drawSector(sector);
-        if(editing && editing.draft.page===dims.page) {
-            if(editing.vertices) drawVertices();
-            else {drawSector(editing.draft,!paint);sectors.push(editing.draft);}
+        const host=current.kind==='pdf'?current.viewer.stage:current.viewer.svg;
+        const svgSig=editing?'':buildSvgSignature(sectors,dims);
+        const needSvg=force || Boolean(editing) || !host || layer?.parentNode!==host || svgSig!==drawnSignature;
+        if(needSvg) {
+            if(!ensureLayer()) {legend.hidden=true;return;}
+            layer.replaceChildren();
+            sectorGroupsByKey.clear();
+            for(const sector of sectors) drawSector(sector);
+            if(editing && editing.draft.page===dims.page) {
+                if(editing.vertices) drawVertices();
+                else {drawSector(editing.draft,!paint);sectors.push(editing.draft);}
+            }
+            drawnSignature=editing?'':svgSig;
+            if(selectedLegendKey && !editing) {
+                for(const entry of sectorGroupsByKey.get(selectedLegendKey)||[]) decorateLegendGroup(entry,true);
+            }
+        } else if(layer) {
+            layer.classList.toggle('editing',Boolean(editing));
         }
-        legend.replaceChildren();
-        const legendEntries=new Set();
+
+        const legendEntries=new Map();
+        const legendParts=[];
         for(const sector of sectors) {
-            const key=JSON.stringify([sector.name,sector.color.toLowerCase()]);
-            if(legendEntries.has(key)) continue;
-            legendEntries.add(key);
-            const row=document.createElement('li');row.className='sector-row';
-            const swatch=document.createElement('span');swatch.className='sector-swatch';
-            swatch.style.background=sector.color;swatch.setAttribute('aria-hidden','true');
-            const name=document.createElement('span');name.textContent=sector.name;
-            row.append(swatch,name);legend.append(row);
+            const key=legendKeyOf(sector);
+            let groupList=legendEntries.get(key);
+            if(!groupList) {
+                groupList=[];
+                legendEntries.set(key,groupList);
+                legendParts.push(`${sector.name}\0${String(sector.color||'').toLowerCase()}`);
+            }
+            groupList.push(sector);
         }
+        const nextLegendSig=legendParts.join('\n');
         const frame=current.viewport.closest('.plan-view-frame');
         if(frame && legend.parentNode!==frame) frame.append(legend);
+        if(force || nextLegendSig!==legendSignature) {
+            legendSectorsByKey.clear();
+            legendButtonsByKey.clear();
+            legendList.replaceChildren();
+            const fragment=document.createDocumentFragment();
+            for(const [key,listItems] of legendEntries) {
+                const sample=listItems[0];
+                legendSectorsByKey.set(key,listItems);
+                const row=document.createElement('li');row.className='sector-row';row.setAttribute('role','presentation');
+                const button=document.createElement('button');button.type='button';
+                button.className='sector-legend-item';
+                button.setAttribute('role','option');
+                button.dataset.legendKey=key;
+                button.setAttribute('aria-selected',String(key===selectedLegendKey));
+                if(key===selectedLegendKey) button.classList.add('is-selected');
+                const swatch=document.createElement('span');swatch.className='sector-swatch';
+                swatch.style.background=sample.color;swatch.setAttribute('aria-hidden','true');
+                const name=document.createElement('span');name.className='sector-legend-name';name.textContent=sample.name;
+                button.append(swatch,name);row.append(button);fragment.append(row);
+                legendButtonsByKey.set(key,button);
+            }
+            legendList.append(fragment);
+            legendSignature=nextLegendSig;
+        } else {
+            for(const [key,listItems] of legendEntries) legendSectorsByKey.set(key,listItems);
+        }
+        if(selectedLegendKey && (!legendSectorsByKey.has(selectedLegendKey) || editing)) {
+            setSelectedLegendKey(null);
+        } else {
+            syncLegendVisualState();
+        }
         legend.hidden=!frame||sectors.length===0;
     }
     function syncFields() {
@@ -236,10 +388,11 @@
     }
     function beginEditing(draft,previous,{transform=false}={}) {
         selecting=false;
+        setSelectedLegendKey(null);
         const vertices=draft.shape==='polygon'&&!draft.points?.length?[]:null;
         editing={context:current,previous,draft,vertices};paint=!transform&&draft.shape==='brush';
         byId('sectorKeepRatio').checked=false;
-        current.viewport.classList.add('sector-editing');dock.hidden=false;syncFields();draw();
+        current.viewport.classList.add('sector-editing');dock.hidden=false;syncFields();draw(true);
         window.projectWorkspace.update();
     }
     function stopEditing() {
@@ -543,8 +696,8 @@
     }
     const bound=new WeakSet();
     function render(context) {
-        if(!context) {stopEditing();removeLayer();legend.remove();legend.hidden=true;current=null;updateEditButtons();list.modal.hide();settings.modal.hide();return;}
-        if(current?.plan!==context.plan) {stopEditing();removeLayer();list.modal.hide();settings.modal.hide();}
+        if(!context) {stopEditing();setSelectedLegendKey(null);removeLayer();legend.remove();legend.hidden=true;drawnSignature='';legendSignature='';legendSectorsByKey.clear();legendButtonsByKey.clear();sectorGroupsByKey.clear();current=null;updateEditButtons();list.modal.hide();settings.modal.hide();return;}
+        if(current?.plan!==context.plan) {stopEditing();setSelectedLegendKey(null);legendCollapsed=false;syncLegendCollapsed();removeLayer();drawnSignature='';legendSignature='';list.modal.hide();settings.modal.hide();}
         current=context;
         if((editing&&!(editing.previous?editable():canAdd()))||(!editable()&&selecting)) stopEditing();
         if(selecting&&!current.plan.sectors?.length) leaveSelection();
@@ -596,11 +749,35 @@
         button.onclick=()=>{byId('btnPlanFullscreenMenu').click();action();};byId('fullscreenPlanMenu').append(button);
     }
     byId('fullscreenEditSectors').onclick=toggleSelection;
+    document.addEventListener('pointerdown',event=>{
+        if(!selectedLegendKey||editing||event.button!==0||!event.isPrimary) {legendOutsidePress=null;return;}
+        const target=event.target;
+        if(!(target instanceof Element)||legend.contains(target)) {legendOutsidePress=null;return;}
+        legendOutsidePress={id:event.pointerId,x:event.clientX,y:event.clientY,plan:current?.plan,type:event.pointerType};
+    },true);
+    document.addEventListener('pointermove',event=>{
+        if(!legendOutsidePress||legendOutsidePress.id!==event.pointerId) return;
+        const limit=legendOutsidePress.type==='touch'?12:6;
+        if(Math.hypot(event.clientX-legendOutsidePress.x,event.clientY-legendOutsidePress.y)>limit) legendOutsidePress=null;
+    },true);
+    document.addEventListener('pointerup',event=>{
+        const press=legendOutsidePress;
+        legendOutsidePress=null;
+        if(!press||press.id!==event.pointerId||press.plan!==current?.plan||!selectedLegendKey) return;
+        const limit=press.type==='touch'?12:6;
+        if(Math.hypot(event.clientX-press.x,event.clientY-press.y)>limit) return;
+        const target=document.elementFromPoint?.(event.clientX,event.clientY)||event.target;
+        if(target instanceof Element && legend.contains(target)) return;
+        setSelectedLegendKey(null);
+    },true);
+    document.addEventListener('pointercancel',()=>{legendOutsidePress=null;},true);
+    document.addEventListener('wheel',()=>{legendOutsidePress=null;},{capture:true,passive:true});
     document.addEventListener('keydown',event=>{
         if(event.key!=='Escape'||saving) return;
         if(editing) {event.preventDefault();stopEditing();}
         else if(selecting) {event.preventDefault();leaveSelection();}
+        else if(selectedLegendKey) {event.preventDefault();setSelectedLegendKey(null);}
     });
-    window.planSectors={render,open:openList,create:()=>configure(),leaveSelection,placementError,sectorForButton,get selecting(){return selecting;},get editing(){return Boolean(editing);}};
+    window.planSectors={render,open:openList,create:()=>configure(),leaveSelection,placementError,sectorForButton,selectLegend:key=>setSelectedLegendKey(key,{focus:Boolean(key)}),clearLegendSelection:()=>setSelectedLegendKey(null),get selectedLegend(){return selectedLegendKey;},get selecting(){return selecting;},get editing(){return Boolean(editing);}};
     render(window.projectWorkspace?.active);
 })();

@@ -221,6 +221,30 @@ class DxfViewer {
         this.update();
     }
 
+    focusNormalizedBox(bounds, { minRelativeZoom = 1.35, maxRelativeZoom = 2.5, padding = 1.85 } = {}) {
+        if (!this.svg || !this.initial || !bounds) return false;
+        const minX = Math.max(0, Math.min(1, Number(bounds.minX) || 0));
+        const minY = Math.max(0, Math.min(1, Number(bounds.minY) || 0));
+        const maxX = Math.max(minX, Math.min(1, Number(bounds.maxX) ?? minX));
+        const maxY = Math.max(minY, Math.min(1, Number(bounds.maxY) ?? minY));
+        const boxNormW = Math.max(0.02, maxX - minX);
+        const boxNormH = Math.max(0.02, maxY - minY);
+        const zoomByBox = Math.min(1 / (boxNormW * padding), 1 / (boxNormH * padding));
+        const zoomFactor = Math.max(minRelativeZoom, Math.min(maxRelativeZoom, zoomByBox));
+        const width = Math.max(this.initial.width / 100, Math.min(this.initial.width * 4, this.initial.width / zoomFactor));
+        const height = this.initial.height * (width / this.initial.width);
+        const centerX = this.initial.x + ((minX + maxX) / 2) * this.initial.width;
+        const centerY = this.initial.y + ((minY + maxY) / 2) * this.initial.height;
+        this.view = {
+            x: centerX - width / 2,
+            y: centerY - height / 2,
+            width,
+            height,
+        };
+        this.update();
+        return true;
+    }
+
     zoom(factor, clientX, clientY) {
         if (!this.svg) return;
         const rect = this.container.getBoundingClientRect();

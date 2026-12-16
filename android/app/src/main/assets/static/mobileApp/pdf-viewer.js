@@ -415,6 +415,38 @@ class PdfPlanViewer {
         if (changed || !this.canvas || this.detailCanvas || this.renderTask) this.scheduleRender();
     }
 
+    focusNormalizedBox(bounds, { minRelativeZoom = 1.35, maxRelativeZoom = 2.5, padding = 1.85 } = {}) {
+        if (!this.page || !this.baseViewport || !bounds) return false;
+        const containerWidth = Math.max(80, this.container.clientWidth || 360);
+        const containerHeight = Math.max(80, this.container.clientHeight || 360);
+        const minX = Math.max(0, Math.min(1, Number(bounds.minX) || 0));
+        const minY = Math.max(0, Math.min(1, Number(bounds.minY) || 0));
+        const maxX = Math.max(minX, Math.min(1, Number(bounds.maxX) ?? minX));
+        const maxY = Math.max(minY, Math.min(1, Number(bounds.maxY) ?? minY));
+        const boxWidth = Math.max(0.02, maxX - minX) * this.baseViewport.width;
+        const boxHeight = Math.max(0.02, maxY - minY) * this.baseViewport.height;
+        const fitScale = this.fitScale();
+        const fitToBox = Math.min(containerWidth / (boxWidth * padding), containerHeight / (boxHeight * padding));
+        const minScale = fitScale * minRelativeZoom;
+        const maxScale = Math.min(fitScale * this.maxZoom, fitScale * maxRelativeZoom);
+        const clamped = Math.max(fitScale / 4, Math.min(fitScale * this.maxZoom, Math.max(minScale, Math.min(maxScale, fitToBox))));
+        if (Math.abs(clamped - this.scale) > 1e-6) {
+            this.scale = clamped;
+            this.isFit = false;
+            this.layoutStage();
+        }
+        const stageWidth = this.baseViewport.width * this.scale;
+        const stageHeight = this.baseViewport.height * this.scale;
+        const centerX = ((minX + maxX) / 2) * stageWidth;
+        const centerY = ((minY + maxY) / 2) * stageHeight;
+        const maxLeft = Math.max(0, stageWidth - containerWidth);
+        const maxTop = Math.max(0, stageHeight - containerHeight);
+        this.container.scrollLeft = Math.max(0, Math.min(maxLeft, centerX - containerWidth / 2));
+        this.container.scrollTop = Math.max(0, Math.min(maxTop, centerY - containerHeight / 2));
+        this.scheduleRender();
+        return true;
+    }
+
     setMarkers(markers) {
         this.markers = (markers || []).map((marker) => ({ ...marker }));
         this.renderMarkers();

@@ -466,8 +466,8 @@
                 target.markers.push(marker);
                 selectedId = marker.id;
                 updateMarkers();
-                status('Botón guardado en este dispositivo · Pendiente de sincronizar.');
-                if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus('Botón guardado en este dispositivo.');
+                status('Botón guardado localmente.');
+                if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus('Botón guardado localmente.');
                 window.projectWorkspace?.dirty();
                 return;
             }
@@ -557,6 +557,7 @@
             if (currentRevision !== revision || !loaded) return;
             updateMarkers();
             activateProject();
+            if (!plan._fromOfflineCache) window.projectWorkspace?.keepOnDevice?.(plan, nextPlan._localSourceFile);
             status(plan.workbook_error || 'Plano listo. Puede recorrer sus páginas y añadir botones.');
             clearError();
             return true;
@@ -598,6 +599,7 @@
         if (!file || busy || !appState.user) return;
         if (!file.name.toLowerCase().endsWith('.pdf')) { showError('Solo se admiten archivos .pdf.'); return; }
         if (!file.size || file.size > 20 * 1024 * 1024) { showError('Seleccione un PDF con contenido y de hasta 20 MB.'); return; }
+        if (!navigator.onLine) { showError('Sin conexión con la nube. Necesitas conexión para importar y guardar un plano en la nube.'); return; }
         const currentRevision = ++revision;
         setBusy(true);
         status('Importando y dibujando el PDF…');
@@ -608,11 +610,10 @@
                 imported = await upload('/api/pdf/plans/import/', file);
                 imported._localSourceFile = file;
             } catch (error) {
-                if (!appState.user?.permissions?.can_save_pdf_plan || !window.relOffline?.projectUnavailable?.(error)) throw error;
-                const draft = await window.relOffline.createProjectDraft(file, 'pdf');
-                status('Borrador guardado en este dispositivo.');
-                await window.offlineProjectEditor.open(draft);
-                return;
+                if (!navigator.onLine) {
+                    throw new Error('Sin conexión con la nube. Necesitas conexión para importar y guardar un plano en la nube.');
+                }
+                throw error;
             }
             await openPlan(imported, currentRevision);
         }

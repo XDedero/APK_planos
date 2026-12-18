@@ -445,7 +445,7 @@
             context.data = result;
             context.editing = !finish;
             context.options.onSaved(result.button);
-            status(isLiveAutoSave() ? 'Cambios guardados.' : 'Cambios guardados. Pulsa «Guardar plano» para publicarlos.');
+            status('Cambios guardados.');
         } catch (error) { if (isCurrent(context)) status(error.message, true); }
         finally {
             context.saving = false;

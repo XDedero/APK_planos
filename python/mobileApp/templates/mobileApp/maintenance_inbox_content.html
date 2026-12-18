@@ -1,3 +1,4 @@
+<div data-inbox-content data-user="{{ inbox_user_id|default:request.user.pk|default:'' }}" data-revision="{{ inbox_revision|default:'' }}" data-can-reply="{{ can_reply|yesno:'true,false' }}">
 {% if review_page %}
   <section id="maintenanceReviewSection" class="mb-4" aria-labelledby="maintenance-review-heading">
     <h2 id="maintenance-review-heading" class="h4 mb-3">Mantenciones por revisar</h2>
@@ -84,9 +85,10 @@
   {% endfor %}
 </div>
 {% if page.has_other_pages %}
-  <nav class="d-flex flex-wrap align-items-center gap-3 mt-4" aria-label="Páginas del buzón">
+  <nav class="d-flex flex-wrap align-items-center gap-3 mt-4" aria-label="Páginas del buzón" data-inbox-pages>
     {% if page.has_previous %}<a class="btn btn-outline-secondary btn-sm" href="?page={{ page.previous_page_number }}">Anterior</a>{% endif %}
     <span>Página {{ page.number }} de {{ page.paginator.num_pages }}</span>
     {% if page.has_next %}<a class="btn btn-outline-secondary btn-sm" href="?page={{ page.next_page_number }}">Siguiente</a>{% endif %}
   </nav>
 {% endif %}
+</div>

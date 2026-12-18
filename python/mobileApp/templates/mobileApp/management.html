@@ -7,6 +7,8 @@
   <link rel="stylesheet" href="{% static 'mobileApp/vendor/bootstrap.min.css' %}">
   <link rel="stylesheet" href="{% static 'mobileApp/vendor/bootstrap-icons.css' %}">
   <link rel="stylesheet" href="{% static 'mobileApp/management.css' %}?v={{ asset_version }}">
+  <link rel="stylesheet" href="{% static 'mobileApp/spare-parts.css' %}?v={{ asset_version }}">
+  <link rel="stylesheet" href="{% static 'mobileApp/maintenance-inbox.css' %}?v={{ asset_version }}">
   {% include 'mobileApp/company_theme.html' %}
 </head>
 <body>
@@ -15,7 +17,7 @@
     <a class="back-link" href="/">← Volver a los planos</a>
     <h1 class="mt-3 mb-1">Administración{% if company_name %} · {{ company_name }}{% endif %}</h1>
     <p class="text-secondary mb-0">Usuarios y categorías de la empresa.</p>
-    <a href="{% url 'notifications' %}" class="btn btn-outline-primary btn-sm mt-3"><i class="bi bi-bell" aria-hidden="true"></i> Buzón de notificaciones</a>
+    <a href="{% url 'notifications' %}" class="btn btn-outline-primary btn-sm mt-3" data-open-inbox><i class="bi bi-bell" aria-hidden="true"></i> Buzón de notificaciones</a>
     <a href="{% url 'index' %}?inventario=1" class="btn btn-outline-primary btn-sm mt-3"><i class="bi bi-box-seam" aria-hidden="true"></i> Inventario de repuestos</a>
     <a href="{% url 'compose_announcement' %}" class="btn btn-outline-primary btn-sm mt-3">Crear notificación</a>
     {% if can_edit_company %}<a href="{% url 'company_profile' %}" class="btn btn-outline-primary btn-sm mt-3">Configuración de la empresa</a>{% endif %}
@@ -78,5 +80,8 @@
   </form>
 </dialog>
 <script src="{% static 'mobileApp/management.js' %}?v={{ asset_version }}"></script>
+{% url 'management_panel' as inbox_return_url %}
+{% include 'mobileApp/maintenance_inbox_panel.html' with inbox_return_url=inbox_return_url inbox_return_label='a Administración' %}
+{% include 'mobileApp/maintenance_inbox_scripts.html' %}
 </body>
 </html>

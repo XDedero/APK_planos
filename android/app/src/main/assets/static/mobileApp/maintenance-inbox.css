@@ -1,0 +1,86 @@
+.inbox-panel {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    border: 0;
+    overscroll-behavior: contain;
+    background: var(--company-soft, #f3f6fb);
+    color: var(--company-ink, #1d2c44);
+}
+.inbox-panel .management-shell { max-width: 1180px; }
+.inbox-panel h1 { font-weight: 750; letter-spacing: -.04em; }
+.inbox-panel .back-link { color: var(--company-ink, #476480); text-decoration: none; }
+.inbox-panel .management-card {
+    min-width: 0;
+    padding: clamp(1rem, 2vw, 1.5rem);
+    border: 1px solid var(--company-border, #e1e8f1);
+    border-radius: 18px;
+    background: var(--company-surface, white);
+}
+.inbox-panel .repair-dialog {
+    width: min(32rem, calc(100% - 2rem));
+    max-height: 85dvh;
+    padding: 1.25rem;
+    border: 1px solid var(--company-border, #d5dce5);
+    border-radius: 1rem;
+}
+.inbox-panel .repair-dialog::backdrop { background: rgb(12 24 38 / 55%); }
+.evidence-lightbox {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    border: 0;
+    background: rgb(11 20 34 / 94%);
+    color: #fff;
+    overscroll-behavior: contain;
+}
+.evidence-lightbox[open] { display: flex; flex-direction: column; }
+.evidence-lightbox::backdrop { background: rgb(11 20 34 / 82%); }
+.evidence-lightbox-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .75rem;
+    padding: .75rem 1rem;
+    background: rgb(11 20 34 / 90%);
+    border-bottom: 1px solid rgb(255 255 255 / 14%);
+    flex-shrink: 0;
+}
+.evidence-lightbox-title {
+    flex: 1;
+    min-width: 0;
+    font-size: .92rem;
+    font-weight: 600;
+    text-align: center;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.evidence-lightbox-stage {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 1rem;
+    overflow: auto;
+}
+.evidence-lightbox-img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    border-radius: 10px;
+    box-shadow: 0 12px 40px rgb(0 0 0 / 45%);
+}
+.evidence-lightbox-status { margin: 0; color: #e2e8f0; font-size: .95rem; }

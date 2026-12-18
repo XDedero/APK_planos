@@ -53,6 +53,7 @@
     <link rel="stylesheet" href="{% static 'mobileApp/motor-library.css' %}?v={{ asset_version }}">
     <link rel="stylesheet" href="{% static 'mobileApp/mobile-layout.css' %}?v={{ asset_version }}">
     <link rel="stylesheet" href="{% static 'mobileApp/spare-parts.css' %}?v={{ asset_version }}">
+    <link rel="stylesheet" href="{% static 'mobileApp/maintenance-inbox.css' %}?v={{ asset_version }}">
     {% include 'mobileApp/company_theme.html' %}
     <style>
         :root {
@@ -162,7 +163,7 @@
                             <li id="menuItemMyPlans" hidden><a class="dropdown-item" href="#"><i class="bi bi-clock-history text-primary"></i><span>Historial de mis planos</span></a></li>
                             <li><a class="dropdown-item" href="{% url 'change_password' %}"><i class="bi bi-key" aria-hidden="true"></i> Cambiar contraseña</a></li>
                             <li><hr class="dropdown-divider my-1"></li>
-                            <li hidden id="nativeDeviceMenu"><button type="button" class="dropdown-item">Trabajo sin conexión</button></li>
+                            <li hidden id="nativeDeviceMenu"><button type="button" class="dropdown-item">Estado y actualizaciones</button></li>
                             <!-- Ítem 3: Cerrar sesión -->
                             <li>
                                 <a class="dropdown-item text-danger" href="#" id="menuItemLogout">
@@ -187,7 +188,7 @@
                     </div>
 
                     <p id="appAuthError" class="small text-danger" role="alert"></p>
-                    <a class="btn btn-outline-primary w-100 mb-3 rounded-3" href="{% url 'notifications' %}">
+                    <a class="btn btn-outline-primary w-100 mb-3 rounded-3" href="{% url 'notifications' %}" data-open-inbox>
                         <i class="bi bi-bell me-1" aria-hidden="true"></i> Buzón de notificaciones
                     </a>
                     <a id="btnAdminister" class="btn btn-outline-primary w-100 mb-3 rounded-3" href="/administracion/" hidden>
@@ -669,6 +670,8 @@
         </div>
     </div>
 
+    {% url 'index' as inbox_return_url %}
+    {% include 'mobileApp/maintenance_inbox_panel.html' with inbox_return_url=inbox_return_url inbox_return_label='a los planos' %}
     <!-- Bootstrap 5.3 Bundle JS con Popper -->
     <script src="{% static 'mobileApp/vendor/bootstrap.bundle.min.js' %}?v={{ asset_version }}" defer></script>
 
@@ -687,7 +690,6 @@
         data-sheetjs-url="{% static 'mobileApp/vendor/xlsx.full.min.js' %}?v=0.20.3"></script>
     <script src="{% static 'mobileApp/plan-workflow.js' %}?v={{ asset_version }}" defer></script>
     <script src="{% static 'mobileApp/pdf-viewer.js' %}?v={{ asset_version }}" defer></script>
-    <script src="{% static 'mobileApp/offline-project-editor.js' %}?v={{ asset_version }}" defer></script>
     <script src="{% static 'mobileApp/workbook-editor.js' %}?v={{ asset_version }}" defer></script>
     <script src="{% static 'mobileApp/pdf-workflow.js' %}?v={{ asset_version }}" defer></script>
     <script src="{% static 'mobileApp/plan-display.js' %}?v={{ asset_version }}" defer></script>
@@ -701,5 +703,6 @@
     <script src="{% static 'mobileApp/spare-parts.js' %}?v={{ asset_version }}" defer></script>
     <script src="{% static 'mobileApp/plan-versions.js' %}?v={{ asset_version }}" defer></script>
     <script src="{% static 'mobileApp/connection-signal.js' %}?v={{ asset_version }}" defer></script>
+    {% include 'mobileApp/maintenance_inbox_scripts.html' %}
 </body>
 </html>

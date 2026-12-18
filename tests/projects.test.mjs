@@ -181,7 +181,7 @@ test('project(versionOnly) skips repairs state and auth_user lookup', async () =
   assert.equal(result.revision, `rev:${row.association_key}`);
   assert.equal(result.legacy_revision, row.excel_date);
   assert.equal(result.can_edit, true);
-  assert.equal(result.auto_save, false);
+  assert.equal(result.auto_save, true);
 });
 
 test('projects(), liveState(), and setAutoSave() handle auto_save and mobileApp_liveplanstate schema', async () => {
@@ -254,11 +254,12 @@ test('projects(), liveState(), and setAutoSave() handle auto_save and mobileApp_
   const viewer = { company_id: 'comp-1', username: 'viewer_1', role: 'viewer', primary_administrator: false };
 
   const beforeLive = await api.liveState(owner, 'drive_pdf_9');
-  assert.equal(beforeLive.auto_save, false);
-  assert.match(beforeLive.revision, /^0:1:/);
+  assert.equal(beforeLive.auto_save, true);
+  assert.match(beforeLive.revision, /^1:1:/);
 
   await assert.rejects(api.setAutoSave(viewer, 'drive_pdf_9', { auto_save: true }), err => err.status === 403);
   await assert.rejects(api.setAutoSave(owner, 'drive_pdf_9', { auto_save: 'yes' }), err => err.status === 400);
+  await assert.rejects(api.setAutoSave(owner, 'drive_pdf_9', { auto_save: false }), err => err.status === 400);
 
   const toggled = await api.setAutoSave(owner, 'drive_pdf_9', { auto_save: true });
   assert.equal(toggled.auto_save, true);

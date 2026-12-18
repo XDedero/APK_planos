@@ -1200,7 +1200,7 @@
             const count = this.pending.size;
             const draft = this.formulaDirty || (this.activeEdit && this.activeEdit.input.value !== this.activeEdit.originalText);
             this.pendingLabel.textContent = !this.canEdit ? 'Solo lectura' : count || draft ? `${count + (draft ? 1 : 0)} cambio${count + (draft ? 1 : 0) === 1 ? '' : 's'} sin guardar` : this.pieceUnpublished ? 'Cambios pendientes de Guardar pieza' : 'Sin cambios pendientes';
-            if (!count && !draft && this.offlineDraft.size) this.pendingLabel.textContent = 'Guardado en el dispositivo · pendiente de sincronizar';
+            if (!count && !draft && this.offlineDraft.size) this.pendingLabel.textContent = 'Guardado localmente';
             this.saveButton.disabled = !this.canEdit || this.busy || this.staleRevision;
             this.saveMotorButton.disabled = (!this.pieceEdit && Boolean(this.pieceRegistration?.registered)) || this.busy || this.staleRevision;
             this.replacePieceButton.disabled = this.busy || this.staleRevision;
@@ -1259,13 +1259,8 @@
                     this.sheetSelect.value = this.sheet;
                     this.currentSheetRevision = this.cachedSheetRevision(result, this.sheet);
                 }
-                const plan = window.projectWorkspace?.active?.plan;
-                const savedForPlan = this.metadata.id === plan?.workbook?.id || this.context === 'button-source';
-                this.setStatus(savedForPlan && !plan?.auto_save
-                    ? 'Cambios de Excel guardados. Usa «Guardar plano» para almacenarlos en la nube.'
-                    : 'Cambios de Excel guardados.', 'success');
+                this.setStatus('Cambios de Excel guardados.', 'success');
                 this.updateCanvasSize();
-                if(result.offline_pending) this.setStatus('Cambios guardados en este dispositivo. Pendientes de sincronizar con el servidor.', 'success');
                 this.updateSelectionInputs();
                 this.render();
                 this.notifySaved(result);
@@ -1334,14 +1329,17 @@
         }
 
         markStale() {
-            this.staleRevision = true;
             this.invalidateCache(this.metadata);
-            this.setStatus('Otro usuario guardó cambios en este Excel. Sus cambios siguen aquí. Copie los valores que necesite y use Recargar para abrir la versión actual.', 'error');
-            this.rowButton.disabled = true;
-            this.colButton.disabled = true;
-            this.formula.readOnly = true;
-            if (this.activeEdit) this.activeEdit.input.readOnly = true;
-            this.updatePending();
+            this.staleRevision = true;
+            this.pending.clear();
+            this.formulaDirty = false;
+            this.activeEdit = null;
+            this.setStatus('Actualizando Excel con la última versión de la nube…');
+            this.reload(true).then(() => {
+                if (this.visible) this.setStatus('Excel actualizado automáticamente desde la nube.', 'success');
+            }).catch((error) => {
+                if (this.visible) this.setStatus(error.message, 'error');
+            });
         }
 
         refreshLive(plan) {
@@ -1372,11 +1370,11 @@
             this.reload();
         }
 
-        async reload() {
+        async reload(force = false) {
             if (this.busy || !this.metadata) return;
             this.commitAll();
             const epoch = this.epoch;
-            if (this.hasUnsavedChanges &&
+            if (!force && this.hasUnsavedChanges &&
                 !(await window.confirmAppAction('Recargar ficha', 'Al recargar se descartarán los cambios sin guardar.', 'Recargar ficha', { danger: true }))) return;
             if (epoch !== this.epoch || this.busy) return;
             this.invalidateCache(this.metadata, this.sheet);

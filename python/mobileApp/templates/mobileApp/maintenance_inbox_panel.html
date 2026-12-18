@@ -1,0 +1,25 @@
+<dialog class="inbox-panel" id="inboxPanel" aria-labelledby="inboxTitle">
+  <main class="container management-shell py-4 py-lg-5" id="maintenanceInbox"
+        data-changes-url="{% url 'notification_changes' %}"
+        data-sync-url="/notificaciones/sincronizar/">
+    <header class="mb-4">
+      <nav class="d-flex flex-wrap gap-3 mb-3" aria-label="Volver">
+        <a class="back-link" href="{{ inbox_return_url }}" data-inbox-back autofocus>← Volver {{ inbox_return_label }}</a>
+        {% if inbox_return_url == '/' %}
+          <a class="back-link" href="{% url 'management_panel' %}" data-inbox-admin hidden>Administración</a>
+        {% endif %}
+      </nav>
+      <h1 id="inboxTitle">Buzón de notificaciones</h1>
+      <div id="deviceNotifications" class="d-flex flex-wrap align-items-center gap-2 mt-3"
+           data-subscription-url="{% url 'push_subscription' %}" data-worker-url="{% url 'pwa_service_worker' %}">
+        {% csrf_token %}
+        <button type="button" class="btn btn-outline-primary btn-sm" disabled>Activar notificaciones en este dispositivo</button>
+        <span class="small text-secondary" role="status">Preparando notificaciones…</span>
+      </div>
+    </header>
+    <p class="text-secondary mt-3" data-inbox-status role="status" hidden></p>
+    <button class="btn btn-outline-primary btn-sm" type="button" data-inbox-retry hidden>Reintentar</button>
+    <p class="text-danger mt-3" data-inbox-error role="alert" hidden></p>
+    <div data-inbox-body></div>
+  </main>
+</dialog>

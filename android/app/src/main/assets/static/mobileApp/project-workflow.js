@@ -1,7 +1,7 @@
 /* PDF and DXF share one project, saved-plan library and fullscreen workspace. */
 (() => {
     const byId = (id) => document.getElementById(id);
-    let active = null, saving = false, pendingAutoSave = null, deleting = false, full = false, placeholder = null, originalViewport = null;
+    let active = null, saving = false, deleting = false, full = false, placeholder = null, originalViewport = null;
     let selectedActions = null;
     let previousOverflow = '', fullscreenOwned = false;
     let pickingFile = false;
@@ -53,6 +53,43 @@
         <div id="fullscreenSelection" class="fullscreen-selection" hidden><span id="fullscreenSelectionName"></span><button type="button" id="fullscreenAdjustArea" hidden>Ajustar radio</button></div>
         <p id="fullscreenPlanStatus" class="fullscreen-plan-status" role="status"></p>`;
     document.body.append(overlay);
+    const slowSyncBanner = document.createElement('div');
+    slowSyncBanner.id = 'cloudSlowSyncBanner';
+    slowSyncBanner.className = 'cloud-slow-sync-banner';
+    slowSyncBanner.setAttribute('role', 'status');
+    slowSyncBanner.setAttribute('aria-live', 'polite');
+    slowSyncBanner.hidden = true;
+    slowSyncBanner.innerHTML = '<span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span class="cloud-slow-sync-text">Señal lenta: cargando plano de la nube…</span>';
+    document.body.append(slowSyncBanner);
+    const slowSyncTextEl = slowSyncBanner.querySelector('.cloud-slow-sync-text');
+    let slowSyncSeq = 0, slowSyncHideTimer = null;
+    function showSlowCloudSync(text = 'Señal lenta: cargando plano de la nube…') {
+        slowSyncSeq += 1;
+        clearTimeout(slowSyncHideTimer);
+        slowSyncHideTimer = null;
+        delete slowSyncBanner.dataset.state;
+        slowSyncTextEl.textContent = text;
+        slowSyncBanner.hidden = false;
+        return slowSyncSeq;
+    }
+    function hideSlowCloudSync(doneText = '') {
+        clearTimeout(slowSyncHideTimer);
+        if (!doneText) {
+            slowSyncBanner.hidden = true;
+            delete slowSyncBanner.dataset.state;
+            return;
+        }
+        const seq = slowSyncSeq;
+        slowSyncBanner.dataset.state = 'done';
+        slowSyncTextEl.textContent = doneText;
+        slowSyncBanner.hidden = false;
+        slowSyncHideTimer = setTimeout(() => {
+            if (slowSyncSeq === seq) {
+                slowSyncBanner.hidden = true;
+                delete slowSyncBanner.dataset.state;
+            }
+        }, 1800);
+    }
     const fullMenu = byId('fullscreenPlanMenu');
     const permissionDialog = document.createElement('dialog');
     permissionDialog.className = 'app-confirm plan-permissions-dialog';
@@ -456,7 +493,7 @@
             } catch (_) {
                 if (window.relOffline?.offline || !navigator.onLine) {
                     finishAutoSaveBar(jobId, 'offline', {
-                        detail: 'Sin conexión · Pendiente de subir a la nube',
+                        detail: 'Sin conexión · Guardado localmente',
                         elapsedMs: performance.now() - startedAt,
                         hideAfterMs: 4000,
                     });
@@ -499,7 +536,7 @@
             positionAutoSaveBar();
             if (wasOffline || window.relOffline?.offline || !navigator.onLine) {
                 finishAutoSaveBar(jobId, 'offline', {
-                    detail: 'Sin conexión · Pendiente de subir a la nube',
+                    detail: 'Sin conexión · Guardado localmente',
                     elapsedMs: performance.now() - startedAt,
                     hideAfterMs: 4000,
                 });
@@ -575,18 +612,9 @@
     }
     function rights(kind = active?.kind, plan = null) { return plan?.permissions || (active && active.kind === kind ? active.plan.permissions : null) || {}; }
     function canMove() { return Boolean(rights()[active?.kind === 'pdf' ? 'can_change_pdf_plan' : 'can_change_plan']); }
-    function canSave(kind = active?.kind) {
-        const permissions = rights(kind);
-        const targetPlan = active && active.kind === kind ? active.plan : null;
-        if (targetPlan?.auto_save === true) return false;
-        return active?.kind === kind && active.plan.is_draft === true && permissions.can_assign === true
-            && permissions[kind === 'pdf' ? 'can_save_pdf_plan' : 'can_save_plan'] === true
-            && (Boolean(window.relOffline) || !active.plan.saved_at || !window.relOffline?.offline);
-    }
-    function canToggleAutoSave(kind = active?.kind, plan = null) { return Boolean(rights(kind, plan).can_toggle_auto_save); }
     function canDelete(kind = active?.kind, plan = null) { return Boolean(rights(kind, plan)[kind === 'pdf' ? 'can_delete_pdf_plan' : 'can_delete_plan']); }
     function canDeleteMarker() { return Boolean(rights()[active?.kind === 'pdf' ? 'can_delete_pdf_marker' : 'can_delete_cad_marker']); }
-    function isBusy() { return saving || deleting || (!window.planosNative && active?.plan.cloud_status === 'pending' && !active?.plan.auto_save) || Boolean(active?.isBusy?.()); }
+    function isBusy() { return saving || deleting || Boolean(active?.isBusy?.()); }
     function update() {
         window.planSectors?.render(active);
         window.planDisplay?.render(active, selectedActions);
@@ -598,19 +626,6 @@
             const copy = byId(`btn${prefix}CopyButton`);
             copy.hidden = rights(kind).can_copy_button !== true;
             copy.disabled = copy.hidden || !selectedActions || isBusy();
-            const saveBtn = byId(`btn${prefix}SavePlan`);
-            if (saveBtn) {
-                saveBtn.hidden = !canSave(kind);
-                saveBtn.disabled = isBusy();
-            }
-            const toggleAllowed = active?.kind === kind && canToggleAutoSave(kind);
-            const wrap = byId(`${prefix === 'Pdf' ? 'pdf' : 'cad'}AutoSaveWrap`);
-            const input = byId(`${prefix === 'Pdf' ? 'pdf' : 'cad'}AutoSaveToggle`);
-            if (wrap) wrap.hidden = !toggleAllowed;
-            if (input) {
-                input.checked = Boolean(active?.kind === kind && (pendingAutoSave !== null ? pendingAutoSave : active.plan.auto_save));
-                input.disabled = !toggleAllowed || isBusy() || Boolean(window.relOffline?.offline) || !navigator.onLine;
-            }
             byId(`btnDelete${prefix}Plan`).disabled = isBusy();
         }
         const editable = Boolean(rights().can_assign);
@@ -623,17 +638,6 @@
             byId(`btn${prefix}AssignListing`).hidden = !rights(kind).can_change_plan;
             byId(`btn${prefix}ExportProject`).hidden = rights(kind).can_export === false;
         }
-        const fullSaveBtn = byId('fullscreenSavePlan'), fullSaveMenuBtn = byId('fullscreenSaveMenu');
-        if (fullSaveBtn) fullSaveBtn.hidden = !active || !canSave();
-        if (fullSaveMenuBtn) fullSaveMenuBtn.hidden = !active || !canSave();
-        const fullAutoSave = byId('fullscreenAutoSave');
-        if (fullAutoSave) {
-            const autoEnabled = Boolean(pendingAutoSave !== null ? pendingAutoSave : active?.plan.auto_save);
-            fullAutoSave.hidden = !active || !canToggleAutoSave();
-            fullAutoSave.setAttribute('aria-pressed', String(autoEnabled));
-            fullAutoSave.textContent = autoEnabled ? 'Auto guardado: Activado' : 'Auto guardado: Desactivado';
-            fullAutoSave.disabled = fullAutoSave.hidden || isBusy() || Boolean(window.relOffline?.offline) || !navigator.onLine;
-        }
         byId('fullscreenDeletePlan').hidden = !active || !canDelete();
         byId('fullscreenMoveMarkerQuick').hidden = !active || !canMove();
         byId('fullscreenPermissions').hidden = !rights().can_manage_plan_permissions;
@@ -641,27 +645,21 @@
             byId(`btn${prefix}PlanPermissions`).hidden = !rights(kind).can_manage_plan_permissions;
         }
         renderSidebarActions();
-        for (const id of ['fullscreenSavePlan', 'fullscreenSaveMenu', 'fullscreenDeletePlan', 'fullscreenAddMarker', 'fullscreenMoveMarkerQuick']) {
+        for (const id of ['fullscreenDeletePlan', 'fullscreenAddMarker', 'fullscreenMoveMarkerQuick']) {
             const el = byId(id);
             if (el) el.disabled = isBusy();
         }
         renderUploadProgress();
         if (!active) return;
-        const isAuto = Boolean(active.plan.auto_save);
-        const saveState = active.plan._queuedOfflineSave ? 'Pendiente de sincronizar'
-            : saving ? 'Guardando…'
-            : active.plan._saveRequestError ? 'Guardado pendiente'
+        const saveState = saving ? 'Guardando…'
+            : active.plan._saveRequestError ? 'Error de guardado'
             : active.plan.cloud_status === 'pending' ? 'Subiendo a la nube…'
-            : isAuto ? (active.plan.cloud_status === 'synced' ? 'Auto guardado · En la nube'
-                : active.plan.cloud_status === 'uploaded' ? 'Auto guardado · Confirmando registro…' : 'Auto guardado activo')
-            : !active.plan.saved_at ? 'Sin guardar'
-            : active.plan._projectDirty ? 'Cambios pendientes'
-            : active.plan.cloud_status === 'synced' ? 'Almacenado en la nube'
-            : active.plan.cloud_status === 'uploaded' ? 'En la nube · Confirmando registro…'
-            : 'Guardado en este dispositivo';
+            : active.plan.cloud_status === 'synced' ? 'Auto guardado · En la nube'
+            : active.plan.cloud_status === 'uploaded' ? 'Auto guardado · Confirmando registro…'
+            : 'Auto guardado activo';
         const badge = byId(active.kind === 'pdf' ? 'pdfSaveBadge' : 'cadSaveBadge');
         badge.textContent = saveState;
-        badge.classList.toggle('has-changes', saving || Boolean(active.plan._queuedOfflineSave) || Boolean(active.plan._saveRequestError) || (!isAuto && active.plan._projectDirty) || active.plan.cloud_status !== 'synced');
+        badge.classList.toggle('has-changes', saving || Boolean(active.plan._saveRequestError) || active.plan.cloud_status !== 'synced');
         byId('fullscreenPlanName').textContent = `${active.plan.name} · ${active.kind.toUpperCase()}`;
         const owner = active.plan.owner_name || 'Sin información';
         byId(active.kind === 'pdf' ? 'pdfPlanOwner' : 'cadPlanOwner').textContent = owner;
@@ -681,15 +679,14 @@
             && (active.plan.original_plan_id || active.plan.id) === (configuration.plan.original_plan_id || configuration.plan.id);
         if (!active || active.kind !== configuration.kind || active.plan.id !== configuration.plan.id) selection(null);
         if (full && !samePlan) exitFullscreen();
+        configuration.plan.auto_save = true;
         active = configuration;
         mountButtonList(configuration);
         update();
         if (!full) {
-            const isAuto = Boolean(active.plan.auto_save);
-            status(active.plan._queuedOfflineSave ? 'Pendiente de sincronizar'
-                : isAuto ? (active.plan.cloud_status === 'pending' ? 'Auto guardado · Subiendo a la nube…' : 'Auto guardado activo')
-                : active.plan._projectDirty ? 'Cambios pendientes'
-                : active.plan.saved_at ? (cloudMessages[active.plan.cloud_status] || cloudMessages.local) : 'Plano sin guardar');
+            status(active.plan.cloud_status === 'pending' ? 'Auto guardado · Subiendo a la nube…'
+                : active.plan.cloud_status === 'synced' ? 'Auto guardado · En la nube'
+                : 'Auto guardado activo');
         }
     }
     function deactivate(kind) {
@@ -701,268 +698,75 @@
         update();
     }
     let checkingChanges = false;
+    let cloudSyncing = false;
     let editEpoch = 0;
+    let livePollTimer = null;
+    let liveIdleCount = 0;
+    function scheduleReceiveChanges(delayMs) {
+        clearTimeout(livePollTimer);
+        const wait = delayMs ?? (liveIdleCount >= 6 ? 4000 : liveIdleCount >= 3 ? 2500 : liveIdleCount >= 1 ? 1500 : 1200);
+        livePollTimer = setTimeout(() => {
+            livePollTimer = null;
+            receiveChanges();
+        }, wait);
+    }
     function dirty() {
         editEpoch++;
+        liveIdleCount = 0;
+        scheduleReceiveChanges(1200);
         if (!active) return;
-        if (active.plan.auto_save) {
-            active.plan._projectDirty = false;
-            status(active.plan._queuedOfflineSave ? 'Pendiente de sincronizar' : 'Auto guardado');
-        } else {
-            active.plan._projectDirty = true;
-            status('Cambios pendientes');
-        }
+        const plan = active.plan;
+        plan.auto_save = true;
+        plan._projectDirty = false;
+        status('Auto guardado');
         update();
+        clearTimeout(plan._keepTimer);
+        plan._keepTimer = setTimeout(() => {
+            if (active?.plan === plan && navigator.onLine && !plan._fromOfflineCache) keepOnDevice(plan);
+        }, 1200);
     }
     function swapPlan(kind, plan) {
         if (kind === 'pdf') window.pdfWorkflow?.swapPlan?.(plan);
         else window.planWorkflow?.swapPlan?.(plan);
     }
-
-    let offlineSaveDialog = null, offlineSaveTimer = null;
-    function showOfflineSaveNotice(planName) {
-        if (!offlineSaveDialog) {
-            offlineSaveDialog = document.createElement('dialog');
-            offlineSaveDialog.id = 'offlineSaveNotice';
-            offlineSaveDialog.className = 'offline-save-modal';
-            offlineSaveDialog.innerHTML = `
-              <h3 class="h6 mb-2">Guardado en este dispositivo</h3>
-              <p class="small mb-3" data-offline-save-text></p>
-              <button type="button" class="btn btn-primary btn-sm w-100" data-offline-save-close>Entendido</button>`;
-            offlineSaveDialog.querySelector('[data-offline-save-close]').onclick = () => offlineSaveDialog.close();
-            offlineSaveDialog.addEventListener('close', () => { clearTimeout(offlineSaveTimer); offlineSaveTimer = null; });
-            document.body.append(offlineSaveDialog);
+    function applyLivePlan(current, dataPlan, revision = null) {
+        if (!current || !dataPlan) return;
+        const plan = current.plan;
+        const field = plan.kind === 'pdf' ? 'markers' : 'motors';
+        const existing = new Map((plan[field] || []).map(button => [button.id, button]));
+        dataPlan.auto_save = true;
+        dataPlan._fromOfflineCache = false;
+        if (Array.isArray(dataPlan[field])) {
+            dataPlan[field] = dataPlan[field].map(button => Object.assign(existing.get(button.id) || {}, button));
         }
-        offlineSaveDialog.querySelector('[data-offline-save-text]').textContent =
-            `Los cambios de «${planName || 'este plano'}» quedaron guardados localmente y se subirán automáticamente a la nube cuando haya conexión.`;
-        clearTimeout(offlineSaveTimer);
-        if (!offlineSaveDialog.open) offlineSaveDialog.showModal();
-        offlineSaveTimer = setTimeout(() => { if (offlineSaveDialog.open) offlineSaveDialog.close(); }, 5500);
-    }
-
-    async function buildPlanFallback(current) {
-        if (current.kind !== 'pdf') return null;
-        const filename = current.plan.name.toLowerCase().endsWith('.pdf') ? current.plan.name : `${current.plan.name}.pdf`;
-        let file = current.plan._localSourceFile || null;
-        if (!file && current.viewer?.document?.getData) {
-            const bytes = await current.viewer.document.getData().catch(() => null);
-            if (bytes?.byteLength) file = new File([bytes], filename, { type: 'application/pdf' });
-        }
-        if (!file && window.relOffline?.planSource) {
-            const blob = await window.relOffline.planSource(current.plan).catch(() => null);
-            if (blob?.size) file = new File([blob], filename, { type: 'application/pdf' });
-        }
-        if (!file || !file.size || file.size > 20 * 1024 * 1024) return null;
-        return {
-            file,
-            name: current.plan.name,
-            sectors: JSON.parse(JSON.stringify(current.plan.sectors || [])),
-            display_settings: JSON.parse(JSON.stringify(current.plan.display_settings || {})),
-            markers: (current.plan.markers || []).map(marker => ({
-                page: marker.page,
-                x: marker.x,
-                y: marker.y,
-                label: marker.label || '',
-                sector_id: marker.sector_id ?? null,
-                category_id: marker.category_id ? String(marker.category_id) : null,
-                category_name: marker.category_name || '',
-                button_color: marker.button_color || '',
-                button_scale: marker.button_scale ?? 1,
-                show_description: Boolean(marker.show_description),
-                descriptions: marker.descriptions ? JSON.parse(JSON.stringify(marker.descriptions)) : null,
-                has_area: Boolean(marker.has_area),
-                area_shape: marker.area_shape || 'ellipse',
-                area_radius_x: marker.area_radius_x ?? null,
-                area_radius_y: marker.area_radius_y ?? null,
-                area_color: marker.area_color || 'rgba(59, 130, 246, 0.25)',
-                maintenance: marker.maintenance ? {
-                    last_date: marker.maintenance.last_date,
-                    interval: marker.maintenance.interval,
-                    unit: marker.maintenance.unit,
-                } : null,
-                ...(marker._localSheetFile ? { sheet: marker._localSheetFile } : {}),
-            })),
-        };
-    }
-
-    async function saveActive() {
-        if (!active || isBusy() || !canSave()) return false;
-        const current = active;
-        const canQueueOffline = Boolean(window.relOffline?.queueProjectSave && window.relOffline?.newToken);
-        const token = canQueueOffline ? window.relOffline.newToken() : null;
-        current.plan._saveRequestError = '';
-        saving = true;
+        Object.assign(plan, dataPlan);
+        if (revision != null) plan._liveRevision = revision;
+        else if (dataPlan.live_revision) plan._liveRevision = dataPlan.live_revision;
+        current.refresh?.();
         update();
-        status('Guardando plano, botones, fichas y listado…');
-        try {
-            const editor = window.workbookEditor;
-            if (editor?.visible) {
-                if (editor.busy) {
-                    status('Espere a que termine la operación de Excel antes de guardar.', true);
-                    return false;
-                }
-                editor.commitAll();
-                if (editor.hasUnsavedChanges && !(await editor.save())) {
-                    status('El plano no se guardó. Revise los cambios de la ficha abierta.', true);
-                    return false;
-                }
-            }
-            if (window.planDisplay && !(await window.planDisplay.flush())) {
-                if (!canQueueOffline || !window.relOffline.offline) return false;
-            }
-            if (current.applyArea && !(await current.applyArea())) {
-                if (!canQueueOffline || !window.relOffline.offline) return false;
-            }
-            const local = canQueueOffline ? await window.relOffline.state().catch(() => null) : null;
-            const ownRows = (local?.rows || []).filter(row => row.projectDetail === current.plan.detail_url || (row.kind === 'project-save' && row.detail === current.plan.detail_url));
-            const ownConflict = ownRows.find(row => row.conflict);
-            if (ownConflict) {
-                status(ownConflict.conflict, true);
-                window.relPWA?.open();
-                return false;
-            }
-            if (canQueueOffline && window.relOffline.offline) {
-                return await queueOfflineSave(current, token);
-            }
-            if (canQueueOffline && ownRows.length) {
-                await window.relOffline.sync().catch(() => {});
-                const after = await window.relOffline.state().catch(() => null);
-                const remaining = (after?.rows || []).filter(row => row.projectDetail === current.plan.detail_url || (row.kind === 'project-save' && row.detail === current.plan.detail_url));
-                const remainingConflict = remaining.find(row => row.conflict);
-                if (remainingConflict) {
-                    status(remainingConflict.conflict, true);
-                    window.relPWA?.open();
-                    return false;
-                }
-                if (window.relOffline.offline || remaining.length) {
-                    return await queueOfflineSave(current, token);
-                }
-            }
-            const data = token ? await request(current.plan.save_project_url, {
-                method: 'POST', headers: {'X-Project-Sync-Token': token},
-            }) : await post(current.plan.save_project_url);
-            if (data.plan && active === current) {
-                if (editor?.visible) editor.close(true);
-                Object.assign(current.plan, data.plan);
-                current.refresh?.();
-            }
-            current.plan.saved_at = data.saved_at;
-            applyCloudState(current.plan, data.saved);
-            current.plan.project_version = data.saved_at;
-            window.planVersions?.remember?.(current.plan);
-            if (data.published_plan) window.planVersions?.remember?.(data.published_plan);
-            current.plan._queuedOfflineSave = false;
-            current.plan._projectDirty = false;
-            if (window.relOffline) {
-                const user = appState.user?.id;
-                (data.published_plan ? Promise.resolve(data.published_plan) : request(current.plan.published_detail_url || current.plan.detail_url))
-                    .then(plan => {
-                        if (appState.user?.id !== user) return;
-                        window.planVersions?.remember?.(plan);
-                        keepOnDevice(plan);
-                    }).catch(() => {});
-            }
-            window.dispatchEvent(new CustomEvent('rel-offline-change'));
-            if (!navigator.onLine) showOfflineSaveNotice(current.plan.name);
-            if (active === current) status(data.saved.cloud_error || cloudMessages[data.saved.cloud_status] || cloudMessages.local, data.saved.cloud_status === 'error');
-            return true;
-        } catch (error) {
-            if (canQueueOffline && window.relOffline.projectUnavailable(error)) {
-                try { return await queueOfflineSave(current, token); }
-                catch (storageError) { error = storageError; }
-            }
-            current.plan._saveRequestError = error.message;
-            status(error.message, true);
-            if (window.workbookEditor?.visible) window.workbookEditor.setStatus(error.message, 'error');
-            if (error.status === 409) {
-                window.confirmAppAction?.(
-                    'Cambios en la nube',
-                    `${error.message} Tu copia local se conserva para no sobrescribir el trabajo del otro usuario.`,
-                    'Entendido'
-                ).catch(() => {});
-            }
-            return false;
-        } finally { saving = false; update(); }
+        window.workbookEditor?.refreshLive?.(plan);
+        window.buttonDetails?.refreshLive?.(plan);
+        window.planVersions?.remember?.(plan);
+        clearTimeout(plan._keepTimer);
+        plan._keepTimer = setTimeout(() => {
+            if (active?.plan === plan) keepOnDevice(plan);
+        }, 1200);
     }
-    async function toggleAutoSave(enabled) {
-        if (!active || isBusy() || !canToggleAutoSave()) { update(); return false; }
-        if (window.relOffline?.offline || !navigator.onLine) {
-            status('Conéctate al servidor para cambiar el auto guardado.', true);
-            update();
-            return false;
-        }
-        const current = active;
-        const targetState = typeof enabled === 'boolean' ? enabled : !current.plan.auto_save;
-        if (!targetState && current.plan._queuedOfflineSave) {
-            status('Espera a que se sincronicen los cambios pendientes antes de desactivar el auto guardado.', true);
-            update();
-            return false;
-        }
-        const editor = window.workbookEditor;
-        if (editor?.visible) {
-            if (editor.busy) {
-                status('Espere a que termine la operación de Excel antes de cambiar el auto guardado.', true);
-                update();
-                return false;
-            }
-            editor.commitAll();
-            if (editor.hasUnsavedChanges && !(await editor.save())) {
-                status('No se pudieron guardar los cambios de la ficha abierta.', true);
-                update();
-                return false;
-            }
-        }
-        if (window.planDisplay && !(await window.planDisplay.flush())) { update(); return false; }
-        if (current.applyArea && !(await current.applyArea())) { update(); return false; }
-        saving = true;
-        pendingAutoSave = targetState;
-        update();
-        status(targetState ? 'Activando auto guardado…' : 'Desactivando auto guardado…');
-        try {
-            const data = await post(current.plan.auto_save_url, { auto_save: targetState });
-            if (active !== current || !data.plan) return false;
-            if (editor?.visible) editor.close(true);
-            editEpoch++;
-            pendingAutoSave = null;
-            data.plan._liveRevision = null;
-            data.plan._projectDirty = Boolean(data.plan.has_pending_changes);
-            data.plan._queuedOfflineSave = false;
-            swapPlan(current.kind, data.plan);
-            if (targetState) {
-                window.planVersions?.remember?.(data.plan);
-                keepOnDevice(data.plan);
-                status('Auto guardado activado. Los cambios se guardan y comparten en tiempo real.');
-            } else {
-                hideAutoSaveBar();
-                if (data.published_plan) {
-                    window.planVersions?.remember?.(data.published_plan);
-                    keepOnDevice(data.published_plan);
-                }
-                status('Auto guardado desactivado. Usa «Guardar plano» para publicar cambios.');
-            }
-            listSaved({ quiet: true }).catch(() => {});
-            return true;
-        } catch (error) {
-            status(error.message, true);
-            return false;
-        } finally {
-            pendingAutoSave = null;
-            saving = false;
-            update();
-        }
-    }
-    async function receiveChanges() {
-        const current = active;
-        const plan = current?.plan;
-        if (!plan || !plan.auto_save || plan.is_draft || checkingChanges || document.hidden || !navigator.onLine
-            || current.isBusy?.() || saving || deleting || plan._queuedOfflineSave
-            || window.relOffline?.liveSending || window.planSectors?.editing
-            || current.viewer?.pointers?.size || (current.areaPanel && !current.areaPanel.hidden)) return;
-        const epoch = editEpoch;
+    async function receiveChanges({ showSlowBanner = false } = {}) {
+        if (checkingChanges) return;
         checkingChanges = true;
+        let slowBannerShown = false;
         try {
+            const current = active;
+            const plan = current?.plan;
+            if (!plan || plan.is_draft || document.hidden || !navigator.onLine
+                || current.isBusy?.() || saving || deleting
+                || window.relOffline?.liveSending || window.planSectors?.editing
+                || current.viewer?.pointers?.size || (current.areaPanel && !current.areaPanel.hidden)) return;
+            const epoch = editEpoch;
             const baseUrl = plan.live_changes_url || (`/api/projects/${plan.kind}/${plan.id}/changes/`);
-            const response = await fetch(`${baseUrl}?since=${encodeURIComponent(plan._liveRevision ?? '')}`, {
+            const known = plan._liveRevision ?? plan.live_revision ?? '';
+            const response = await fetch(`${baseUrl}?since=${encodeURIComponent(known)}`, {
                 cache: 'no-store', credentials: 'same-origin',
             });
             if (response.status === 404) {
@@ -974,77 +778,108 @@
                 }
                 return;
             }
-            if (!response.ok || response.status === 204) return;
+            if (!response.ok || response.status === 204) {
+                if (response.status === 204) liveIdleCount = Math.min(liveIdleCount + 1, 10);
+                return;
+            }
+            liveIdleCount = 0;
+            if (showSlowBanner || window.appSignalMeter?.isSlow?.()) {
+                slowBannerShown = true;
+                showSlowCloudSync('Señal lenta: cargando plano de la nube…');
+            }
             const data = await response.json().catch(() => null);
             if (!data?.plan) return;
             if (active?.plan !== plan || editEpoch !== epoch || current.isBusy?.() || saving || deleting
-                || plan._queuedOfflineSave || window.relOffline?.liveSending || window.planSectors?.editing) return;
-            if (data.plan.auto_save === false) {
-                window.planVersions?.remember?.(data.plan);
-                if (data.plan.permissions?.can_assign && !window.workbookEditor?.visible) {
-                    const nextPlan = await preparePlan(data.plan);
-                    if (active !== current || active.plan !== plan) return;
-                    swapPlan(current.kind, nextPlan);
-                    status('El auto guardado fue desactivado. Usa «Guardar plano» para publicar cambios.');
-                } else {
-                    const field = plan.kind === 'pdf' ? 'markers' : 'motors';
-                    const existing = new Map((plan[field] || []).map(button => [button.id, button]));
-                    data.plan[field] = data.plan[field].map(button => Object.assign(existing.get(button.id) || {}, button));
-                    Object.assign(plan, data.plan);
-                    plan._liveRevision = null;
-                    current.refresh?.();
-                    update();
-                    status('El auto guardado fue desactivado.');
-                }
-                return;
-            }
-            const field = plan.kind === 'pdf' ? 'markers' : 'motors';
-            const existing = new Map((plan[field] || []).map(button => [button.id, button]));
-            data.plan[field] = data.plan[field].map(button => Object.assign(existing.get(button.id) || {}, button));
-            Object.assign(plan, data.plan);
-            plan._liveRevision = data.revision;
-            current.refresh?.();
-            update();
-            window.workbookEditor?.refreshLive?.(plan);
-            window.buttonDetails?.refreshLive?.(plan);
-            window.planVersions?.remember?.(plan);
-            clearTimeout(plan._keepTimer);
-            if (plan.saved_at) plan._keepTimer = setTimeout(() => {
-                if (active?.plan === plan && !plan._queuedOfflineSave) keepOnDevice(plan);
-            }, 1800);
+                || window.relOffline?.liveSending || window.planSectors?.editing) return;
+            applyLivePlan(current, data.plan, data.revision);
         } catch (_) {
             // Keep the current view while reconnecting.
-        } finally { checkingChanges = false; }
+            liveIdleCount = Math.min(liveIdleCount + 1, 10);
+        } finally {
+            checkingChanges = false;
+            if (slowBannerShown) hideSlowCloudSync('Plano actualizado desde la nube.');
+            scheduleReceiveChanges();
+        }
     }
-    setInterval(receiveChanges, 850);
-    window.addEventListener('online', receiveChanges);
-    window.addEventListener('live-plan-synced', async ({detail}) => {
+    async function syncFromCloud({ reason = 'sync', checkDrive = true } = {}) {
+        if (!appState.user || !navigator.onLine || cloudSyncing) return;
+        cloudSyncing = true;
+        const showingLibrary = byId('modalSavedPlans').classList.contains('show');
+        if (showingLibrary && !libraryLoading) {
+            listSaved({ quiet: true });
+            showCloudProjects({ quiet: true });
+        }
+        const current = active;
+        const plan = current?.plan;
+        if (!plan || plan.is_draft || saving || deleting || current.isBusy?.() || window.planSectors?.editing) {
+            cloudSyncing = false;
+            return;
+        }
+        const slow = Boolean(window.appSignalMeter?.isSlow?.());
+        let bannerShown = false;
+        let updated = false;
+        const ensureBanner = () => {
+            if (!bannerShown) {
+                bannerShown = true;
+                showSlowCloudSync('Señal lenta: cargando plano de la nube…');
+            }
+        };
+        const slowTimer = slow && plan._fromOfflineCache ? null : setTimeout(() => { if (slow) ensureBanner(); }, 600);
+        if (slow && plan._fromOfflineCache) ensureBanner();
+        try {
+            if (checkDrive && plan.version_url) {
+                const url = new URL(plan.version_url, location.href);
+                url.searchParams.set('version', plan.project_version || '');
+                url.searchParams.set('live', '1');
+                const info = await request(url);
+                if (active !== current || active?.plan !== plan) return;
+                const localRev = plan._liveRevision || plan.live_revision || '';
+                const needsCloudRefresh = Boolean(info.remote);
+                const needsDbRefresh = Boolean(
+                    info.stale || plan._fromOfflineCache || (info.live_revision && info.live_revision !== localRev)
+                );
+                if (needsCloudRefresh || needsDbRefresh) {
+                    if (slow || window.appSignalMeter?.isSlow?.()) ensureBanner();
+                    const data = await request(
+                        needsCloudRefresh ? info.refresh_url : (plan.published_detail_url || plan.detail_url),
+                        needsCloudRefresh ? { method: 'POST' } : {},
+                    );
+                    if (active === current && active?.plan === plan) {
+                        applyLivePlan(current, data.plan || data);
+                        updated = true;
+                    }
+                    return;
+                }
+            }
+            await receiveChanges({ showSlowBanner: slow || reason === 'online' });
+        } catch (_) {
+            // Transient sync error during reconnect; next cycle retries cleanly.
+        } finally {
+            clearTimeout(slowTimer);
+            cloudSyncing = false;
+            if (bannerShown) hideSlowCloudSync(updated ? 'Plano actualizado desde la nube.' : '');
+        }
+    }
+    scheduleReceiveChanges(1200);
+    window.addEventListener('online', () => { liveIdleCount = 0; syncFromCloud({ reason: 'online', checkDrive: true }); });
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) { liveIdleCount = 0; scheduleReceiveChanges(150); }
+    });
+    window.addEventListener('app-signal-changed', ({ detail }) => {
+        if (detail.level > 0 && (detail.previous === 0 || detail.slow)) {
+            syncFromCloud({ reason: 'signal', checkDrive: detail.previous === 0 });
+        }
+    });
+    window.addEventListener('live-plan-synced', ({ detail }) => {
         const plan = active?.plan;
         if (!plan || plan.detail_url !== detail) return;
-        if (window.relOffline?.state) {
-            const state = await window.relOffline.state();
-            plan._queuedOfflineSave = state.rows.some(row => row.projectDetail === detail);
-        } else {
-            plan._queuedOfflineSave = false;
-        }
         editEpoch++;
         if (active) active.plan._liveRevision = null;
-        if (!plan._queuedOfflineSave) status('Auto guardado');
+        status('Auto guardado');
         update();
         receiveChanges();
     });
-
-    async function queueOfflineSave(current, token) {
-        const fallback = await buildPlanFallback(current);
-        await window.relOffline.queueProjectSave(current.plan, token, fallback);
-        current.plan._saveRequestError = '';
-        current.plan._queuedOfflineSave = true;
-        if (active === current) status('Solicitud guardada en este dispositivo · Pendiente de sincronizar');
-        if (navigator.onLine) window.relOffline.sync().catch(() => {});
-        return true;
-    }
-
-    window.addEventListener('offline-project-synced', async ({detail: {row, result, recovered}}) => {
+    window.addEventListener('offline-project-synced', async ({ detail: { row, result, recovered } }) => {
         const current = active;
         listSaved({ quiet: true }).catch(() => {});
         if (row.kind === 'project') {
@@ -1084,9 +919,9 @@
             const plan = await request(row.detail);
             if (active !== current) return;
             Object.assign(current.plan, plan);
-            current.plan._queuedOfflineSave = false;
+            current.plan.auto_save = true;
             current.plan._saveRequestError = '';
-            current.plan._projectDirty = Boolean(plan.has_pending_changes);
+            current.plan._projectDirty = false;
             current.refresh?.();
             status('Plano guardado en la base de datos.');
             update();
@@ -1276,34 +1111,13 @@
     document.addEventListener('pointerdown', showAbsoluteBack, {passive: true});
     document.addEventListener('keydown', showAbsoluteBack);
 
-    async function preparePlan(plan, { resumeDraft = false } = {}) {
+    async function preparePlan(plan) {
         if (!plan) return plan;
-        if (plan.workbook_error) {
-            const permissions = Object.fromEntries(Object.entries(plan.permissions || {}).map(
-                ([action, allowed]) => [action, action === 'can_view' && allowed]));
-            return { ...plan, permissions };
-        }
-        if (resumeDraft && plan.is_draft) return plan;
         const localSource = plan._localSourceFile;
-        // Reopening the current session to refresh an assignment keeps its edits.
-        // Every other opening (including reload/local restoration) starts from
-        // the published object. Never revive an old server-side working copy.
-        const current = plan.kind === 'pdf' ? window.pdfWorkflow?.currentPlan : window.planWorkflow?.currentPlan;
-        if (plan.auto_save) {
-            if (plan.is_draft) plan = await request(plan.published_detail_url || `/api/${plan.kind === 'pdf' ? 'pdf/' : ''}plans/${plan.original_plan_id}/`);
-            if (localSource) plan._localSourceFile = localSource;
-            return plan;
-        }
-        if (plan.is_draft && current?.id === plan.id) return plan;
-        if (plan.is_draft) plan = await request(plan.published_detail_url || `/api/${plan.kind === 'pdf' ? 'pdf/' : ''}plans/${plan.original_plan_id}/`);
-        if (plan.draft_url && plan.permissions?.can_assign && !window.relOffline?.offline) {
-            try {
-                const result = (await post(plan.draft_url)).plan;
-                result._projectDirty = Boolean(result.has_pending_changes);
-                plan = result;
-            } catch (error) {
-                if (!window.relOffline?.projectUnavailable?.(error) || !plan.saved_at) throw error;
-            }
+        plan.auto_save = true;
+        if (plan.is_draft) {
+            plan = await request(plan.published_detail_url || `/api/${plan.kind === 'pdf' ? 'pdf/' : ''}plans/${plan.original_plan_id}/`);
+            plan.auto_save = true;
         }
         if (localSource) plan._localSourceFile = localSource;
         return plan;
@@ -1429,7 +1243,7 @@
                     const workflow = kind === 'pdf' ? window.pdfWorkflow : window.planWorkflow;
                     const currentPlan = workflow?.currentPlan;
                     if (!currentPlan || (currentPlan.original_plan_id || currentPlan.id) !== state.id) continue;
-                    if ((!currentPlan.saved_at && !currentPlan.cloud_origin) || currentPlan._queuedOfflineSave || currentPlan._projectDirty ||
+                    if ((!currentPlan.saved_at && !currentPlan.cloud_origin) ||
                         pendingRows.some(row => row.detail === currentPlan.detail_url || row.projectDetail === currentPlan.detail_url)) continue;
                     workflow.removeDeleted(state.id);
                     window.planExcel?.reset();
@@ -1440,29 +1254,11 @@
             const currentSaved = data.plans.find(saved => saved.kind === active?.kind && saved.plan_id === (active?.plan.original_plan_id || active?.plan.id));
             if (currentSaved && !saving && (!active.plan.saved_at || Date.parse(currentSaved.date) >= Date.parse(active.plan.saved_at))) {
                 const current = active;
-                const switchedToLive = currentSaved.auto_save === true && current.plan.auto_save === false;
-                if (switchedToLive) {
-                    if (!current.plan._projectDirty && !isBusy() && !window.workbookEditor?.visible && !window.planSectors?.editing) {
-                        const published = await request(current.plan.published_detail_url || current.plan.detail_url);
-                        if (active === current) {
-                            swapPlan(current.kind, published);
-                            window.planVersions?.remember?.(published);
-                            status('Auto guardado activado en este plano.', false, current.kind);
-                        }
-                        return;
-                    }
-                    if (current.plan._projectDirty) status('El auto guardado fue activado en este plano. Guarda o reabre el plano para trabajar en tiempo real.', true, current.kind);
-                }
-                const granted = !current.plan.permissions?.can_assign && currentSaved.permissions?.can_assign;
                 const fullEditChanged = current.plan.permissions?.can_change_plan !== currentSaved.permissions?.can_change_plan;
                 const sectorScopeChanged = current.plan.permissions?.allowed_sector_id !== currentSaved.permissions?.allowed_sector_id
                     || current.plan.permissions?.can_create_sectors !== currentSaved.permissions?.can_create_sectors;
                 if (currentSaved.permissions && !current.plan.workbook_error) {
                     current.plan.permissions = {...currentSaved.permissions};
-                    if (!current.plan.auto_save && granted && !current.plan.is_draft) {
-                        for (const key of ['can_assign', 'can_save_plan', 'can_save_pdf_plan', 'can_change_plan', 'can_change_pdf_plan', 'can_edit_sectors', 'can_create_sectors']) current.plan.permissions[key] = false;
-                        current.plan.permissions.allowed_sector_id = null;
-                    }
                     if (fullEditChanged || sectorScopeChanged) {
                         for (const button of current.plan.markers || current.plan.motors) {
                             button.can_edit = current.plan.permissions.can_change_plan;
@@ -1473,17 +1269,7 @@
                 if (!active.plan.saved_at || Date.parse(currentSaved.date) > Date.parse(active.plan.saved_at)) active.plan._saveRequestError = '';
                 active.plan.saved_at = currentSaved.date;
                 applyCloudState(active.plan, currentSaved);
-                if (!active.plan.auto_save && !active.plan._projectDirty && !active.plan._saveRequestError) status(currentSaved.cloud_error || cloudMessages[currentSaved.cloud_status] || cloudMessages.local, currentSaved.cloud_status === 'error');
                 update();
-                if (!current.plan.auto_save && granted && !current.plan.is_draft && !isBusy() && !window.workbookEditor?.visible) {
-                    const recovery = await window.relOffline?.state();
-                    const recoveringDraft = recovery?.rows.some(row =>
-                        row.draft?.kind === current.kind && row.draft.publishedId === current.plan.id);
-                    if (!recoveringDraft) {
-                        const published = await request(current.plan.published_detail_url || current.plan.detail_url);
-                        if (active === current && !isBusy()) await openPlan(current.kind, published);
-                    }
-                }
             }
             if (statusOnly || (quiet && !byId('modalSavedPlans').classList.contains('show'))) return;
             localRows = [...data.plans, ...(data.cached || [])];
@@ -1612,7 +1398,7 @@
             badge.textContent = [kind.toUpperCase(), device ? 'Guardado en este dispositivo' : 'Sin copia en este dispositivo',
                 local?.auto_save && 'Auto guardado',
                 local?.cloud_status === 'pending' ? 'Subiendo a la nube…' : cloud && 'En la nube',
-                local?.cloud_status === 'partial' && 'Confirmación pendiente',
+                local?.cloud_status === 'partial' && 'Confirmando registro en la nube',
                 local?.cloud_status === 'uploaded' && 'Archivos en la nube · Confirmando registro',
                 (cloud?.date || local?.date) && new Date(cloud?.date || local.date).toLocaleString('es-CL')].filter(Boolean).join(' · ');
             open.append(title, badge);
@@ -1651,7 +1437,7 @@
         }
     }
     function keepOnDevice(plan, source) {
-        if (plan.is_draft || plan.has_pending_changes || plan._projectDirty) return;
+        if (!plan || plan.is_draft || plan.has_pending_changes || plan._projectDirty || plan._fromOfflineCache) return;
         window.relOffline?.keepPlan(plan, source).catch(error => {
             if (active?.plan.kind === plan.kind && active.plan.id === plan.id && !active.plan._projectDirty) {
                 status(`No se pudo conservar una copia en este dispositivo. ${error.message}`, true, plan.kind);
@@ -1674,6 +1460,16 @@
         const local = (window.relOffline?.offline && entry.device) || entry.copies[0] || entry.device;
         const feedback = byId('savedPlansFeedback');
         cloudOpening = true;
+        const slowNow = Boolean(navigator.onLine && window.appSignalMeter?.isSlow?.());
+        let bannerShown = false;
+        const showBanner = () => {
+            if (!bannerShown) {
+                bannerShown = true;
+                showSlowCloudSync('Señal lenta: cargando plano de la nube…');
+            }
+        };
+        if (slowNow && (remote || entry.cloud)) showBanner();
+        const slowTimer = slowNow || !navigator.onLine ? null : setTimeout(showBanner, 700);
         feedback.textContent = remote ? 'Abriendo el plano, sus hojas y botones…' : 'Abriendo el plano…';
         try {
             let result;
@@ -1695,7 +1491,11 @@
         } catch (error) {
             feedback.textContent = error.message;
             if (error.status === 404) await listSaved({quiet: true});
-        } finally { cloudOpening = false; }
+        } finally {
+            clearTimeout(slowTimer);
+            cloudOpening = false;
+            if (bannerShown) hideSlowCloudSync();
+        }
     }
     async function removeLibraryEntry(entry, localOnly) {
         if (isBusy() || cloudOpening) return;
@@ -1810,7 +1610,7 @@
     window.addEventListener('pageshow', () => synchronize(true));
     window.addEventListener('online', () => synchronize(true));
     window.addEventListener('beforeunload', event => {
-        if (saving || (!active?.plan.auto_save && active?.plan._projectDirty)) {
+        if (saving) {
             event.preventDefault();
             event.returnValue = '';
         }
@@ -1889,34 +1689,6 @@
     }
     window.addEventListener('planos-picked-file-ready', () => { restoreAfterPicker(); });
 
-    async function openDeviceDraft(kind, detailUrl) {
-        if (isBusy() || window.planSectors?.editing) {
-            throw new Error('Termina la edición del plano abierto antes de continuar.');
-        }
-        if (!(await window.workbookEditor.requestClose())) return false;
-        const user = appState.user?.id;
-        const plan = await request(detailUrl);
-        if (appState.user?.id !== user) return false;
-        return openPlan(kind, plan);
-    }
-
-    async function resumeOfflineDraft(draft) {
-        if (isBusy()) throw new Error('Espera a que termine la operación del plano y vuelve a intentar.');
-        if (window.planSectors?.editing) throw new Error('Termina la edición del sector abierto antes de continuar.');
-        if (!(await window.workbookEditor.requestClose())) return false;
-        if (active?.plan.detail_url !== draft.detail && active?.plan._projectDirty &&
-            !(await window.confirmAppAction('Cambiar de plano',
-                'El plano abierto tiene cambios sin publicar. Guarda esos cambios antes de cambiar si quieres publicarlos.',
-                'Continuar edición'))) return false;
-        await window.relOffline.sync();
-        const plan = await request(draft.detail);
-        if (!plan.is_draft || plan.draft_version !== draft.version || !plan.permissions?.can_assign) {
-            throw new Error('El borrador cambió o ya no está disponible. Puedes exportar los cambios desde este dispositivo.');
-        }
-        plan._projectDirty = true;
-        return openPlan(plan.kind, plan, { resumeDraft: true });
-    }
-
     byId('btnPlanFullscreenMenu').addEventListener('click', () => setMenu(fullMenu.hidden));
     byId('btnExitPlanFullscreen').addEventListener('click', exitFullscreen);
     byId('fullscreenDeletePlan').addEventListener('click', () => deletePlan());
@@ -1946,8 +1718,6 @@
         } else if (action === 'assign-listing') configureListing();
         else if (action === 'saved-motors') window.pieceLibrary?.chooseForTarget();
         else if (action === 'open-listing') openListing();
-        else if (action === 'save') saveActive();
-        else if (action === 'toggle-auto-save') toggleAutoSave();
         else if (action === 'export') exportActive();
         else if (action === 'absolute') enterAbsolute();
         else if (action === 'permissions') managePermissions();
@@ -1982,8 +1752,6 @@
         permissionButton.onclick = managePermissions;
         byId(`btn${prefix}ExportProject`).before(permissionButton);
         byId(`btn${prefix}Fullscreen`).addEventListener('click', enterFullscreen);
-        byId(`btn${prefix}SavePlan`)?.addEventListener('click', saveActive);
-        byId(`${prefix === 'Pdf' ? 'pdf' : 'cad'}AutoSaveToggle`)?.addEventListener('change', event => toggleAutoSave(event.target.checked));
         byId(`btnDelete${prefix}Plan`).addEventListener('click', () => deletePlan());
         byId(`btn${prefix}ExportProject`).addEventListener('click', exportActive);
         byId(`btn${prefix}AssignListing`).addEventListener('click', configureListing);
@@ -2007,23 +1775,21 @@
             body.append('file', file);
             const data = await request('/api/projects/import/', { method: 'POST', body });
             if (await openPlan(data.kind, data.plan) === false) return;
-            if (data.kind === 'pdf' && !navigator.onLine && active?.plan.id === data.plan.id && canSave()) {
-                await saveActive();
-            } else {
-                status('Proyecto importado con sus botones y archivos. Auto guardado activo.');
-            }
+            status('Proyecto importado con sus botones y archivos. Auto guardado activo.');
         } catch (error) { byId('pdfError').textContent = error.message; byId('pdfError').hidden = false; }
         finally { byId('btnImportProject').disabled = false; }
     });
     document.addEventListener('workbook:saved', dirty);
     window.projectWorkspace = {
         get active() { return active; }, get full() { return full; }, get absolute() { return absolute; }, get selected() { return selectedActions; },
-        preparePlan, trackAutoSaveUpload, resumeOfflineDraft, openDeviceDraft, restoreAfterPicker,
-        activate, deactivate, selection, dirty, update, saveActive, toggleAutoSave: async () => true, exportActive, listSaved, showSaved, exitFullscreen, deletePlan, modeChanged, keepOnDevice,
+        preparePlan, trackAutoSaveUpload, showSlowCloudSync, hideSlowCloudSync, syncFromCloud, restoreAfterPicker,
+        activate, deactivate, selection, dirty, update, exportActive, listSaved, showSaved, exitFullscreen, deletePlan, modeChanged, keepOnDevice,
+        saveActive: async () => true, toggleAutoSave: async () => true,
         reportStatus(message, error = false) { status(message, error); },
         reportError(message) { status(message, true); },
         reset() {
             hideAutoSaveBar();
+            hideSlowCloudSync();
             permissionDialog.close();
             libraryRequestVersion += 1;
             libraryLoading = false;

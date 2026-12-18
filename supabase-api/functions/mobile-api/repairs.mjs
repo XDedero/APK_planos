@@ -171,7 +171,7 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
     const hasSector = cols.has('sector_id');
     const hasDefects = cols.has('maintenance_defects');
     const hasAutoSave = await hasPlanAutoSave(user, tx);
-    const autoSave = Boolean(m.auto_save);
+    const autoSave = true;
     const tablesReady = await hasTables(user, tx);
 
     const [existingPlan] = await tx.unsafe(`SELECT id, cloud_key, workbook_id FROM ${model(user, 'pdfplan')}

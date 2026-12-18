@@ -539,7 +539,7 @@ test('syncPublishedProject writes auto_save and bumps mobileApp_liveplanstate wh
 
   manifest.auto_save = false;
   await db.begin(tx => repairs.syncPublishedProject(ownerUser, tx, op, {source: {id: 'pdf_l'}, workbook: {id: 'wb_l'}}, 'rev_l2'));
-  assert.equal(state.pdfplans[0].auto_save, false);
+  assert.equal(state.pdfplans[0].auto_save, true);
   assert.equal(state.liveStates.get(state.pdfplans[0].id).revision, 2);
 });
 

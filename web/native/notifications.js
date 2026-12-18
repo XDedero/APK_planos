@@ -1,8 +1,10 @@
 (() => {
-  const notifications = document.getElementById('deviceNotifications');
-  if (notifications) {
+  function bindDeviceNotifications(notifications) {
+    if (!notifications || notifications.dataset.nativeBound === '1') return;
+    notifications.dataset.nativeBound = '1';
     const button = notifications.querySelector('button');
     const status = notifications.querySelector('[role="status"]');
+    if (!button || !status) return;
     let active, busy = false, refreshPending = false;
 
     async function update(action) {
@@ -38,6 +40,11 @@
     window.addEventListener('pageshow', event => { if (event.persisted) update('state'); });
     update('state');
   }
+
+  bindDeviceNotifications(document.getElementById('deviceNotifications'));
+  document.addEventListener('inbox-device-ready', event => {
+    bindDeviceNotifications(event.detail || document.getElementById('deviceNotifications'));
+  });
   document.addEventListener('submit', async event => {
     const form = event.target;
     if (!(form instanceof HTMLFormElement) || form.method.toLowerCase() !== 'post' || form.id === 'loginForm') return;
@@ -81,7 +88,15 @@
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || 'No se pudo confirmar la operación.');
-      if (!isDismiss) location.assign(result.url);
+      if (!isDismiss) {
+        const panel = document.getElementById('inboxPanel');
+        const nextUrl = result?.url ? new URL(result.url, location.origin) : null;
+        if (panel?.open && nextUrl?.pathname === '/notificaciones/') {
+          document.dispatchEvent(new CustomEvent('planos-inbox-refresh'));
+        } else {
+          location.assign(result.url);
+        }
+      }
     } catch (error) {
       if (isDismiss) {
         if (noticeId) dismissed.delete(String(noticeId));

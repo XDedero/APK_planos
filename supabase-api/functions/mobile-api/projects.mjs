@@ -75,7 +75,6 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
       const owner = local?.owner_username || local?.username || mobileRow?.owner_username || '';
       const ownerName = !owner || owner === 'remote-owner-unknown' ? '' : (ownerNames.get(owner) || owner);
       const grant = resolveGrant(user, owner, grantMap.get(row.association_key));
-      const rawAutoSave = local?.auto_save ?? mobileRow?.auto_save ?? null;
       result.push({
         id: row.drive_file_id,
         projectKey: row.association_key,
@@ -86,7 +85,7 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
         workbook: row.excel_id,
         owner_username: owner,
         owner_name: ownerName,
-        auto_save: rawAutoSave === 'true' || rawAutoSave === true,
+        auto_save: true,
         revision: String(row.excel_date || row.imported_at),
         can_edit: grant.level !== null,
         edit_level: grant.level,
@@ -152,7 +151,6 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
       ownerName = u ? ([u.first_name, u.last_name].filter(Boolean).join(' ') || owner) : owner;
     }
     const grant = await editGrantFor(user, row.association_key, owner);
-    const rawAutoSave = localRows[0]?.auto_save ?? mobileRows[0]?.auto_save ?? null;
     const baseRow = {
       id: row.drive_file_id,
       projectKey: row.association_key,
@@ -163,7 +161,7 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
       workbook: row.excel_id,
       owner_username: owner,
       owner_name: ownerName,
-      auto_save: rawAutoSave === 'true' || rawAutoSave === true,
+      auto_save: true,
       revision: String(row.excel_date || row.imported_at),
       can_edit: grant.level !== null,
       edit_level: grant.level,
@@ -241,8 +239,7 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
       ),
     ]);
     const owner = localRows[0]?.owner_username || localRows[0]?.username || mobileRows[0]?.owner_username || '';
-    const rawAutoSave = localRows[0]?.auto_save ?? mobileRows[0]?.auto_save ?? null;
-    const autoSave = rawAutoSave === 'true' || rawAutoSave === true;
+    const autoSave = true;
     const appRevision = mobileRows[0]?.app_revision || String(row.excel_date || row.imported_at || '');
     const metadataRevision = localRows[0]?.tenant_meta_hash || row.mirror_meta_hash || '';
     return { schema, tenantSchema, row, owner, autoSave, appRevision, planId: localRows[0]?.plan_id ?? null, metadataRevision };
@@ -290,8 +287,9 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
   }
 
   async function setAutoSave(user, id, value) {
-    requireValue(typeof value?.auto_save === 'boolean', 'Indique si desea activar o desactivar el auto guardado.', 400);
-    const enabled = value.auto_save;
+    requireValue(typeof value?.auto_save === 'boolean', 'Indique si desea mantener el auto guardado.', 400);
+    requireValue(value.auto_save === true, 'El auto guardado es obligatorio en todos los planos y no puede desactivarse.', 400);
+    const enabled = true;
     const { tenantSchema, row, owner, planId } = await resolveBaseProject(user, id);
     const allowed = user.role === 'administrator' || user.primary_administrator || (owner && owner === user.username);
     requireValue(allowed, 'Solo el propietario o un administrador puede cambiar el auto guardado.', 403);

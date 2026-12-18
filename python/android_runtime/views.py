@@ -118,15 +118,25 @@ def auth_login(request):
 
 @require_POST
 def auth_logout(request):
-    from . import engine,cloud
+    from . import engine, cloud, publication
     from .models import PendingOperation
-    from mobileApp.models import LivePlanState
-    if (PendingOperation.objects.publishable().exclude(kind='inbox_dismiss').filter(state__in=['pending','uploading','conflict']).exists()
-            or LivePlanState.objects.filter(revision__gt=F('archived_revision')).exists()):
-        return JsonResponse({'error':'Hay cambios pendientes. Sincroniza antes de cerrar sesión.'},status=409)
+
+    pending_ops = PendingOperation.objects.publishable().exclude(kind='inbox_dismiss').filter(
+        state__in=['pending', 'uploading'],
+    )
+    if pending_ops.exists() and engine.principal:
+        deadline = time.monotonic() + 8.0
+        while pending_ops.exists() and time.monotonic() < deadline:
+            try:
+                result = publication.synchronize()
+            except Exception:
+                break
+            if not result.get('syncing'):
+                break
+            time.sleep(0.25)
     try:
         if engine.principal:
-            cloud.request('/auth/logout',{})
+            cloud.request('/auth/logout', {})
     except CloudError:
         pass
     engine.secret_store(clear=True)
@@ -245,11 +255,9 @@ def unpublished_plans(model, user):
 
 @require_GET
 def state(request):
-    from mobileApp.authorization import can_access_plan
-    from mobileApp.models import PdfPlan, Plan
     from .models import PendingOperation
 
-    rows, drafts = [], []
+    rows = []
     if request.user.is_authenticated:
         rows = list(PendingOperation.objects.publishable().exclude(kind='inbox_dismiss').exclude(state='done').values(
             'id', 'entity', 'kind', 'state', 'error', 'attempts', 'payload'))
@@ -261,17 +269,7 @@ def state(request):
                            detail_url=reverse('detail_pdf' if kind == 'pdf' else 'plan_detail', args=[plan_id]),
                            export_url=reverse('download_saved_project', args=[payload['saved_id']]),
                            discard_url=(f"/api/native/operations/{row['id']}/discard/" if row['state'] == 'conflict' else None))
-        for kind, model in (('pdf', PdfPlan), ('dxf', Plan)):
-            for plan in unpublished_plans(model, request.user):
-                drafts.append({
-                    'kind': kind, 'name': plan.name, 'date': plan.imported_at.isoformat(),
-                    'detail_url': reverse('detail_pdf' if kind == 'pdf' else 'plan_detail', args=[plan.pk]),
-                    'export_url': (reverse('download_project', args=[kind, plan.pk])
-                                   if can_access_plan(request.user, plan, 'can_export') else None),
-                    'discard_url': reverse('discard_native_draft', args=[kind, plan.pk]),
-                })
-    drafts.sort(key=lambda row: row['date'], reverse=True)
-    return JsonResponse({'count': len(rows), 'rows': rows, 'drafts': drafts,
+    return JsonResponse({'count': len(rows), 'rows': rows, 'drafts': [],
                          'syncing': any(row['state'] == 'uploading' for row in rows), 'unavailable': False})
 
 
@@ -835,10 +833,15 @@ def project_version(request,kind,plan_id):
     from .cloud import request as remote
     plan=get_plan(kind,plan_id)
     if plan.draft_of_id:plan=plan.draft_of
+    if not plan.auto_save:
+        with transaction.atomic():
+            plan.auto_save = True
+            plan.save(update_fields=['auto_save'])
+            plan.drafts.filter(draft_dirty=False).delete()
     saved=SavedProject.objects.filter(**{'pdf_plan_id' if kind=='pdf' else 'cad_plan_id':plan.pk}).first()
     current=saved.saved_at.isoformat() if saved else ''
     result={'stale':bool(request.GET.get('version') and current and request.GET['version']!=current),
-            'remote':False,'latest_version':current,'auto_save':bool(plan.auto_save),
+            'remote':False,'latest_version':current,'auto_save':True,
             'live_revision':live_plans.revision_token(request.user, plan),
             'refresh_url':reverse('refresh_project',args=[kind,plan.pk]),'verified':True}
     has_pending=PendingOperation.objects.filter(entity=plan.cloud_key).exclude(state__in=['done','conflict']).exists()
@@ -846,21 +849,13 @@ def project_version(request,kind,plan_id):
         try:
             item=remote('/projects/'+plan.cloud_origin+'?meta=version',timeout=6)
             cache_project_grant(item, request.user, plan)
-            if not plan.auto_save:
-                with transaction.atomic():
-                    if not _has_unsynced_project_changes(plan):
-                        plan.auto_save = True
-                        plan.save(update_fields=['auto_save'])
-                        plan.drafts.filter(draft_dirty=False).delete()
-                        result['auto_save'] = True
-                        result['live_revision'] = live_plans.revision_token(request.user, plan)
             if not has_pending:
                 previous=RemoteReference.objects.filter(pk=plan.cloud_key).first()
                 result['remote']=bool(previous and not _same_remote_state(previous, item, allow_legacy=True))
-                result['stale']=result['remote'] if (request.GET.get('live') == '1' and plan.auto_save) else (result['stale'] or result['remote'])
+                result['stale']=result['remote'] if request.GET.get('live') == '1' else (result['stale'] or result['remote'])
         except CloudError as exc:
             result.update(verified=False,warning=str(exc))
-    elif request.GET.get('live') == '1' and plan.auto_save:
+    elif request.GET.get('live') == '1':
         result['stale'] = False
     return JsonResponse(result)
 

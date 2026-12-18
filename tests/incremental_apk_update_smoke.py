@@ -573,6 +573,9 @@ const elements = new Map();
 const store = new Map();
 class CustomEventShim extends Event { constructor(type, opts = {}) { super(type, opts); this.detail = opts.detail; } }
 const pvRequests = [];
+let slowSignal = false;
+const slowSyncEvents = [];
+let syncListCalls = 0;
 const sandbox = {
   console,
   Map, Set, URL, URLSearchParams, Event, CustomEvent: CustomEventShim, AbortController,
@@ -592,15 +595,21 @@ const sandbox = {
   defaultPlanButtonColor: '#2563eb',
   appState: { user: { id: 1 } },
   relOffline: { offline: false, draftsFor: async () => null },
-  projectWorkspace: { listSaved() {} },
+  appSignalMeter: { isSlow: () => slowSignal },
+  projectWorkspace: {
+    showSlowCloudSync(msg) { slowSyncEvents.push(['show', msg]); },
+    hideSlowCloudSync(msg) { slowSyncEvents.push(['hide', msg]); },
+    keepOnDevice() {},
+    listSaved() { syncListCalls += 1; },
+  },
   confirmAppAction: async () => true,
   csrfToken: () => 'csrf-tok',
   fetch: async (url, opts = {}) => {
     const u = String(url);
     pvRequests.push({ url: u, method: opts.method || 'GET' });
     const body = u.includes('/version/')
-      ? { auto_save: false, stale: true, verified: true, remote: true, refresh_url: '/api/projects/cloud/c1/open/' }
-      : { plan: { id: 5, cloud_origin: 'c1', auto_save: false, project_version: 'v2', version_url: '/version/', markers: [] } };
+      ? { auto_save: true, stale: true, verified: true, remote: true, live_revision: 'rev-live-2', refresh_url: '/api/projects/cloud/c1/open/' }
+      : { plan: { id: 5, cloud_origin: 'c1', auto_save: false, project_version: 'v2', live_revision: 'rev-live-2', version_url: '/version/', markers: [] } };
     return { ok: true, status: 200, json: async () => body };
   },
   document: {
@@ -625,22 +634,20 @@ sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
 const ctx = vm.createContext(sandbox);
 
-// 1. Test plan-versions.js
+// 1. Test plan-versions.js (mandatory auto_save silent update, zero blocking modal, slow-signal banner)
 vm.runInContext(fs.readFileSync('android/app/src/main/assets/static/mobileApp/plan-versions.js', 'utf8'), ctx);
+assert.equal(elements.get('planUpdateDialog'), undefined, 'Obsolete #planUpdateDialog must not be created');
+slowSignal = true;
 const freshPlan = await ctx.window.planVersions.beforeOpen({
-  id: 5, name: 'Plano A', auto_save: false, project_version: 'v1', version_url: '/version/',
-});
-assert.equal(freshPlan.project_version, 'v2');
-assert.equal(elements.get('planUpdateDialog').hidden, true, 'Clean stale non-autosave plan must update silently without modal dialog');
-
-// Dirty plan keeps confirmation modal
-const dirtyPromise = ctx.window.planVersions.beforeOpen({
   id: 5, name: 'Plano A', auto_save: false, has_pending_changes: true, project_version: 'v1', version_url: '/version/',
 });
-await new Promise(r => setTimeout(r, 10));
-assert.equal(elements.get('planUpdateDialog').hidden, false, 'Dirty stale plan must still warn before discarding local edits');
-elements.get('btnCancelStalePlan').onclick();
-assert.equal(await dirtyPromise, null);
+assert.equal(freshPlan.project_version, 'v2');
+assert.equal(freshPlan.auto_save, true, 'beforeOpen must enforce auto_save = true silently');
+assert.ok(syncListCalls >= 1, 'Remote refresh must notify library listSaved');
+assert.deepEqual(slowSyncEvents, [
+  ['show', 'Señal lenta: cargando plano de la nube…'],
+  ['hide', 'Plano actualizado desde la nube.'],
+]);
 
 // 2. Test pdf-viewer.js source reuse & incremental DOM marker updates
 vm.runInContext(fs.readFileSync('android/app/src/main/assets/static/mobileApp/pdf-viewer.js', 'utf8'), ctx);
@@ -684,11 +691,11 @@ const editor = new ctx.window.WorkbookEditor({
     return {
       id: 99,
       name: 'Libro.xlsx',
-      revision: metaRequests === 1 ? 'r10' : 'r11',
+      revision: metaRequests === 1 ? 'r10' : `r${9 + metaRequests}`,
       metadata_url: '/api/pdf/workbooks/99/metadata/',
       can_edit: true,
       sheets: [
-        { name: 'Hoja1', rows: 10, columns: 5, sheet_revision: metaRequests === 1 ? 'sr-1' : 'sr-2', layout: {} },
+        { name: 'Hoja1', rows: 10, columns: 5, sheet_revision: metaRequests === 1 ? 'sr-1' : `sr-${metaRequests}`, layout: {} },
         { name: 'Hoja2', rows: 10, columns: 5, sheet_revision: 'sr-sibling', layout: {} },
       ],
       initial_tile: { sheet: 'Hoja1', row: 1, col: 1, cells: [{ row: 1, col: 1, value: 'OK', text: 'OK' }] },
@@ -724,6 +731,14 @@ editor.refreshLive({
 await new Promise(r => setTimeout(r, 20));
 assert.equal(reloadCalls, 1);
 assert.equal(metaRequests, 2);
+
+// markStale() auto-reloads latest version immediately without manual Reload lock
+editor.pending.set('Hoja1!1:1', { sheet: 'Hoja1', row: 1, col: 1, value: 'temp' });
+editor.markStale();
+await new Promise(r => setTimeout(r, 20));
+assert.equal(editor.pending.size, 0, 'markStale must clear stale local pending queue before reload');
+assert.equal(reloadCalls, 2, 'markStale must trigger automatic reload(true)');
+assert.equal(metaRequests, 3);
 console.log('[OK] frontend VM tests (plan-versions, pdf-viewer, workbook-editor)');
 """
     proc = subprocess.run(

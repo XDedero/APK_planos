@@ -459,7 +459,7 @@ async function projectMetadata(user:any,id:string,prefetchedItem:any=null) {
       name:tenantPlan.name||p.name,
       display_settings:tenantPlan.display_settings||p.display_settings||{},
       plan_mode:p.plan_mode||'imported',
-      auto_save:tenantPlan.auto_save==='true'||tenantPlan.auto_save===true,
+      auto_save:true,
       markers,
       sectors:tenantPlan.sectors||p.sectors||[],
       sheets,
@@ -472,7 +472,7 @@ async function projectMetadata(user:any,id:string,prefetchedItem:any=null) {
     FROM ${table(schema,'pdf_markers')} m LEFT JOIN ${table(schema,'button_categories')} c ON c.id=m.category_id
     WHERE m.plan_id=$1 ORDER BY m.id`,[p.id]);
   return {name:p.name,display_settings:p.display_settings||{},plan_mode:p.plan_mode||'imported',
-    markers,sectors:p.sectors||[],sheets,source:'mirror'};
+    auto_save:true,markers,sectors:p.sectors||[],sheets,source:'mirror'};
 }
 async function projectSheetsDelta(user:any,id:string,value:any) {
   requireValue(value&&typeof value==='object'&&!Array.isArray(value),'Solicitud delta no válida.');

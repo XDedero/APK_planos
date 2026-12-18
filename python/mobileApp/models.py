@@ -1,6 +1,7 @@
 from uuid import UUID, uuid4
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models.functions import Lower
 
@@ -186,7 +187,7 @@ class RegistrationRequest(models.Model):
 
 
 class Plan(models.Model):
-    auto_save = models.BooleanField(default=False)
+    auto_save = models.BooleanField(default=True)
     draft_dirty = models.BooleanField(default=False)
     draft_of = models.ForeignKey('self', null=True, blank=True, on_delete=models.CASCADE, related_name='drafts')
     draft_user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.CASCADE, related_name='+')
@@ -324,7 +325,7 @@ class Motor(ButtonSource):
 
 
 class PdfPlan(models.Model):
-    auto_save = models.BooleanField(default=False)
+    auto_save = models.BooleanField(default=True)
     draft_dirty = models.BooleanField(default=False)
     draft_of = models.ForeignKey('self', null=True, blank=True, on_delete=models.CASCADE, related_name='drafts')
     draft_user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.CASCADE, related_name='+')
@@ -406,6 +407,7 @@ class MaintenanceNotification(models.Model):
         REPAIR = 'repair', 'Arreglo asignado'
         INSPECT = 'inspect', 'Arreglo por validar'
         UPDATE = 'update', 'Nueva actualización disponible'
+        LOW_STOCK = 'low_stock', 'Stock bajo de repuesto'
 
     class PushState(models.TextChoices):
         PENDING = 'pending'
@@ -428,6 +430,7 @@ class MaintenanceNotification(models.Model):
     reply_to = models.ForeignKey('self', null=True, on_delete=models.SET_NULL, related_name='+')
     review_report = models.ForeignKey('MaintenanceSubmission', null=True, on_delete=models.CASCADE, related_name='+')
     repair = models.ForeignKey('DefectRepair', null=True, on_delete=models.CASCADE, related_name='notices')
+    spare_part = models.ForeignKey('SparePart', null=True, blank=True, on_delete=models.SET_NULL, related_name='notifications')
     sender_name = models.CharField(max_length=301, blank=True)
     message = models.TextField(blank=True)
     title = models.CharField(max_length=120, blank=True)
@@ -536,6 +539,7 @@ class LatestMaintenance(models.Model):
     title = models.CharField(max_length=120)
     description = models.TextField(blank=True)
     performed_on = models.DateField()
+    used_parts = models.JSONField(default=list, blank=True)
 
 
 class DefectRepair(models.Model):
@@ -674,3 +678,126 @@ class PlanEditGrant(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['cloud_key', 'user'], name='unique_plan_edit_grant')]
+
+
+class SparePart(models.Model):
+    name = models.CharField(max_length=120)
+    name_key = models.CharField(max_length=180, unique=True)
+    code = models.CharField(max_length=60, blank=True, default='')
+    description = models.TextField(blank=True, default='')
+    is_mandatory = models.BooleanField(default=True)
+    stock = models.PositiveIntegerField(null=True, blank=True)
+    min_stock = models.PositiveIntegerField(null=True, blank=True)
+    alert_enabled = models.BooleanField(default=True)
+    low_stock_alert_active = models.BooleanField(default=False)
+    category = models.ForeignKey(ButtonCategory, null=True, blank=True, on_delete=models.SET_NULL, related_name='spare_parts')
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['name_key', 'id']
+        indexes = [models.Index(fields=['category', 'name_key'], name='spare_part_category_name')]
+
+    @staticmethod
+    def normalize_name(value):
+        return ' '.join((value or '').split())
+
+    @property
+    def is_low_stock(self):
+        return self.stock is not None and self.min_stock is not None and self.stock <= self.min_stock
+
+    @property
+    def should_alert(self):
+        return bool((self.is_mandatory or self.alert_enabled) and self.is_low_stock)
+
+    def clean_fields(self, exclude=None):
+        self.name = self.normalize_name(self.name)
+        self.code = self.normalize_name(self.code)
+        if self.name:
+            self.name_key = self.name.casefold()
+        super().clean_fields(exclude=exclude)
+
+    def clean(self):
+        super().clean()
+        self.name = self.normalize_name(self.name)
+        self.code = self.normalize_name(self.code)
+        if not self.name:
+            raise ValidationError({'name': 'Ingresa un nombre para el repuesto.'})
+        self.name_key = self.name.casefold()
+        if self.is_mandatory:
+            if self.stock is None:
+                raise ValidationError({'stock': 'Los repuestos obligatorios deben tener stock definido.'})
+            if self.min_stock is None:
+                raise ValidationError({'min_stock': 'Los repuestos obligatorios deben tener una cantidad límite.'})
+            if not self.alert_enabled:
+                raise ValidationError({'alert_enabled': 'Los repuestos obligatorios siempre mantienen la alerta activa.'})
+        else:
+            if self.stock is None:
+                if self.alert_enabled:
+                    raise ValidationError({'alert_enabled': 'Para activar la alerta en un repuesto no obligatorio debes definir stock.'})
+                self.min_stock = None
+            elif self.alert_enabled and self.min_stock is None:
+                raise ValidationError({'min_stock': 'Indica la cantidad límite para activar la alerta de stock.'})
+
+    def save(self, *args, **kwargs):
+        self.name = self.normalize_name(self.name)
+        self.code = self.normalize_name(self.code)
+        self.name_key = self.name.casefold()
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.name
+
+
+class MaintenancePartUsage(models.Model):
+    class Status(models.TextChoices):
+        RESERVED = 'reserved', 'Descontado en revisión'
+        APPLIED = 'applied', 'Aplicado en mantención'
+        RESTORED = 'restored', 'Devuelto al stock'
+
+    submission = models.ForeignKey(MaintenanceSubmission, null=True, blank=True, on_delete=models.SET_NULL, related_name='part_usages')
+    repair = models.ForeignKey(DefectRepair, null=True, blank=True, on_delete=models.SET_NULL, related_name='part_usages')
+    maintenance_key = models.UUIDField(null=True, blank=True, db_index=True)
+    spare_part = models.ForeignKey(SparePart, null=True, blank=True, on_delete=models.SET_NULL, related_name='usages')
+    part_name = models.CharField(max_length=120)
+    part_code = models.CharField(max_length=60, blank=True, default='')
+    category_name = models.CharField(max_length=80, blank=True, default='')
+    is_mandatory = models.BooleanField(default=True)
+    quantity = models.PositiveIntegerField()
+    stock_deducted = models.BooleanField(default=False)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.RESERVED, db_index=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    @property
+    def name(self):
+        return self.part_name
+
+    @property
+    def code(self):
+        return self.part_code
+
+    class Meta:
+        ordering = ['id']
+
+
+class SparePartMovement(models.Model):
+    class MovementType(models.TextChoices):
+        INITIAL = 'initial', 'Stock inicial'
+        RESTOCK = 'restock', 'Reposición'
+        ADJUST = 'adjust', 'Ajuste manual'
+        MAINTENANCE = 'maintenance', 'Consumo en mantención'
+        REVERSAL = 'reversal', 'Devolución por rechazo'
+
+    spare_part = models.ForeignKey(SparePart, on_delete=models.CASCADE, related_name='movements')
+    movement_type = models.CharField(max_length=16, choices=MovementType.choices)
+    delta = models.IntegerField()
+    stock_after = models.PositiveIntegerField(null=True, blank=True)
+    note = models.CharField(max_length=255, blank=True, default='')
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']

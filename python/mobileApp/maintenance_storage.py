@@ -1,5 +1,6 @@
 """Private, temporary Drive evidence for maintenance reviews."""
 from io import BytesIO
+from http.client import HTTPException
 import json
 import os
 import re
@@ -86,7 +87,7 @@ def call(url, *, token=None, data=None, content_type=None, method='GET', gone_ok
         if gone_ok and exc.code == 404:
             return b''
         raise EvidenceUnavailable('Google Drive no pudo completar la operación de las imágenes.') from None
-    except (URLError, TimeoutError, OSError):
+    except (URLError, HTTPException, TimeoutError, OSError):
         raise EvidenceUnavailable('No se pudo acceder a Google Drive para las imágenes.') from None
 
 
@@ -102,7 +103,7 @@ class EvidenceDrive:
             self.token = result['access_token']
             if not isinstance(self.token, str) or not self.token:
                 raise ValueError
-        except (DatabaseError, KeyError, TypeError, ValueError, OSError) as exc:
+        except (DatabaseError, KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
             raise EvidenceUnavailable('El almacenamiento de imágenes de la empresa no está disponible.') from exc
 
     def reserve(self, count):

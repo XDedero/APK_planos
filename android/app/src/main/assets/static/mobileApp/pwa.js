@@ -63,7 +63,7 @@
             return button;
         }));
     }
-    function open(){panel.showModal();refresh();}
+    function open(){if(!panel.open)panel.showModal();refresh();}
     launch.onclick=open;panel.querySelector('.pwa-close').onclick=()=>panel.close();
     window.relPWA={open,message};
     $('pwaInstall').onclick=async()=>{

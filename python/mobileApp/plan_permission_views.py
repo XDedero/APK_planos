@@ -3,6 +3,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Q
 from django.http import JsonResponse
+from django.shortcuts import get_object_or_404
 from django.views.decorators.http import require_http_methods, require_POST
 
 from .authorization import (
@@ -34,20 +35,13 @@ def permission_user_name(user):
 @require_POST
 @api_permissions(allow_add=True)
 def edit_plan_draft(request, kind, plan_id):
-    from .plan_drafts import working_copy
     from .views import plan_data
     original = get_plan(kind, plan_id)
     parent = original.draft_of if original.draft_of_id else original
-    if parent.auto_save:
-        return JsonResponse({'plan': pdf_data(parent) if kind == 'pdf' else plan_data(parent, detail=True)})
-    if json_body(request).get('discard') is True:
-        parent.drafts.filter(draft_user=request.user).delete()
-        original = parent
-    try:
-        plan = working_copy(original, request.user)
-    except PermissionError as exc:
-        return error_response(exc, 403)
-    return JsonResponse({'plan': pdf_data(plan) if kind == 'pdf' else plan_data(plan, detail=True)})
+    if not parent.auto_save:
+        parent.auto_save = True
+        parent.save(update_fields=['auto_save'])
+    return JsonResponse({'plan': pdf_data(parent) if kind == 'pdf' else plan_data(parent, detail=True)})
 
 
 @require_http_methods(['GET', 'POST'])
@@ -98,7 +92,7 @@ def plan_edit_permissions(request, kind, plan_id):
                 raise ValidationError('Solo puede autorizar trabajadores o administradores activos.')
             rank = {'': 0, PlanEditGrant.Level.SECTOR: 1, PlanEditGrant.Level.ADD: 2, PlanEditGrant.Level.FULL: 3}
             with transaction.atomic():
-                type(plan).objects.select_for_update().get(pk=plan.pk)
+                get_object_or_404(type(plan).objects.select_for_update(), pk=plan.pk)
                 grants = PlanEditGrant.objects.filter(cloud_key=plan.cloud_key)
                 if full_manager:
                     previous = {user_id: (level, sector_id) for user_id, level, sector_id in grants.values_list('user_id', 'level', 'sector_id')}

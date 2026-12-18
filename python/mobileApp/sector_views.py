@@ -3,6 +3,7 @@ from uuid import UUID
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.http import JsonResponse
+from django.shortcuts import get_object_or_404
 from django.views.decorators.http import require_http_methods
 
 from .authorization import api_permissions, can_create_plan_sectors, can_edit_plan_fully, can_manage_plan_permissions
@@ -26,7 +27,7 @@ def _same_sector(current, expected):
 def plan_sectors(request, kind, plan_id):
     plan = get_plan(kind, plan_id)
     if request.method == 'POST':
-        plan = type(plan).objects.select_for_update().get(pk=plan.pk)
+        plan = get_object_or_404(type(plan).objects.select_for_update(), pk=plan.pk)
         if not can_create_plan_sectors(request.user, plan):
             return error_response('Tu permiso sobre este plano solo permite agregar botones en el sector asignado.', 403)
         buttons = plan.markers if kind == 'pdf' else plan.motors

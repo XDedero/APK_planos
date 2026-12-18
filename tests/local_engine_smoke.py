@@ -30,20 +30,19 @@ with tempfile.TemporaryDirectory(prefix='planos-android-smoke-', ignore_cleanup_
     imported=call('/api/pdf/plans/import/',multipart=[{'name':'file','file':'a'*32,'filename':'prueba.pdf','type':'application/pdf'}])
     print('PDF import response keys:',sorted(imported))
     plan=imported.get('plan',imported)
+    assert plan['auto_save'] is True
     marker=call(f"/api/pdf/plans/{plan['id']}/markers/",{'page':1,'x':.3,'y':.4,'label':'Pieza de prueba'})
     print('Button response keys:',sorted(marker))
-    draft, = call('/api/native/state/')['drafts']
-    assert draft['name'] == 'prueba.pdf'
-    assert call(draft['detail_url'])['markers'][0]['label'] == 'Pieza de prueba'
-    archive = call(draft['export_url'])
+    state0 = call('/api/native/state/')
+    assert not state0['drafts'] and state0['count'] == 1
+    assert call(plan['detail_url'])['markers'][0]['label'] == 'Pieza de prueba'
+    archive = call(plan['export_project_url'])
     engine.upload_chunk('b'*32, base64.b64encode(Path(archive['file']).read_bytes()).decode())
     archive_plan = call('/api/projects/import/', multipart=[
         {'name': 'file', 'file': 'b'*32, 'filename': 'copia.planproj', 'type': 'application/zip'},
     ])['plan']
-    assert archive_plan['id'] != plan['id']
-    copies = call('/api/native/state/')['drafts']
-    copied_draft = next(row for row in copies if row['detail_url'] != draft['detail_url'])
-    assert call(copied_draft['discard_url'], {})['plan_id'] == archive_plan['id']
+    assert archive_plan['id'] != plan['id'] and archive_plan['auto_save'] is True
+    call(archive_plan['delete_url'], {})
     saved=call(f"/api/projects/pdf/{plan['id']}/save/",{})
     assert saved['saved']['cloud_status']=='pending'
 
@@ -59,20 +58,19 @@ with tempfile.TemporaryDirectory(prefix='planos-android-smoke-', ignore_cleanup_
     stamp.write_text(legacy_stamp, encoding='utf-8')
     engine.activate(session_on_device)
     call('/')
-    reopened = call(draft['detail_url'])
+    reopened = call(plan['detail_url'])
     assert stamp.read_text(encoding='utf-8') != legacy_stamp
-    assert not reopened['auto_save'] and reopened['markers'][0]['label'] == 'Pieza de prueba'
+    assert reopened['auto_save'] is True and reopened['markers'][0]['label'] == 'Pieza de prueba'
     engine.upload_chunk('c'*32, base64.b64encode(content.getvalue()).decode())
     after_upgrade = call('/api/pdf/plans/import/', multipart=[
         {'name':'file','file':'c'*32,'filename':'despues.pdf','type':'application/pdf'},
     ])
-    assert not after_upgrade['auto_save']
-    local_draft = next(row for row in call('/api/native/state/')['drafts'] if row['name'] == 'despues.pdf')
-    call(local_draft['discard_url'], {})
+    assert after_upgrade['auto_save'] is True
+    call(after_upgrade['delete_url'], {})
 
     pending = call('/api/native/state/')
     assert not pending['drafts']
-    assert pending['count'] == 1 and pending['rows'][0]['detail_url'] == draft['detail_url']
+    assert pending['count'] == 1 and pending['rows'][0]['detail_url'] == plan['detail_url']
     assert call('/api/pdf/plans/'+str(plan['id'])+'/')['id']==plan['id']
     from android_runtime.inbox import delivery_events
     def update_notice():

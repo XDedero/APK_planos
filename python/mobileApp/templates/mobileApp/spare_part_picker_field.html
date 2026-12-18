@@ -1,0 +1,21 @@
+﻿<div class="spare-picker mb-3"
+     data-spare-part-picker
+     data-category-id="{{ category_id|default:'' }}"
+     data-category-name="{{ category_name|default:'' }}">
+  <div class="d-flex justify-content-between align-items-center flex-wrap gap-1 mb-1">
+    <span class="form-label mb-0 fw-semibold">Repuestos utilizados <small class="text-muted fw-normal">(opcional)</small></span>
+    <span class="badge text-bg-light border"{% if not category_name %} hidden{% endif %}>
+      Categoría: {{ category_name }}
+    </span>
+  </div>
+  <div class="input-group input-group-sm mb-2">
+    <input type="search" class="form-control" data-picker-search placeholder="Buscar repuesto por nombre o código…" autocomplete="off" aria-label="Buscar repuesto">
+    <button type="button" class="btn btn-outline-secondary" data-picker-refresh title="Actualizar inventario" aria-label="Actualizar inventario">
+      <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
+    </button>
+  </div>
+  <div class="spare-picker-options" data-picker-options hidden></div>
+  <p class="small text-secondary mb-1" data-picker-status hidden></p>
+  <div class="spare-picker-selected" data-picker-selected hidden></div>
+  <input type="hidden" name="used_parts" value="[]" data-picker-input>
+</div>

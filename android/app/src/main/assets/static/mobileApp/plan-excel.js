@@ -598,7 +598,8 @@
                             ? (markerId && document.querySelector(`#pdfViewport .pdf-plan-marker[data-pdf-marker-id="${markerId}"]`))
                             : (markerId && (document.querySelector(`#dxfViewport [data-motor-id="${markerId}"] .motor-pin`)
                                 || document.querySelector(`#dxfViewport [data-motor-id="${markerId}"]`)));
-                        return pin || document.getElementById(context.kind === 'pdf' ? 'btnPdfAssignExcel' : 'btnAssignExcel');
+                        return pin || document.getElementById(context.kind === 'pdf' ? 'btnPdfAssignDevice' : 'btnAssignExcel')
+                            || document.getElementById(context.kind === 'pdf' ? 'btnPdfAssignListing' : 'btnCadAssignListing');
                     },
                 }, () => request(context.marker.assign_url, values, file))
                 : request(context.marker.assign_url, values, file));

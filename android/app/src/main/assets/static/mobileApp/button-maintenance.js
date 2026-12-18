@@ -116,14 +116,18 @@
 
     function connectAssignment(id) {
         const container = document.getElementById(id + 'Assignment');
-        function connectGroup(role, maximum = Infinity) {
+        function connectGroup(role, maximum = Infinity, lockedText = 'Fijo') {
             const group = container.querySelector(`[data-role="${role}"]`);
             const select = group.querySelector('select');
             const add = group.querySelector('[data-add]');
             const list = group.querySelector('ul');
-            let choices = new Map(), selected = new Set();
+            let choices = new Map(), selected = new Set(), lockedValue = '';
 
             function render(pending = '') {
+                if (lockedValue && choices.has(lockedValue)) {
+                    const ordered = [lockedValue, ...[...selected].filter(value => value !== lockedValue)];
+                    selected = new Set(ordered.slice(0, maximum));
+                }
                 const available = [...choices].filter(([value]) => !selected.has(value));
                 const atLimit = selected.size >= maximum;
                 const prompt = atLimit ? 'Ya hay dos supervisores'
@@ -142,17 +146,24 @@
                     const name = document.createElement('span');
                     name.className = 'small text-break';
                     name.textContent = choices.get(value);
-                    const remove = document.createElement('button');
-                    remove.type = 'button';
-                    remove.className = 'btn btn-outline-secondary btn-sm';
-                    remove.textContent = 'Quitar';
-                    remove.setAttribute('aria-label', `Quitar a ${name.textContent}`);
-                    remove.onclick = () => {
-                        selected.delete(value);
-                        render(select.value);
-                        select.focus();
-                    };
-                    row.append(name, remove);
+                    if (lockedValue && value === lockedValue) {
+                        const badge = document.createElement('span');
+                        badge.className = 'badge text-bg-light border text-secondary';
+                        badge.textContent = lockedText;
+                        row.append(name, badge);
+                    } else {
+                        const remove = document.createElement('button');
+                        remove.type = 'button';
+                        remove.className = 'btn btn-outline-secondary btn-sm';
+                        remove.textContent = 'Quitar';
+                        remove.setAttribute('aria-label', `Quitar a ${name.textContent}`);
+                        remove.onclick = () => {
+                            selected.delete(value);
+                            render(select.value);
+                            select.focus();
+                        };
+                        row.append(name, remove);
+                    }
                     list.append(row);
                 }
             }
@@ -162,14 +173,19 @@
                 if (!select.value || selected.size >= maximum) return;
                 selected.add(select.value);
                 render();
-                if (select.disabled) list.lastElementChild.querySelector('button').focus();
+                if (select.disabled) list.lastElementChild.querySelector('button')?.focus();
                 else select.focus();
             };
 
             return {
-                set(options, values) {
+                set(options, values, locked = '') {
                     choices = new Map(options.map(({ value, label }) => [value, label]));
+                    lockedValue = locked && choices.has(locked) ? locked : '';
                     selected = new Set(values.filter(value => choices.has(value)));
+                    if (lockedValue && !selected.has(lockedValue)) {
+                        const trimmed = [...selected].slice(0, Math.max(0, maximum - 1));
+                        selected = new Set([lockedValue, ...trimmed]);
+                    }
                     render();
                 },
                 read() {
@@ -179,13 +195,13 @@
             };
         }
         const responsible = connectGroup('responsibles');
-        const supervisors = connectGroup('supervisors', 2);
+        const supervisors = connectGroup('supervisors', 2, 'Principal · fijo');
         return {
             set(values) {
                 container.hidden = !values;
                 if (!values) return;
                 responsible.set(values.responsible_options, values.responsibles);
-                supervisors.set(values.supervisor_options, values.supervisors);
+                supervisors.set(values.supervisor_options, values.supervisors, values.primary_supervisor || '');
             },
             read() {
                 if (container.hidden) return undefined;

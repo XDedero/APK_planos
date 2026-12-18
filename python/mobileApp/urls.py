@@ -5,6 +5,7 @@ from . import project_views
 from . import plan_permission_views
 from . import motor_views
 from . import piece_views
+from . import spare_part_views
 from . import button_views
 from . import management_views
 from . import maintenance_views
@@ -36,6 +37,10 @@ urlpatterns = [
     path('api/piece-library/plans/<str:kind>/<int:plan_id>/buttons/', piece_views.piece_source_buttons, name='piece_source_buttons'),
     path('api/piece-library/register/', piece_views.register_piece, name='register_piece'),
     path('api/piece-library/import/', piece_views.import_piece_document, name='import_piece_document'),
+    path('api/spare-parts/', spare_part_views.spare_parts_list, name='spare_parts_list'),
+    path('api/spare-parts/manage/', spare_part_views.manage_spare_part, name='manage_spare_part'),
+    path('api/spare-parts/<int:part_id>/adjust/', spare_part_views.adjust_spare_part_stock, name='adjust_spare_part_stock'),
+    path('api/spare-parts/<int:part_id>/movements/', spare_part_views.spare_part_movements, name='spare_part_movements'),
     path('api/projects/<str:kind>/<int:plan_id>/display/', project_views.project_display, name='project_display'),
     path('administracion/', management_views.management_panel, name='management_panel'),
     path('administracion/notificaciones/', notification_views.compose_announcement, name='compose_announcement'),

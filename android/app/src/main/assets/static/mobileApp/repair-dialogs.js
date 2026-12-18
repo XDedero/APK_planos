@@ -1,7 +1,10 @@
 document.addEventListener('click', event => {
     const open = event.target.closest('[data-open-dialog]');
-    if (open) document.getElementById(open.dataset.openDialog).showModal();
-    if (event.target.closest('[data-close-dialog]')) event.target.closest('dialog').close();
+    if (open) {
+        const dialog = document.getElementById(open.dataset.openDialog);
+        if (dialog && !dialog.open) dialog.showModal();
+    }
+    if (event.target.closest('[data-close-dialog]')) event.target.closest('dialog')?.close();
 });
 
 document.addEventListener('change', ({ target }) => {

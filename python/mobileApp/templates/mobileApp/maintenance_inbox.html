@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="{% static 'mobileApp/vendor/bootstrap.min.css' %}">
   <link rel="stylesheet" href="{% static 'mobileApp/vendor/bootstrap-icons.css' %}">
   <link rel="stylesheet" href="{% static 'mobileApp/management.css' %}?v={{ asset_version }}">
+  <link rel="stylesheet" href="{% static 'mobileApp/spare-parts.css' %}?v={{ asset_version }}">
   {% include 'mobileApp/company_theme.html' %}
 </head>
 <body>
@@ -44,7 +45,85 @@
   const content = document.getElementById('inboxContent');
   const syncStatus = document.getElementById('inboxSyncStatus');
   const dismissedSet = window.__planosInboxDismissed || (window.__planosInboxDismissed = new Set());
-  let checking = false, submitting = false;
+  let checking = false, submitting = false, lightboxOpener = null;
+
+  const lightbox = document.createElement('dialog');
+  lightbox.className = 'evidence-lightbox';
+  lightbox.dataset.evidenceLightbox = '';
+  lightbox.setAttribute('aria-labelledby', 'evidenceLightboxTitle');
+  lightbox.innerHTML = `
+    <div class="evidence-lightbox-bar">
+      <button type="button" class="btn btn-light btn-sm" data-evidence-close>← Volver</button>
+      <span id="evidenceLightboxTitle" class="evidence-lightbox-title" data-evidence-caption></span>
+      <button type="button" class="btn-close btn-close-white" data-evidence-close aria-label="Cerrar imagen" title="Cerrar imagen"></button>
+    </div>
+    <div class="evidence-lightbox-stage" data-evidence-stage>
+      <p class="evidence-lightbox-status" data-evidence-status role="status" hidden></p>
+      <img class="evidence-lightbox-img" data-evidence-img alt="">
+    </div>`;
+  inbox.append(lightbox);
+  const lightboxTitle = lightbox.querySelector('[data-evidence-caption]');
+  const lightboxStage = lightbox.querySelector('[data-evidence-stage]');
+  const lightboxStatus = lightbox.querySelector('[data-evidence-status]');
+  const lightboxImg = lightbox.querySelector('[data-evidence-img]');
+  const plainClick = event => !event.defaultPrevented && event.button === 0 &&
+    !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+
+  function openEvidenceLightbox(link) {
+    lightboxOpener = link;
+    const label = link.dataset.evidenceTitle || link.querySelector('img')?.alt || 'Imagen adjunta';
+    lightboxTitle.textContent = label;
+    lightboxImg.alt = label;
+    lightboxImg.hidden = true;
+    lightboxImg.removeAttribute('src');
+    lightboxStatus.textContent = 'Cargando imagen…';
+    lightboxStatus.hidden = false;
+    lightboxImg.onload = () => {
+      if (!lightbox.open) return;
+      lightboxStatus.hidden = true;
+      lightboxImg.hidden = false;
+    };
+    lightboxImg.onerror = () => {
+      if (!lightbox.open) return;
+      lightboxImg.hidden = true;
+      lightboxStatus.textContent = 'No se pudo cargar la imagen.';
+      lightboxStatus.hidden = false;
+    };
+    if (!lightbox.open) lightbox.showModal();
+    lightboxImg.src = link.href;
+  }
+
+  lightbox.addEventListener('click', event => {
+    if (event.target.closest('[data-evidence-close]') || event.target === lightbox || event.target === lightboxStage) {
+      lightbox.close();
+    }
+  });
+  lightbox.addEventListener('cancel', event => { event.stopPropagation(); });
+  lightbox.addEventListener('close', () => {
+    lightboxImg.onload = null;
+    lightboxImg.onerror = null;
+    lightboxImg.hidden = true;
+    lightboxImg.removeAttribute('src');
+    lightboxStatus.hidden = true;
+    lightboxStatus.textContent = '';
+    if (lightboxOpener?.isConnected) lightboxOpener.focus();
+    lightboxOpener = null;
+  });
+
+  inbox.addEventListener('click', event => {
+    const link = event.target.closest('a[data-evidence-preview]');
+    if (!link || !plainClick(event)) return;
+    event.preventDefault();
+    openEvidenceLightbox(link);
+  });
+
+  if (!window.planosBack) {
+    window.planosBack = () => {
+      const openDialog = lightbox.open ? lightbox : inbox.querySelector('dialog[open]');
+      if (openDialog) { openDialog.close(); return true; }
+      return false;
+    };
+  }
 
   inbox.addEventListener('submit', event => {
     if (event.target.closest('[data-dismiss-form]')) return;
@@ -73,9 +152,9 @@
     images.reportValidity();
   });
 
-  const writing = () => !!inbox.querySelector('dialog[open]') || Array.from(
-    inbox.querySelectorAll('[data-maintenance-submit] input:not([type="hidden"]), [data-maintenance-submit] textarea')
-  ).some(field => field.value);
+  const writing = () => Boolean(inbox.querySelector('dialog[open], details[open]')) || Array.from(
+    inbox.querySelectorAll('[data-maintenance-submit] input:not([type="hidden"]), [data-maintenance-submit] textarea, [data-maintenance-submit] [data-picker-input]')
+  ).some(field => field.matches('[data-picker-input]') ? (field.value && field.value !== '[]') : Boolean(field.value));
 
   function cardSignature(article) {
     const clone = article.cloneNode(true);
@@ -191,5 +270,6 @@
 </script>
 <script src="{% static 'mobileApp/device-push.js' %}?v={{ asset_version }}" defer></script>
 <script src="{% static 'mobileApp/repair-dialogs.js' %}?v={{ asset_version }}" defer></script>
+<script src="{% static 'mobileApp/spare-part-picker.js' %}?v={{ asset_version }}" defer></script>
 </body>
 </html>

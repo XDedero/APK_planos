@@ -139,46 +139,9 @@
   function renderMenuNotice(view) {
     const notice = ensureMenuNotice();
     if (!notice) return;
-    const rows = view?.rows || [];
-    const drafts = view?.drafts || [];
-    const conflicts = rows.filter(row => row.state === 'conflict');
-    const pendingUploads = rows.filter(row => row.kind === 'project' && row.state !== 'conflict');
-    const otherPending = rows.filter(row => row.kind !== 'project' && row.state !== 'conflict');
     notice.classList.remove('is-conflict', 'is-pending');
     notice.replaceChildren();
-    if (conflicts.length) {
-      notice.classList.add('is-conflict');
-      const name = conflicts[0].name || 'un plano';
-      const text = document.createElement('p');
-      text.className = 'mb-2 small fw-semibold';
-      text.textContent = `Conflicto con la nube: otro usuario guardó cambios en «${name}». Revisa los cambios pendientes para no perder el trabajo del otro usuario.`;
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'btn btn-danger btn-sm';
-      btn.textContent = 'Revisar cambios';
-      btn.onclick = () => open();
-      notice.append(text, btn);
-      notice.hidden = false;
-      return;
-    }
-    const total = pendingUploads.length + otherPending.length + drafts.length;
-    if (!total) {
-      notice.hidden = true;
-      return;
-    }
-    notice.classList.add('is-pending');
-    const text = document.createElement('p');
-    text.className = 'mb-2 small fw-semibold';
-    text.textContent = pendingUploads.length || otherPending.length
-      ? `Hay ${pendingUploads.length + otherPending.length} cambio(s) o plano(s) que no terminaron de subirse a la nube. Se subirán automáticamente cuando haya conexión.`
-      : `Tienes ${drafts.length} borrador(es) guardado(s) en este dispositivo sin subir a la nube.`;
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'btn btn-warning btn-sm';
-    btn.textContent = 'Ver pendientes';
-    btn.onclick = () => open();
-    notice.append(text, btn);
-    notice.hidden = false;
+    notice.hidden = true;
   }
 
   async function refreshMenuNotice() {

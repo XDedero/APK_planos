@@ -5,6 +5,7 @@
   <title>Historial de desperfectos</title>
   <link rel="stylesheet" href="{% static 'mobileApp/vendor/bootstrap.min.css' %}">
   <link rel="stylesheet" href="{% static 'mobileApp/management.css' %}?v={{ asset_version }}">
+  <link rel="stylesheet" href="{% static 'mobileApp/spare-parts.css' %}?v={{ asset_version }}">
   {% include 'mobileApp/company_theme.html' %}
 </head><body><main class="container management-shell py-4">
   <a class="back-link" href="{% url 'index' %}">← Volver al menú principal</a>
@@ -16,6 +17,7 @@
         <p>Plano <strong>{{ task.plan_name }}</strong></p>
         <p>{{ task.defect|linebreaksbr }}</p>
         <p><strong>{{ task.title }}</strong><br>{{ task.description|linebreaksbr }}</p>
+        {% include 'mobileApp/spare_part_usage_list.html' with parts=task.applied_parts %}
         <p class="small">Arreglado el {{ task.performed_on|date:'d-m-Y' }} por <strong>{{ task.assignee_name }}</strong> · Asignado y confirmado por <strong>{{ task.assigner_name }}</strong></p>
         {% if admin %}
           <button type="button" data-open-dialog="delete-{{ task.pk }}" class="btn btn-outline-danger btn-sm">Eliminar desperfecto</button>

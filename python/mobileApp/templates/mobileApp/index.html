@@ -52,6 +52,7 @@
     <link rel="stylesheet" href="{% static 'mobileApp/project-workflow.css' %}?v={{ asset_version }}">
     <link rel="stylesheet" href="{% static 'mobileApp/motor-library.css' %}?v={{ asset_version }}">
     <link rel="stylesheet" href="{% static 'mobileApp/mobile-layout.css' %}?v={{ asset_version }}">
+    <link rel="stylesheet" href="{% static 'mobileApp/spare-parts.css' %}?v={{ asset_version }}">
     {% include 'mobileApp/company_theme.html' %}
     <style>
         :root {
@@ -209,9 +210,47 @@
                         <button type="button" id="btnSavedPlans" class="btn btn-outline-primary w-100 mt-3">Ver planos guardados</button>
                         <button type="button" id="btnMyPlans" class="btn btn-outline-primary w-100 mt-2" hidden><i class="bi bi-clock-history me-1" aria-hidden="true"></i> Historial de mis planos</button>
                         <a class="btn btn-outline-primary w-100 mt-2" href="{% url 'repair_history' %}"><i class="bi bi-tools me-1" aria-hidden="true"></i> Historial de desperfectos</a>
+                        <button type="button" id="btnSpareInventory" class="btn btn-outline-primary w-100 mt-2"><i class="bi bi-box-seam me-1" aria-hidden="true"></i> Inventario de repuestos</button>
                         <button type="button" id="btnSavedMotors" class="btn btn-outline-success w-100 mt-2">Piezas guardadas</button>
                     </div>
 
+                </div>
+            </div>
+
+            <div class="app-view p-0" id="viewSpareInventory">
+                <div class="app-header">
+                    <button type="button" id="btnSpareInventoryBack" class="btn btn-light btn-sm">← Volver</button>
+                    <h6 class="mb-0 fw-bold">Inventario de repuestos</h6>
+                </div>
+                <div class="p-3">
+                    <div class="spare-summary-grid mb-3">
+                        <div class="spare-summary-card"><strong id="spareSummaryTotal">0</strong><span>Total</span></div>
+                        <div class="spare-summary-card"><strong id="spareSummaryMandatory">0</strong><span>Obligatorios</span></div>
+                        <div class="spare-summary-card"><strong id="spareSummaryLow">0</strong><span>Stock bajo</span></div>
+                    </div>
+                    <button type="button" id="btnNewSparePart" class="btn btn-primary w-100 mb-3" hidden><i class="bi bi-plus-circle me-1" aria-hidden="true"></i> Añadir repuesto</button>
+                    <input id="sparePartsSearch" class="form-control mb-2" type="search" placeholder="Buscar por nombre, código o categoría" aria-label="Buscar repuesto">
+                    <div class="row g-2 mb-2">
+                        <div class="col-6">
+                            <select id="sparePartsMandatoryFilter" class="form-select form-select-sm" aria-label="Filtrar por tipo">
+                                <option value="">Todos los tipos</option>
+                                <option value="required">Solo obligatorios</option>
+                                <option value="optional">Solo no obligatorios</option>
+                            </select>
+                        </div>
+                        <div class="col-6">
+                            <select id="sparePartsCategoryFilter" class="form-select form-select-sm" aria-label="Filtrar por categoría">
+                                <option value="">Todas las categorías</option>
+                            </select>
+                        </div>
+                    </div>
+                    <label class="form-check small mb-3">
+                        <input type="checkbox" class="form-check-input" id="sparePartsLowStockOnly">
+                        <span>Mostrar solo repuestos en o bajo el límite</span>
+                    </label>
+                    <p id="sparePartsStatus" class="small text-secondary" role="status"></p>
+                    <div id="sparePartsError" class="alert alert-danger small rounded-3" role="alert" hidden></div>
+                    <div id="sparePartsList" class="spare-parts-list"></div>
                 </div>
             </div>
 
@@ -292,8 +331,6 @@
                     </div>
                     <div id="cadProjectActions" class="project-actions mb-2" hidden>
                         <div class="plan-primary-actions">
-                            <button type="button" id="btnCadSavePlan" class="btn btn-primary" hidden><i class="bi bi-floppy" aria-hidden="true"></i> Guardar plano</button>
-                            <label id="cadAutoSaveWrap" class="form-check form-switch plan-autosave-toggle mb-0" hidden><input type="checkbox" role="switch" id="cadAutoSaveToggle" class="form-check-input"><span>Auto guardado</span></label>
                             <span id="cadSaveBadge" class="plan-save-badge" role="status"></span>
                             <button type="button" id="btnDeleteCadPlan" class="btn btn-outline-danger" hidden><i class="bi bi-trash" aria-hidden="true"></i> Eliminar plano</button>
                         </div>
@@ -386,8 +423,6 @@
                         <p class="small text-break mb-3"><strong>Dueño del plano</strong> · <span id="pdfPlanOwner"></span></p>
                         <div class="project-actions mb-2">
                             <div class="plan-primary-actions">
-                                <button type="button" id="btnPdfSavePlan" class="btn btn-primary" hidden><i class="bi bi-floppy" aria-hidden="true"></i> Guardar plano</button>
-                                <label id="pdfAutoSaveWrap" class="form-check form-switch plan-autosave-toggle mb-0" hidden><input type="checkbox" role="switch" id="pdfAutoSaveToggle" class="form-check-input"><span>Auto guardado</span></label>
                                 <span id="pdfSaveBadge" class="plan-save-badge" role="status"></span>
                                 <button type="button" id="btnDeletePdfPlan" class="btn btn-outline-danger" hidden><i class="bi bi-trash" aria-hidden="true"></i> Eliminar plano</button>
                             </div>
@@ -532,6 +567,108 @@
         </div>
     </div>
 
+    <div class="modal fade" id="modalSparePartForm" tabindex="-1" aria-labelledby="sparePartModalTitle" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
+            <form id="sparePartForm" class="modal-content rounded-4 border-0 shadow">
+                <div class="modal-header border-0 pb-0">
+                    <h6 class="modal-title fw-bold" id="sparePartModalTitle">Añadir repuesto</h6>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="mb-2">
+                        <label for="sparePartName" class="form-label small fw-semibold mb-1">Nombre del repuesto</label>
+                        <input id="sparePartName" class="form-control" maxlength="120" required autocomplete="off" placeholder="Ej. Rodamiento 6205">
+                    </div>
+                    <div class="row g-2 mb-2">
+                        <div class="col-6">
+                            <label for="sparePartCode" class="form-label small fw-semibold mb-1">Código <small class="text-muted">(opcional)</small></label>
+                            <input id="sparePartCode" class="form-control" maxlength="60" autocomplete="off" placeholder="Ej. ROD-6205">
+                        </div>
+                        <div class="col-6">
+                            <label for="sparePartCategory" class="form-label small fw-semibold mb-1">Categoría <small class="text-muted">(opcional)</small></label>
+                            <select id="sparePartCategory" class="form-select"><option value="">Sin categoría</option></select>
+                        </div>
+                    </div>
+                    <div class="mb-2">
+                        <label for="sparePartType" class="form-label small fw-semibold mb-1">Tipo de repuesto</label>
+                        <select id="sparePartType" class="form-select">
+                            <option value="required">Obligatorio (con stock y alerta)</option>
+                            <option value="optional">No obligatorio (stock y alerta opcionales)</option>
+                        </select>
+                    </div>
+                    <div class="form-check form-switch mb-2">
+                        <input type="checkbox" class="form-check-input" id="sparePartTrackStock" checked>
+                        <label class="form-check-label small" for="sparePartTrackStock">Controlar stock numérico</label>
+                    </div>
+                    <div id="sparePartStockSection" class="border rounded-3 p-2 mb-2 bg-light-subtle">
+                        <div class="row g-2 mb-2">
+                            <div class="col-6">
+                                <label for="sparePartStock" class="form-label small fw-semibold mb-1">Stock actual</label>
+                                <input id="sparePartStock" type="number" class="form-control" min="0" step="1">
+                            </div>
+                            <div class="col-6">
+                                <label for="sparePartMinStock" class="form-label small fw-semibold mb-1">Cantidad límite</label>
+                                <input id="sparePartMinStock" type="number" class="form-control" min="0" step="1">
+                            </div>
+                        </div>
+                        <label class="form-check small mb-0">
+                            <input type="checkbox" class="form-check-input" id="sparePartAlertEnabled" checked>
+                            <span>Enviar alerta al llegar o bajar del límite</span>
+                        </label>
+                    </div>
+                    <p id="sparePartRuleHint" class="small text-secondary mb-2"></p>
+                    <div class="mb-2">
+                        <label for="sparePartDescription" class="form-label small fw-semibold mb-1">Observaciones <small class="text-muted">(opcional)</small></label>
+                        <textarea id="sparePartDescription" class="form-control" rows="2" maxlength="2000"></textarea>
+                    </div>
+                    <p id="sparePartFormError" class="small text-danger mb-0" role="alert"></p>
+                </div>
+                <div class="modal-footer border-0 pt-0">
+                    <button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">Cancelar</button>
+                    <button type="submit" id="btnSaveSparePart" class="btn btn-primary btn-sm">Guardar repuesto</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <div class="modal fade" id="modalSparePartAdjust" tabindex="-1" aria-labelledby="spareAdjustTitle" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
+            <form id="sparePartAdjustForm" class="modal-content rounded-4 border-0 shadow">
+                <div class="modal-header border-0 pb-0">
+                    <h6 class="modal-title fw-bold" id="spareAdjustTitle">Stock del repuesto</h6>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"></button>
+                </div>
+                <div class="modal-body">
+                    <p id="spareAdjustCurrent" class="small text-secondary mb-2"></p>
+                    <div class="row g-2 mb-2">
+                        <div class="col-6">
+                            <label for="spareAdjustMode" class="form-label small fw-semibold mb-1">Acción</label>
+                            <select id="spareAdjustMode" class="form-select">
+                                <option value="restock">Reponer (sumar)</option>
+                                <option value="set">Fijar stock exacto</option>
+                            </select>
+                        </div>
+                        <div class="col-6">
+                            <label for="spareAdjustAmount" class="form-label small fw-semibold mb-1">Cantidad</label>
+                            <input id="spareAdjustAmount" type="number" class="form-control" min="1" step="1" value="1" required>
+                        </div>
+                    </div>
+                    <div class="mb-2">
+                        <label for="spareAdjustNote" class="form-label small fw-semibold mb-1">Motivo <small class="text-muted">(opcional)</small></label>
+                        <input id="spareAdjustNote" class="form-control" maxlength="255" placeholder="Ej. Ingreso bodega / conteo físico">
+                    </div>
+                    <p id="spareAdjustError" class="small text-danger mb-2" role="alert"></p>
+                    <button type="submit" id="btnSaveSpareAdjust" class="btn btn-success btn-sm w-100 mb-3">Aplicar cambio de stock</button>
+                    <h6 class="small fw-bold text-secondary mb-1">Últimos movimientos</h6>
+                    <div id="spareAdjustMovements" class="border rounded-3 p-2 bg-light-subtle" style="max-height: 12rem; overflow-y: auto;"></div>
+                </div>
+                <div class="modal-footer border-0 pt-0">
+                    <button type="button" class="btn btn-outline-secondary btn-sm w-100" data-bs-dismiss="modal">Cerrar</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
     <!-- Bootstrap 5.3 Bundle JS con Popper -->
     <script src="{% static 'mobileApp/vendor/bootstrap.bundle.min.js' %}?v={{ asset_version }}" defer></script>
 
@@ -561,6 +698,7 @@
     <script src="{% static 'mobileApp/sector-geometry.js' %}?v={{ asset_version }}" defer></script>
     <script src="{% static 'mobileApp/plan-sectors.js' %}?v={{ asset_version }}" defer></script>
     <script src="{% static 'mobileApp/piece-library.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/spare-parts.js' %}?v={{ asset_version }}" defer></script>
     <script src="{% static 'mobileApp/plan-versions.js' %}?v={{ asset_version }}" defer></script>
     <script src="{% static 'mobileApp/connection-signal.js' %}?v={{ asset_version }}" defer></script>
 </body>

@@ -86,7 +86,9 @@ with tempfile.TemporaryDirectory(prefix='planos-publication-') as temporary:
             # conflicting with the application's own earlier save.
             prior=RemoteReference.objects.get(pk=operation.entity).revision
             call(plan['markers_url'],{'page':1,'x':.5,'y':.5,'label':'Segundo motor'})
-            call(plan['save_project_url'],{});call(plan['save_project_url'],{})
+            call(plan['save_project_url'],{})
+            PendingOperation.objects.filter(entity=operation.entity,state='pending').update(attempts=1)
+            call(plan['save_project_url'],{})
             assert publication.synchronize(work)['count']==0
             queued=list(PendingOperation.objects.order_by('created_at'))
             assert begins[str(queued[1].pk)]['base_revision']==prior

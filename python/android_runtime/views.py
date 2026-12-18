@@ -482,6 +482,7 @@ def sync_project_repair_state(item, plan=None):
                     'title': row['title'],
                     'description': row.get('description', ''),
                     'performed_on': date.fromisoformat(row['performed_on']),
+                    'used_parts': row.get('used_parts') or [],
                 },
             )
         resolved_ids = item.get('resolved_defects') or []
@@ -538,11 +539,10 @@ def sync_project_repair_state(item, plan=None):
             if owner_username and plan.owner_username in ('', 'remote-owner-unknown') and owner_username != plan.owner_username:
                 plan.owner_username = owner_username
                 plan.save(update_fields=['owner_username'])
-            if 'auto_save' in item and bool(plan.auto_save) != bool(item.get('auto_save')):
-                plan.auto_save = bool(item.get('auto_save'))
+            if not plan.auto_save:
+                plan.auto_save = True
                 plan.save(update_fields=['auto_save'])
-                if plan.auto_save:
-                    plan.drafts.filter(draft_dirty=False).delete()
+            plan.drafts.filter(draft_dirty=False).delete()
             latest_map = {
                 row.maintenance_key: row.performed_on
                 for row in LatestMaintenance.objects.all()
@@ -715,7 +715,7 @@ def open_project(request,pdf_id):
                             plan.cloud_origin=item['id']
                         if hasattr(plan,'cloud_workbook_version') and item.get('workbook'):
                             plan.cloud_workbook_version=f"{item['workbook']}:{item['revision']}"
-                        plan.auto_save = bool(item['auto_save']) if 'auto_save' in item else bool(manifest.get('auto_save', False))
+                        plan.auto_save = True
                         plan.owner_username=item.get('owner_username') or manifest.get('owner_username') or 'remote-owner-unknown'
                         plan.save()
                         ref_meta = reference_metadata_for(
@@ -828,6 +828,7 @@ def delete_local_plan(request,plan_id,kind='pdf'):
 @require_GET
 @api_permissions()
 def project_version(request,kind,plan_id):
+    from mobileApp import live_plans
     from mobileApp.project_views import get_plan
     from mobileApp.models import SavedProject
     from .models import PendingOperation,RemoteReference
@@ -838,20 +839,21 @@ def project_version(request,kind,plan_id):
     current=saved.saved_at.isoformat() if saved else ''
     result={'stale':bool(request.GET.get('version') and current and request.GET['version']!=current),
             'remote':False,'latest_version':current,'auto_save':bool(plan.auto_save),
+            'live_revision':live_plans.revision_token(request.user, plan),
             'refresh_url':reverse('refresh_project',args=[kind,plan.pk]),'verified':True}
     has_pending=PendingOperation.objects.filter(entity=plan.cloud_key).exclude(state__in=['done','conflict']).exists()
     if kind=='pdf' and plan.cloud_origin:
         try:
             item=remote('/projects/'+plan.cloud_origin+'?meta=version',timeout=6)
             cache_project_grant(item, request.user, plan)
-            if 'auto_save' in item and bool(item['auto_save']) != bool(plan.auto_save):
+            if not plan.auto_save:
                 with transaction.atomic():
                     if not _has_unsynced_project_changes(plan):
-                        plan.auto_save = bool(item['auto_save'])
+                        plan.auto_save = True
                         plan.save(update_fields=['auto_save'])
-                        if plan.auto_save:
-                            plan.drafts.filter(draft_dirty=False).delete()
-                        result['auto_save'] = plan.auto_save
+                        plan.drafts.filter(draft_dirty=False).delete()
+                        result['auto_save'] = True
+                        result['live_revision'] = live_plans.revision_token(request.user, plan)
             if not has_pending:
                 previous=RemoteReference.objects.filter(pk=plan.cloud_key).first()
                 result['remote']=bool(previous and not _same_remote_state(previous, item, allow_legacy=True))
@@ -1014,10 +1016,7 @@ def _apply_remote_live_snapshot(plan, item, manifest, source_bytes, book_bytes, 
             plan.cloud_origin = item['id']
         if item.get('workbook') and item.get('revision'):
             plan.cloud_workbook_version = f"{item['workbook']}:{item['revision']}"
-        if 'auto_save' in item:
-            plan.auto_save = bool(item['auto_save'])
-        elif isinstance(manifest.get('auto_save'), bool):
-            plan.auto_save = manifest['auto_save']
+        plan.auto_save = True
         owner_username = item.get('owner_username') or manifest.get('owner_username') or ''
         if owner_username:
             plan.owner_username = owner_username
@@ -1157,16 +1156,15 @@ def _poll_remote_live_once(directory, plan_id, cloud_id, cloud_key):
                 if not reference:
                     return
                 cache_project_grant(info, user, locked)
-                if locked.auto_save != bool(info.get('auto_save')):
-                    locked.auto_save = bool(info.get('auto_save'))
+                if not locked.auto_save:
+                    locked.auto_save = True
                     locked.save(update_fields=['auto_save'])
-                    if locked.auto_save:
-                        locked.drafts.filter(draft_dirty=False).delete()
+                    locked.drafts.filter(draft_dirty=False).delete()
                     live_state, _ = LivePlanState.objects.get_or_create(**live_plans.target(locked))
                     LivePlanState.objects.filter(pk=live_state.pk).update(
                         revision=F('revision') + 1, archived_revision=F('revision') + 1, editor=user,
                     )
-                reference.metadata = {**reference.metadata, 'auto_save': locked.auto_save, 'live_revision': info.get('revision', '')}
+                reference.metadata = {**reference.metadata, 'auto_save': True, 'live_revision': info.get('revision', '')}
                 reference.save(update_fields=['metadata'])
         return
 
@@ -1257,7 +1255,8 @@ def _schedule_remote_live_poll(plan_id, cloud_id, cloud_key):
 @api_permissions()
 def toggle_auto_save(request, kind, plan_id):
     from mobileApp import live_plans
-    from mobileApp.authorization import can_toggle_auto_save
+    from mobileApp.access import is_administrator
+    from mobileApp.authorization import can_edit_plan_fully, owns_plan
     from mobileApp.pdf_views import error_response, json_body
     from mobileApp.project_views import get_plan
     from . import hooks
@@ -1266,14 +1265,16 @@ def toggle_auto_save(request, kind, plan_id):
 
     target_plan = get_plan(kind, plan_id)
     original = target_plan.draft_of if target_plan.draft_of_id else target_plan
-    if not can_toggle_auto_save(request.user, original):
+    if not (can_edit_plan_fully(request.user, original) and (is_administrator(request.user) or owns_plan(request.user, original))):
         return error_response('Solo un administrador o el dueño del plano puede cambiar el auto guardado.', status=403)
     try:
         enabled = json_body(request).get('auto_save')
         if type(enabled) is not bool:
-            raise ValidationError('Indique si desea activar o desactivar el auto guardado.')
+            raise ValidationError('Indique si desea mantener el auto guardado.')
     except ValidationError as exc:
         return error(exc)
+    if not enabled:
+        return error_response('El auto guardado es obligatorio en todos los planos y no puede desactivarse.', status=400)
     cloud_id = getattr(original, 'cloud_origin', '') or original.cloud_key
     is_remote = kind == 'pdf' and (
         bool(getattr(original, 'cloud_origin', '')) or RemoteReference.objects.filter(pk=original.cloud_key).exists()

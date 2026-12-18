@@ -4,9 +4,9 @@ from datetime import date
 from django.contrib import messages
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.paginator import Paginator
-from django.db import transaction
-from django.db.models import Q
-from django.http import HttpResponse
+from django.db import IntegrityError, transaction
+from django.db.models import Prefetch, Q
+from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.cache import never_cache
@@ -15,13 +15,16 @@ from django.views.decorators.http import require_GET, require_POST
 from .authorization import is_administrator, visible_plans
 from .company_brand import brand_context
 from .device_push import push_worker_wakeup, reset_push
-from .maintenance_alerts import touch_inboxes
+from .maintenance_alerts import account_name, touch_inboxes
+from .maintenance_assignments import repair_reviewers
 from .maintenance_reports import button_users, confirm_button_maintenance, published_button
 from .maintenance_storage import EvidenceDrive, EvidenceUnavailable, prepared_images
-from .models import (DefectRepair, LatestMaintenance, MaintenanceNotification, Motor, PdfMarker,
-                     PdfPlan, Plan, RepairEvidence, ResolvedDefect)
+from .models import (DefectRepair, LatestMaintenance, MaintenanceNotification, MaintenancePartUsage,
+                     Motor, PdfMarker, PdfPlan, Plan, RepairEvidence, ResolvedDefect)
 from .pwa import asset_version
 from .repair_evidence import release_evidence, stage_evidence
+from .spare_parts import (apply_maintenance_parts, confirm_maintenance_parts, parse_parts_payload,
+                          restore_maintenance_parts, usage_summary_rows, validate_parts_availability)
 from .tenant_runtime import workspace
 
 
@@ -44,11 +47,11 @@ def current_attempt(request, task, status):
         raise ValidationError('Esta solicitud cambió. Revisa la versión actual en tu buzón.')
 
 
-def update_notice(task, message):
+def update_notice(task, message, *, extra_recipients=()):
     notices = task.notices.filter(kind=MaintenanceNotification.Kind.REPAIR)
     notices.update(day=timezone.localdate(), message=message)
     reset_push(notices)
-    touch_inboxes({pk for pk in (task.assignee_id, task.assigned_by_id) if pk})
+    touch_inboxes({pk for pk in (task.assignee_id, task.assigned_by_id, *extra_recipients) if pk})
     transaction.on_commit(push_worker_wakeup.set)
 
 
@@ -81,12 +84,16 @@ def submit_repair(request, repair_id):
             maintenance_title = text_field(request.POST, 'maintenance_title', 120)
             maintenance_description = text_field(request.POST, 'maintenance_description', 2000)
             images.extend((True, photo) for photo in prepared_images(request.FILES.getlist('maintenance_images')))
+        used_parts = parse_parts_payload(request.POST.get('used_parts'))
+        validate_parts_availability(used_parts)
         staged = stage_evidence(images)
         with transaction.atomic():
             task = get_object_or_404(tasks.select_for_update())
             current_attempt(request, task, DefectRepair.Status.OPEN)
-            if not task.assigned_by_id:
-                raise ValidationError('La cuenta del administrador que asignó el arreglo ya no está disponible.')
+            button = published_button(task.maintenance_key)
+            reviewers = repair_reviewers(task, button=button)
+            if not reviewers:
+                raise ValidationError('No hay un administrador supervisor disponible para revisar este arreglo.')
             task.title, task.description = title, description
             if full:
                 task.maintenance_title, task.maintenance_description = maintenance_title, maintenance_description
@@ -95,28 +102,58 @@ def submit_repair(request, repair_id):
             task.performed_on = performed_on
             task.status = DefectRepair.Status.REVIEW
             task.save()
+            if used_parts:
+                apply_maintenance_parts(
+                    used_parts,
+                    actor=request.user,
+                    repair=task,
+                    maintenance_key=task.maintenance_key,
+                    note=f'Arreglo {task.piece}: {task.button_name}',
+                )
             attached = RepairEvidence.objects.filter(pk__in=staged, repair=None).update(repair=task)
             if attached != len(staged):
                 raise ValidationError('Las imágenes caducaron. Vuelve a enviar el reporte.')
-            task.notices.create(kind=MaintenanceNotification.Kind.INSPECT, recipient_id=task.assigned_by_id,
-                                day=today, plan_name=task.plan_name, button_name=task.button_name,
-                                message=f'{task.assignee_name} solicita validar el arreglo de {task.piece}.')
-            update_notice(task, f'Arreglo de {task.piece} enviado a revisión.')
+            task.notices.filter(kind=MaintenanceNotification.Kind.INSPECT).delete()
+            MaintenanceNotification.objects.bulk_create([
+                MaintenanceNotification(
+                    repair=task,
+                    kind=MaintenanceNotification.Kind.INSPECT,
+                    recipient_id=reviewer.pk,
+                    responsible_id=task.assignee_id,
+                    responsible_name=(task.assignee_name or '')[:301],
+                    maintenance_key=task.maintenance_key,
+                    day=today,
+                    plan_name=(task.plan_name or '')[:255],
+                    button_name=(task.button_name or 'Botón')[:255],
+                    message=f'{task.assignee_name} solicita validar el arreglo de {task.piece}.',
+                )
+                for reviewer in reviewers
+            ])
+            update_notice(
+                task,
+                f'Arreglo de {task.piece} enviado a revisión.',
+                extra_recipients={reviewer.pk for reviewer in reviewers},
+            )
     except ValidationError as exc:
         messages.error(request, ' '.join(exc.messages))
     except EvidenceUnavailable as exc:
         messages.error(request, str(exc))
+    except IntegrityError:
+        messages.error(request, 'No se pudo enviar el reporte del arreglo. Intenta nuevamente.')
+    else:
+        messages.success(request, 'Reporte de arreglo enviado a los supervisores.')
     finally:
         if staged:
             RepairEvidence.objects.filter(pk__in=staged, repair=None).update(cleanup_after=timezone.now())
     return redirect('notifications')
 
 
-def detach_defect(task, *, resolved):
+def detach_defect(task, *, resolved, user=None):
     # A working copy or another local version of the drawing may still be open.
-    for model in (Motor, PdfMarker):
+    for model, plan_model in ((Motor, Plan), (PdfMarker, PdfPlan)):
         buttons = model.objects.select_for_update().filter(maintenance_key=task.maintenance_key).order_by('pk')
-        for button in buttons.only('maintenance_defects'):
+        touched_plan_ids = set()
+        for button in buttons.only('maintenance_defects', 'plan_id'):
             rows = []
             for row in button.maintenance_defects:
                 if row.get('repair_id') != str(task.pk):
@@ -126,6 +163,12 @@ def detach_defect(task, *, resolved):
             if rows != button.maintenance_defects:
                 button.maintenance_defects = rows
                 button.save(update_fields=['maintenance_defects'])
+                touched_plan_ids.add(button.plan_id)
+        if touched_plan_ids:
+            from . import live_plans
+
+            for plan in plan_model.objects.filter(pk__in=touched_plan_ids, draft_of__isnull=True):
+                live_plans.changed(plan, user)
     if resolved:
         ResolvedDefect.objects.get_or_create(pk=task.pk)
 
@@ -144,40 +187,64 @@ def review_repair(request, repair_id):
         raise PermissionDenied
     try:
         with transaction.atomic():
-            tasks = DefectRepair.objects.filter(pk=repair_id, assigned_by=request.user)
-            key = get_object_or_404(tasks.only('maintenance_key')).maintenance_key
+            key = get_object_or_404(DefectRepair.objects.only('maintenance_key'), pk=repair_id).maintenance_key
             button = published_button(key, lock=True)
-            task = get_object_or_404(tasks.select_for_update())
+            task = get_object_or_404(DefectRepair.objects.select_for_update(), pk=repair_id)
+            reviewers = repair_reviewers(task, button=button)
+            if request.user not in reviewers:
+                raise Http404
             current_attempt(request, task, DefectRepair.Status.REVIEW)
             fixed = decision(request.POST, 'repair_decision')
             task.repair_feedback = '' if fixed else text_field(request.POST, 'repair_feedback', 2000, False)
+            # Physically consumed parts remain deducted even if repair/maintenance is rejected (1389d97).
+            confirm_maintenance_parts(repair=task)
+            confirmed_parts = usage_summary_rows(
+                task.part_usages.filter(status=MaintenancePartUsage.Status.APPLIED).order_by('pk')
+            )
+            reviewer_ids = {reviewer.pk for reviewer in reviewers}
             if task.maintenance_result == 'pending':
                 maintained = decision(request.POST, 'maintenance_decision')
                 task.maintenance_feedback = '' if maintained else text_field(request.POST, 'maintenance_feedback', 2000, False)
                 if maintained:
                     if not button:
                         raise ValidationError('El botón ya no está disponible para confirmar su mantención.')
-                    newer = (button.last_maintenance and button.last_maintenance > task.performed_on
-                             or LatestMaintenance.objects.filter(pk=key, performed_on__gt=task.performed_on).exists())
+                    performed_on = task.performed_on or timezone.localdate()
+                    newer = (button.last_maintenance and button.last_maintenance > performed_on
+                             or LatestMaintenance.objects.filter(pk=key, performed_on__gt=performed_on).exists())
                     if not newer:
-                        responsible, supervisors = button_users(button)
-                        affected = {u.pk for u in (*responsible, *supervisors)}
+                        responsible, supervisors = button_users(button, sync=True)
+                        affected = {u.pk for u in (*responsible, *supervisors)} | reviewer_ids
                         affected.update(pk for pk in (task.assignee_id, task.assigned_by_id) if pk)
-                        confirm_button_maintenance(button, task.performed_on, task.maintenance_title,
+                        confirm_button_maintenance(button, performed_on, task.maintenance_title,
                                                    task.maintenance_description, task.assignee_id, task.assignee_name,
-                                                   task.button_name, affected)
+                                                   task.button_name, affected, used_parts=confirmed_parts)
                         touch_inboxes(affected)
+                        if not button.plan.draft_of_id:
+                            from . import live_plans
+
+                            live_plans.changed(button.plan, request.user)
                 task.maintenance_result = 'accepted' if maintained else 'rejected'
             task.status = DefectRepair.Status.DONE if fixed else DefectRepair.Status.OPEN
             if fixed:
-                detach_defect(task, resolved=True)
+                detach_defect(task, resolved=True, user=request.user)
             task.save()
             release_evidence(task)
+            inspect_recipients = set(
+                task.notices.filter(kind=MaintenanceNotification.Kind.INSPECT).values_list('recipient_id', flat=True)
+            )
             task.notices.filter(kind=MaintenanceNotification.Kind.INSPECT).delete()
             outcome = 'confirmado' if fixed else 'rechazado'
-            update_notice(task, f'Arreglo de {task.piece} {outcome} por {task.assigner_name}.')
+            update_notice(
+                task,
+                f'Arreglo de {task.piece} {outcome} por {account_name(request.user)}.',
+                extra_recipients=inspect_recipients | reviewer_ids,
+            )
     except ValidationError as exc:
         messages.error(request, ' '.join(exc.messages))
+    except IntegrityError:
+        messages.error(request, 'No se pudo registrar la revisión del arreglo. Intenta nuevamente.')
+    else:
+        messages.success(request, 'Arreglo confirmado.' if fixed else 'Arreglo rechazado.')
     return redirect('notifications')
 
 
@@ -192,13 +259,17 @@ def decline_repair(request, repair_id):
     key = get_object_or_404(tasks.only('maintenance_key')).maintenance_key
     published_button(key, lock=True)
     task = get_object_or_404(tasks.select_for_update())
-    detach_defect(task, resolved=False)
+    inspect_recipients = set(
+        task.notices.filter(kind=MaintenanceNotification.Kind.INSPECT).values_list('recipient_id', flat=True)
+    )
+    restore_maintenance_parts(repair=task, actor=request.user, note=f'Arreglo declinado: {task.piece}')
+    detach_defect(task, resolved=False, user=request.user)
     release_evidence(task)
     if task.assigned_by_id:
         MaintenanceNotification.objects.create(kind=MaintenanceNotification.Kind.GENERAL, recipient_id=task.assigned_by_id,
             day=timezone.localdate(), sender_name=task.assignee_name, title='Solicitud de arreglo eliminada',
             message=f'{task.assignee_name} declinó el arreglo de {task.piece} en {task.button_name} del plano {task.plan_name}.')
-    touch_inboxes({pk for pk in (task.assignee_id, task.assigned_by_id) if pk})
+    touch_inboxes({pk for pk in (task.assignee_id, task.assigned_by_id, *inspect_recipients) if pk})
     task.delete()
     transaction.on_commit(push_worker_wakeup.set)
     return redirect('notifications')
@@ -208,15 +279,24 @@ def decline_repair(request, repair_id):
 @never_cache
 def repair_image(request, photo_id):
     user_allowed(request.user)
-    allowed = Q(repair__assignee=request.user)
-    if is_administrator(request.user):
-        allowed |= Q(repair__assigned_by=request.user)
-    photo = get_object_or_404(RepairEvidence.objects.filter(allowed), pk=photo_id, repair__status=DefectRepair.Status.REVIEW)
+    photo = get_object_or_404(
+        RepairEvidence.objects.select_related('repair'),
+        pk=photo_id,
+        repair__status=DefectRepair.Status.REVIEW,
+    )
+    task = photo.repair
+    if task.assignee_id != request.user.pk:
+        if not is_administrator(request.user):
+            raise Http404
+        if request.user not in repair_reviewers(task, button=published_button(task.maintenance_key)):
+            raise Http404
     try:
         content = EvidenceDrive().download(photo.drive_id)
     except EvidenceUnavailable:
         return HttpResponse('No se pudo cargar la imagen. Intenta nuevamente.', status=503)
-    return HttpResponse(content, content_type='image/jpeg')
+    response = HttpResponse(content, content_type='image/jpeg')
+    response['X-Content-Type-Options'] = 'nosniff'
+    return response
 
 
 @require_GET
@@ -224,7 +304,11 @@ def repair_image(request, photo_id):
 def repair_history(request):
     user_allowed(request.user)
     admin = is_administrator(request.user)
-    tasks = DefectRepair.objects.filter(status=DefectRepair.Status.DONE)
+    tasks = DefectRepair.objects.filter(status=DefectRepair.Status.DONE).prefetch_related(
+        Prefetch('part_usages',
+                 queryset=MaintenancePartUsage.objects.filter(status=MaintenancePartUsage.Status.APPLIED),
+                 to_attr='applied_parts'),
+    )
     if not admin:
         accessible = Q(assignee=request.user)
         for model in (Plan, PdfPlan):

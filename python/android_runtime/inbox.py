@@ -45,12 +45,18 @@ def prepare_item(item, user_pk=None):
             item[field] = date.fromisoformat(value)
     if item.get('latest') and isinstance(item['latest'].get('performed_on'), str) and item['latest']['performed_on']:
         item['latest']['performed_on'] = date.fromisoformat(item['latest']['performed_on'])
+    if item.get('latest'):
+        item['latest'].setdefault('used_parts', [])
+    item.setdefault('button_category_id', '')
+    item.setdefault('button_category_name', '')
     if item.get('repair'):
         repair = item['repair']
         if isinstance(repair.get('performed_on'), str) and repair['performed_on']:
             repair['performed_on'] = date.fromisoformat(repair['performed_on'])
         repair.setdefault('pk', repair['id'])
         repair['assigned_by_id'] = user_pk if repair.get('assigned_by_me') else None
+        repair.setdefault('active_parts', [])
+        item['can_review_repair'] = bool(repair.get('can_review_me') or repair.get('assigned_by_me'))
     try:
         item['get_kind_display'] = MaintenanceNotification.Kind(item['kind']).label
     except ValueError:
@@ -242,6 +248,8 @@ def remove_local_repair(repair_id, directory=None):
 
 
 def _build_inbox_context(request, raw_data, *, page_number=None, review_page_number=None):
+    from mobileApp.tenant_runtime import offline_user_id
+
     data = filter_snapshot(raw_data)
     queued = {row.entity for row in PendingOperation.objects.filter(kind='maintenance', state__in=['pending', 'uploading'])}
     queued_repairs = {row.entity for row in PendingOperation.objects.filter(kind='repair', state__in=['pending', 'uploading'])}
@@ -255,11 +263,13 @@ def _build_inbox_context(request, raw_data, *, page_number=None, review_page_num
     for report in data.get('reviews', []):
         if isinstance(report.get('created_at'), str) and report['created_at']:
             report['created_at'] = datetime.fromisoformat(report['created_at'])
+        report.setdefault('active_parts', [])
     return {
         'page': Paginator(data.get('items', []), 25).get_page(page_number),
         'review_page': Paginator(data.get('reviews', []), 25).get_page(review_page_number),
         'can_reply': request.user.is_staff,
         'inbox_revision': data.get('revision', ''),
+        'inbox_user_id': offline_user_id(request),
         'inbox_cached': bool(raw_data),
         'asset_version': asset_version(),
         **brand_context(),
@@ -290,7 +300,8 @@ def notifications(request):
     if not request.user.is_authenticated:
         return redirect('index')
     data = read_local_inbox()
-    return html_response(render(request, 'mobileApp/maintenance_inbox.html', _build_inbox_context(
+    template = 'mobileApp/maintenance_inbox_content.html' if request.GET.get('partial') == '1' else 'mobileApp/maintenance_inbox.html'
+    return html_response(render(request, template, _build_inbox_context(
         request, data, page_number=request.GET.get('page'), review_page_number=request.GET.get('revision'),
     )))
 
@@ -374,6 +385,7 @@ def compose(request):
 @require_POST
 def submit(request, notification_id):
     from mobileApp.maintenance_assignments import can_report
+    from mobileApp.spare_parts import parse_parts_payload
 
     if not can_report(request.user):
         return JsonResponse({'error': 'No puedes enviar esta mantención.'}, status=403)
@@ -382,6 +394,7 @@ def submit(request, notification_id):
     try:
         if not 1 <= len(title) <= 120 or len(description) > 2000:
             raise ValidationError('Ingresa un título de hasta 120 caracteres y una descripción de hasta 2.000.')
+        used_parts = parse_parts_payload(request.POST.get('used_parts'))
         photos = prepared_images(request.FILES.getlist('images'))
         identity = engine.online_session()['user']
         entity = 'notice:' + str(notification_id)
@@ -394,6 +407,7 @@ def submit(request, notification_id):
                     paths.append(default_storage.save(f'reports/{uuid4().hex}.jpg', ContentFile(photo)))
                 PendingOperation.objects.create(entity=entity, kind='maintenance', payload={
                     'notice_id': notification_id, 'title': title, 'description': description, 'images': paths,
+                    'used_parts': [{'spare_part_id': pid, 'quantity': qty} for pid, qty in used_parts],
                     'company_id': identity['company_id'], 'principal_id': identity['principal_id'],
                 })
             except Exception:
@@ -472,12 +486,16 @@ def evidence(request, report_id, image_number):
 
 
 def send_report(operation, work, client):
+    from .spare_parts import invalidate_cache
+
     payload = operation.payload
     receipt = client.request('/inbox/submit/' + str(payload['notice_id']), {
         'operation_id': str(operation.pk), 'title': payload['title'], 'description': payload['description'],
         'photo_count': len(payload['images']),
+        'used_parts': payload.get('used_parts') or [],
     })
     if receipt.get('committed'):
+        invalidate_cache(work.get('directory') or work['media'].parent)
         return
     root = work['media'].resolve()
     for index, reference in enumerate(payload['images'], start=1):
@@ -486,6 +504,7 @@ def send_report(operation, work, client):
             raise cloud.CloudError('No está disponible una foto del informe local.', 409)
         client.request(f'/inbox/upload/{operation.pk}/{index}', method='PUT', body_file=path, content_type='image/jpeg')
     client.request('/inbox/confirm/' + str(operation.pk), {})
+    invalidate_cache(work.get('directory') or work['media'].parent)
 
 
 def detach_local_repair(repair_id, *, resolved):
@@ -514,6 +533,7 @@ def detach_local_repair(repair_id, *, resolved):
 @require_POST
 def submit_repair(request, repair_id):
     from mobileApp.repair_views import text_field
+    from mobileApp.spare_parts import parse_parts_payload
     from .publication import schedule, synchronize
 
     if not request.user.is_authenticated or not request.user.is_active:
@@ -543,6 +563,7 @@ def submit_repair(request, repair_id):
             maintenance_title = text_field(request.POST, 'maintenance_title', 120)
             maintenance_description = text_field(request.POST, 'maintenance_description', 2000)
             raw_photos.extend((True, photo) for photo in prepared_images(request.FILES.getlist('maintenance_images')))
+        used_parts = parse_parts_payload(request.POST.get('used_parts'))
         identity = engine.online_session()['user']
         entity = 'repair:' + str(repair_id)
         with transaction.atomic():
@@ -559,6 +580,7 @@ def submit_repair(request, repair_id):
                     'full_maintenance': full,
                     'maintenance_title': maintenance_title, 'maintenance_description': maintenance_description,
                     'photos': saved_photos,
+                    'used_parts': [{'spare_part_id': pid, 'quantity': qty} for pid, qty in used_parts],
                     'company_id': identity['company_id'], 'principal_id': identity['principal_id'],
                 })
             except Exception:
@@ -588,6 +610,8 @@ def submit_repair(request, repair_id):
 
 
 def send_repair_report(operation, work, client):
+    from .spare_parts import invalidate_cache
+
     payload = operation.payload
     receipt = client.request('/inbox/repairs/submit/' + str(payload['repair_id']), {
         'operation_id': str(operation.pk),
@@ -599,8 +623,10 @@ def send_repair_report(operation, work, client):
         'maintenance_title': payload.get('maintenance_title', ''),
         'maintenance_description': payload.get('maintenance_description', ''),
         'photos': [{'maintenance': bool(p['maintenance'])} for p in payload['photos']],
+        'used_parts': payload.get('used_parts') or [],
     })
     if receipt.get('committed'):
+        invalidate_cache(work.get('directory') or work['media'].parent)
         return
     root = work['media'].resolve()
     for index, photo in enumerate(payload['photos'], start=1):
@@ -609,6 +635,7 @@ def send_repair_report(operation, work, client):
             raise cloud.CloudError('No está disponible una foto del arreglo local.', 409)
         client.request(f'/inbox/repairs/upload/{operation.pk}/{index}', method='PUT', body_file=path, content_type='image/jpeg')
     client.request('/inbox/repairs/confirm/' + str(operation.pk), {})
+    invalidate_cache(work.get('directory') or work['media'].parent)
 
 
 @require_POST
@@ -697,6 +724,7 @@ def repair_history(request):
         entry = dict(item)
         if entry.get('performed_on'):
             entry['performed_on'] = date.fromisoformat(entry['performed_on'])
+        entry['applied_parts'] = entry.get('used_parts') or []
         items.append(entry)
     return html_response(render(request, 'mobileApp/repair_history.html', {
         'page': Paginator(items, 30).get_page(request.GET.get('page')),

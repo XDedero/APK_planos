@@ -296,7 +296,7 @@ def cloud_projects(request):
              'delete_url': reverse('delete_cloud_project', args=[project['id']])}
             for project in list_cloud_projects() if can_open_cloud(request.user, project)
         ]})
-    except CloudUnavailable as exc:
+    except (CloudUnavailable, OSError) as exc:
         return error_response(exc, status=503)
 
 
@@ -340,7 +340,7 @@ def open_cloud_project(request, pdf_id):
         response = JsonResponse({'plan': pdf_data(plan), 'warning': warning})
         response['Server-Timing'] = f'cloud-open;dur={(perf_counter() - started) * 1000:.1f}'
         return response
-    except CloudUnavailable as exc:
+    except (CloudUnavailable, OSError) as exc:
         return error_response(exc, status=503)
     except ValidationError as exc:
         return error_response(exc)
@@ -383,7 +383,7 @@ def delete_cloud_project(request, pdf_id):
         except CloudUnavailable:
             drive_command('--restore-project', '--drive-id', pdf_id, '--excel-id', excel_id)
             raise
-    except CloudUnavailable as exc:
+    except (CloudUnavailable, OSError) as exc:
         return error_response(exc, status=503)
     with transaction.atomic():
         copies = list(PdfPlan.objects.filter(cloud_origin=pdf_id, draft_of__isnull=True))
@@ -539,6 +539,14 @@ def sync_new_project(request):
                 plan = create_offline_pdf(upload, request.user, request.POST.get('draft', '{}'), request.FILES)
             else:
                 kind, plan = import_project(upload, request.user)
+            if not plan.auto_save:
+                plan.auto_save = True
+                plan.save(update_fields=['auto_save'])
+            from .models import LivePlanState
+            LivePlanState.objects.get_or_create(
+                **({'pdf_plan': plan} if kind == 'pdf' else {'cad_plan': plan}),
+                defaults={'revision': 1, 'archived_revision': 1},
+            )
             persist_project(kind, plan, request.user)
             if kind == 'pdf':
                 from .maintenance_reports import refresh_button_inboxes
@@ -592,7 +600,20 @@ def upload_project(request):
     if upload is None:
         return error_response('Seleccione un archivo de proyecto .planproj.')
     try:
-        kind, plan = import_project(upload, request.user)
+        from .cloud_projects import CloudUnavailable
+        from .models import LivePlanState
+        with transaction.atomic():
+            kind, plan = import_project(upload, request.user)
+            if not plan.auto_save:
+                plan.auto_save = True
+                plan.save(update_fields=['auto_save'])
+            LivePlanState.objects.get_or_create(
+                **({'pdf_plan': plan} if kind == 'pdf' else {'cad_plan': plan}),
+                defaults={'revision': 1, 'archived_revision': 1},
+            )
+            persist_project(kind, plan, request.user, live=True)
+    except (CloudUnavailable, OSError):
+        return error_response('No se pudo almacenar el proyecto en este momento. Intente nuevamente.', status=503)
     except ValidationError as exc:
         return error_response(exc)
     from .views import plan_data
@@ -653,6 +674,8 @@ def assign_plan_listing(request, kind, plan_id):
         return error_response(exc, status=403)
     except ValidationError as exc:
         return error_response(exc, status=409 if isinstance(exc, WorkbookConflict) else 400)
+    except OSError:
+        return unavailable_workbook()
     return JsonResponse(workspace_data(plan, request.user))
 
 
@@ -734,7 +757,10 @@ def workbook_csv(request, workbook_id):
 @require_GET
 @api_permissions()
 def project_version(request, kind, plan_id):
+    from django.db.models import F
     from .cloud_projects import CloudUnavailable, cloud_project_reference, drive_pair_matches
+    from .live_plans import revision_token, target as live_target
+    from .models import LivePlanState
     plan = get_plan(kind, plan_id)
     if plan.draft_of_id:
         plan = plan.draft_of
@@ -743,12 +769,16 @@ def project_version(request, kind, plan_id):
     current = saved['saved_at'].isoformat() if saved and saved['saved_at'] else ''
     known = request.GET.get('version', current)
     stale = bool(known and current and known != current)
+    pending_upload = (
+        bool(saved and saved['cloud_status'] in ('pending', 'uploaded', 'partial'))
+        or LivePlanState.objects.filter(**live_target(plan), revision__gt=F('archived_revision')).exists()
+    )
     result = {'stale': stale, 'remote': False, 'latest_version': current,
+              'live_revision': revision_token(request.user, plan),
               'auto_save': bool(plan.auto_save),
               'refresh_url': reverse('refresh_project', args=[kind, plan.pk]), 'verified': True}
     if plan.auto_save and hasattr(plan, 'live_state'):
         return JsonResponse(result)
-    pending_upload = bool(saved and saved['cloud_status'] in ('pending', 'uploaded'))
     if kind == 'pdf' and plan.cloud_origin and plan.cloud_workbook_version and not pending_upload:
         try:
             remote = cloud_project_reference(plan.cloud_origin)
@@ -766,23 +796,34 @@ def project_version(request, kind, plan_id):
 @api_permissions()
 def refresh_project(request, kind, plan_id):
     from .cloud_projects import CloudUnavailable, cloud_project_reference, drive_pair_matches, open_cloud_project as restore
+    from .models import LivePlanState
     from .views import plan_data
     plan = get_plan(kind, plan_id)
     if plan.draft_of_id:
         plan = plan.draft_of
     try:
         warning = ''
+        restored = False
         if kind == 'pdf' and plan.cloud_origin:
             saved = SavedProject.objects.filter(pdf_plan_id=plan.pk).values('cloud_status').first()
-            if saved and saved['cloud_status'] in ('pending', 'uploaded'):
+            if saved and saved['cloud_status'] in ('pending', 'uploaded', 'partial'):
                 return JsonResponse({'plan': pdf_data(plan), 'warning': ''})
             if plan.cloud_workbook_version:
                 remote = cloud_project_reference(plan.cloud_origin)
                 if remote and remote.get('excelId') and drive_pair_matches(plan, remote):
                     return JsonResponse({'plan': pdf_data(plan), 'warning': ''})
             plan, warning = restore(plan.cloud_origin, request.user, replace_plan=plan)
+            restored = True
+        if not plan.auto_save:
+            plan.auto_save = True
+            plan.save(update_fields=['auto_save'])
+        target = {'pdf_plan': plan} if kind == 'pdf' else {'cad_plan': plan}
+        state, _ = LivePlanState.objects.get_or_create(**target, defaults={'revision': 1, 'archived_revision': 1})
+        if restored:
+            next_rev = state.revision + 1
+            LivePlanState.objects.filter(pk=state.pk).update(revision=next_rev, archived_revision=next_rev, editor=request.user)
         return JsonResponse({'plan': pdf_data(plan) if kind == 'pdf' else plan_data(plan, detail=True), 'warning': warning})
-    except CloudUnavailable as exc:
+    except (CloudUnavailable, OSError) as exc:
         return error_response(exc, 503)
-    except (ValidationError, OSError) as exc:
+    except ValidationError as exc:
         return error_response(exc)

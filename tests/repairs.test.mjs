@@ -182,8 +182,8 @@ function createHarness() {
         }
         return state.repairs.filter(r => r.id === args[0] && r.assignee_id === args[1]);
       }
-      if (s.includes('WHERE id=$1::uuid AND assigned_by_id=$2 FOR UPDATE')) {
-        return state.repairs.filter(r => r.id === args[0] && r.assigned_by_id === args[1]).map(r => ({...r, performed_day: r.performed_on}));
+      if (s.includes('WHERE id=$1::uuid FOR UPDATE') && !s.includes("status='done'")) {
+        return state.repairs.filter(r => r.id === args[0]).map(r => ({...r, performed_day: r.performed_on}));
       }
       if (s.includes("WHERE id=$1::uuid AND status='done' FOR UPDATE")) {
         return state.repairs.filter(r => r.id === args[0] && r.status === 'done');
@@ -226,7 +226,7 @@ function createHarness() {
       if (s.includes('JOIN')) {
         const e = state.evidences.find(row => row.id === args[0]);
         const r = e && state.repairs.find(rep => rep.id === e.repair_id && rep.status === 'review');
-        return e && r ? [{drive_id: e.drive_id, assignee_id: r.assignee_id, assigned_by_id: r.assigned_by_id}] : [];
+        return e && r ? [{drive_id: e.drive_id, assignee_id: r.assignee_id, assigned_by_id: r.assigned_by_id, maintenance_key: r.maintenance_key}] : [];
       }
     }
     if (s.includes('mobileApp_maintenancenotification"')) {
@@ -288,6 +288,11 @@ function createHarness() {
           state.notifications = state.notifications.filter(n => !(n.maintenance_key === args[0] && ['alert', 'reminder', 'retry'].includes(n.kind)));
         }
         return [];
+      }
+      if (s.startsWith('SELECT recipient_id FROM') && s.includes("kind='inspect'")) {
+        return state.notifications
+          .filter(n => n.repair_id === args[0] && n.kind === 'inspect')
+          .map(n => ({recipient_id: n.recipient_id}));
       }
       if (s.startsWith('SELECT n.*, n.id AS pk')) {
         return state.notifications

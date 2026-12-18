@@ -84,10 +84,10 @@ def install():
     piece_service.queue_catalog_sync=lambda: None
     original_eligible_users = maintenance_assignments.eligible_users
 
-    def eligible_users(user=None):
-        if user is not None and user.is_authenticated:
+    def eligible_users(user=None, *, sync=False):
+        if sync or (user is not None and user.is_authenticated):
             refresh_directory()
-        return original_eligible_users(user)
+        return original_eligible_users(user, sync=sync)
 
     maintenance_assignments.eligible_users = eligible_users
     from mobileApp.models import SavedProject

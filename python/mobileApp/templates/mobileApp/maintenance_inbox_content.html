@@ -10,7 +10,8 @@
             <div class="row row-cols-2 row-cols-sm-3 g-2 mb-3">
               {% for image in report.drive_images %}
                 <div class="col">
-                  <a href="{% url 'maintenance_image' report.pk forloop.counter %}" target="_blank" rel="noopener" class="d-block">
+                  <a href="{% url 'maintenance_image' report.pk forloop.counter %}" class="d-block"
+                     data-evidence-preview data-evidence-title="Foto {{ forloop.counter }} · {{ report.button_name }}">
                     <img class="img-thumbnail w-100" style="height: 9rem; object-fit: contain" loading="lazy"
                          src="{% url 'maintenance_image' report.pk forloop.counter %}" alt="Ver imagen {{ forloop.counter }} de la mantención">
                   </a>
@@ -51,7 +52,7 @@
       </div>
     </div>
     {% include 'mobileApp/maintenance_notice_text.html' %}
-    {% if not item.button_deleted and not item.repair_id and item.kind != 'defect' and item.kind != 'general' and item.kind != 'confirmed' and item.kind != 'reply' and item.kind != 'update' %}
+    {% if not item.button_deleted and not item.repair_id and item.kind != 'defect' and item.kind != 'general' and item.kind != 'confirmed' and item.kind != 'reply' and item.kind != 'update' and item.kind != 'low_stock' %}
       {% if item.responsible_id == request.user.pk %}
         {% if item.awaiting_review %}
           <p class="small mb-0 text-secondary">Reporte en espera de revisión.</p>
@@ -68,6 +69,7 @@
               <input type="file" id="images-{{ item.pk }}" class="form-control" name="images" multiple
                      accept="image/jpeg,image/png,image/webp" aria-describedby="image-help-{{ item.pk }}">
               <p id="image-help-{{ item.pk }}" class="form-text mt-1">Hasta 3 imágenes JPG, PNG o WebP de 5 MB cada una.</p>
+              {% include 'mobileApp/spare_part_picker_field.html' with category_id=item.button_category_id category_name=item.button_category_name %}
               <button type="submit" class="btn btn-primary btn-sm">Enviar a revisión</button>
             </form>
           </details>

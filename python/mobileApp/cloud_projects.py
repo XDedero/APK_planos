@@ -18,7 +18,7 @@ from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, transaction
 
-from .models import PdfPlan, SavedProject
+from .models import LivePlanState, PdfPlan, SavedProject
 from .project_service import MAX_PROJECT_BYTES, export_project, finite, import_shared_project, validate_pdf_source
 
 
@@ -410,6 +410,8 @@ def open_cloud_project(pdf_id, user, replace_plan=None):
         _replace_cached_plan(replace_plan, previous)
     if previous:
         fields = {}
+        if not previous.auto_save:
+            fields['auto_save'] = True
         if not previous.cloud_workbook_version:
             fields.update(cloud_origin=pdf_id, cloud_workbook_version=version)
         if (pair or checksums) and previous.cloud_base_state:
@@ -423,6 +425,7 @@ def open_cloud_project(pdf_id, user, replace_plan=None):
             PdfPlan.objects.filter(pk=previous.pk).update(**fields)
             for key, value in fields.items():
                 setattr(previous, key, value)
+        LivePlanState.objects.get_or_create(pdf_plan=previous, defaults={'revision': 1, 'archived_revision': 1})
         return previous, warning
 
     name = (metadata or {}).get('name') or project_title(project['name'])
@@ -465,7 +468,7 @@ def open_cloud_project(pdf_id, user, replace_plan=None):
     if not isinstance(owner, str) or len(owner) > 150:
         raise ValidationError('El creador del plano publicado no es válido.')
     plan = PdfPlan(name=name[:255], size=len(source), pages=pages, imported_by=user, owner_username=owner, cloud_snapshot=identity,
-                   cloud_origin=pdf_id, cloud_workbook_version=version)
+                   cloud_origin=pdf_id, cloud_workbook_version=version, auto_save=True)
     if hasattr(plan, 'source_content'):
         plan.source_content = source
     try:
@@ -481,6 +484,7 @@ def open_cloud_project(pdf_id, user, replace_plan=None):
             if checksums:
                 plan.cloud_base_state['drive_checksums'] = checksums
             plan.save(update_fields=['cloud_base_state'])
+            LivePlanState.objects.get_or_create(pdf_plan=plan, defaults={'revision': 1, 'archived_revision': 1})
             if replace_plan and replace_plan.pk != plan.pk:
                 _replace_cached_plan(replace_plan, plan, content=bundle)
     except Exception as exc:

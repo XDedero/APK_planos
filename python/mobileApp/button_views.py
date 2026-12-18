@@ -37,7 +37,7 @@ def button_details(request, kind, button_id):
     name_field = 'label' if kind == 'pdf' else 'name'
     if request.method == 'POST':
         with transaction.atomic():
-            button = get_object_or_404(model.objects.select_for_update().select_related('plan', 'category'), pk=button_id)
+            button = get_object_or_404(model.objects.select_for_update(of=('self',)).select_related('plan', 'category'), pk=button_id)
             can_edit = can_edit_button(request.user, button)
             if not can_edit:
                 return error_response('No tienes permiso para editar este botón.', status=403)
@@ -94,7 +94,9 @@ def button_details(request, kind, button_id):
         with TemplateReader() as reader:
             rows = effective_descriptions(button, reader)
     latest = LatestMaintenance.objects.filter(pk=button.maintenance_key).values(
-        'title', 'description', 'performed_on').first() if button.maintenance_key else None
+        'title', 'description', 'performed_on', 'used_parts').first() if button.maintenance_key else None
+    if latest and not latest.get('used_parts'):
+        latest.pop('used_parts', None)
     if latest:
         schedule = {name: getattr(button, name) for name in (
             'last_maintenance', 'next_maintenance', 'maintenance_interval', 'maintenance_unit')}

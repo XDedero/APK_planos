@@ -37,7 +37,16 @@
         return button;
     }
 
+    function isSlow() {
+        const effectiveType = navigator.connection?.effectiveType || '';
+        const rtt = Number(navigator.connection?.rtt || 0);
+        return currentLevel === 1 || currentLevel === 2
+            || ['slow-2g', '2g', '3g'].includes(effectiveType)
+            || (rtt >= 450);
+    }
+
     function applyLevel(level, latencyMs = lastLatencyMs) {
+        const previous = currentLevel;
         currentLevel = Math.max(0, Math.min(3, Number(level) || 0));
         lastLatencyMs = latencyMs;
         const suffix = latencyMs !== null && currentLevel > 0 ? ` (${latencyMs} ms)` : '';
@@ -46,6 +55,11 @@
             button.dataset.level = String(currentLevel);
             button.setAttribute('aria-label', text);
             button.title = text;
+        }
+        if (currentLevel !== previous) {
+            window.dispatchEvent(new CustomEvent('app-signal-changed', {
+                detail: { level: currentLevel, previous, slow: isSlow() },
+            }));
         }
     }
 
@@ -187,6 +201,8 @@
     window.appSignalMeter = {
         get level() { return currentLevel; },
         get latencyMs() { return lastLatencyMs; },
+        isSlow,
+        isOffline: () => currentLevel === 0 || !navigator.onLine,
         probe,
         applyLevel,
     };

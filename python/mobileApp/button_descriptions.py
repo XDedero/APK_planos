@@ -101,7 +101,7 @@ class TemplateReader:
                     if len(_TEMPLATE_VALUES_CACHE) > _MAX_TEMPLATE_CACHE:
                         _TEMPLATE_VALUES_CACHE.popitem(last=False)
                 self.values[key] = dict(extracted)
-            except (ValidationError, OSError):
+            except (WorkbookDocument.DoesNotExist, ValidationError, OSError):
                 self.values[key] = {}
         return self.values[key]
 

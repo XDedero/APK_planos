@@ -741,46 +741,26 @@ def run():
                     page.evaluate('() => window.appSignalMeter.probe()')
                     page.wait_for_function('window.appSignalMeter.level === 3')
 
-                    # 7b. Import PDF -> manual mode: add button pre-stages & NO #autoSaveUploadBar
+                    # 7b. Import PDF -> mandatory auto_save active (no #btnPdfSavePlan or #pdfAutoSaveToggle), wait for initial sync
                     page.locator('#btnGoToPdfSection').click()
                     page.locator('#pdfFileInput').set_input_files(pdf_file)
                     page.wait_for_function("projectWorkspace.active?.kind === 'pdf' && !projectWorkspace.active.isBusy()", timeout=20000)
+                    assert page.locator('#btnPdfSavePlan').count() == 0
+                    assert page.locator('#pdfAutoSaveToggle').count() == 0
+                    page.wait_for_function('projectWorkspace.active.plan.auto_save === true && !projectWorkspace.active.plan.is_draft', timeout=15000)
+                    page.wait_for_function("() => !['pending', 'error'].includes(projectWorkspace.active.plan.cloud_status)", timeout=15000)
 
+                    # 7c. Adding button pre-stages & shows #autoSaveUploadBar BELOW button
+                    stage_requests.clear()
+                    marker_requests.clear()
                     page.locator('#btnPdfAddMarker').click()
                     page.locator('#newButtonCategory').select_option(label='Equipos Test')
                     page.locator('#newButtonOrigin').select_option('upload')
-                    stage_requests.clear()
                     page.locator('#newButtonFile').set_input_files(xlsx_file)
                     deadline = time.time() + 10
                     while not stage_requests and time.time() < deadline:
                         time.sleep(0.05)
                     assert len(stage_requests) >= 1, 'Expected pre-stage request on file selection'
-
-                    marker_requests.clear()
-                    page.locator('#btnConfirmNewButton').click()
-                    page.wait_for_function('projectWorkspace.active.viewer.placing')
-                    box = page.locator('#pdfViewport .pdf-plan-page').bounding_box()
-                    page.mouse.click(box['x'] + box['width'] * 0.25, box['y'] + box['height'] * 0.30)
-                    page.wait_for_function("() => !projectWorkspace.active.isBusy() && projectWorkspace.active.plan.markers.length === 1", timeout=15000)
-                    expect(page.locator('#autoSaveUploadBar')).to_be_hidden()
-                    assert len(marker_requests) == 1
-                    assert not marker_requests[0].get('multipart'), 'Pre-staged marker creation should not upload file again'
-
-                    # 7c. Enable auto_save -> wait for initial sync -> adding button shows #autoSaveUploadBar BELOW button
-                    page.locator('#pdfAutoSaveToggle').check()
-                    page.wait_for_function('projectWorkspace.active.plan.auto_save === true && !projectWorkspace.active.plan.is_draft', timeout=15000)
-                    page.wait_for_function("() => !['pending', 'error'].includes(projectWorkspace.active.plan.cloud_status)", timeout=15000)
-
-                    stage_requests.clear()
-                    marker_requests.clear()
-                    page.locator('#btnPdfAddMarker').click()
-                    page.locator('#newButtonCategory').select_option(label='Equipos Test')
-                    page.locator('#newButtonOrigin').select_option('upload')
-                    page.locator('#newButtonFile').set_input_files(xlsx_file)
-                    deadline = time.time() + 10
-                    while not stage_requests and time.time() < deadline:
-                        time.sleep(0.05)
-                    assert len(stage_requests) >= 1
                     page.locator('#btnConfirmNewButton').click()
                     page.wait_for_function('projectWorkspace.active.viewer.placing')
                     page.locator('#pdfViewport').scroll_into_view_if_needed()
@@ -788,8 +768,10 @@ def run():
                     page.mouse.click(box['x'] + box['width'] * 0.55, box['y'] + box['height'] * 0.35)
                     bar = page.locator('#autoSaveUploadBar')
                     expect(bar).to_be_visible(timeout=5000)
-                    page.wait_for_function('projectWorkspace.active.plan.markers.length === 2', timeout=15000)
-                    live_marker_id = page.evaluate('projectWorkspace.active.plan.markers[1].id')
+                    page.wait_for_function('projectWorkspace.active.plan.markers.length === 1', timeout=15000)
+                    assert len(marker_requests) == 1
+                    assert not marker_requests[0].get('multipart'), 'Pre-staged marker creation should not upload file again'
+                    live_marker_id = page.evaluate('projectWorkspace.active.plan.markers[0].id')
                     marker_loc = page.locator(f'#pdfViewport .pdf-plan-marker[data-pdf-marker-id="{live_marker_id}"]')
                     expect(marker_loc).to_be_visible()
                     page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')

@@ -263,7 +263,7 @@ with tempfile.TemporaryDirectory(prefix='planos-live-autosave-', ignore_cleanup_
         android_views._poll_remote_live_once(directory, plan.pk, plan.cloud_origin, plan.cloud_key)
         remote.assert_called_once()
     plan.refresh_from_db()
-    assert not plan.auto_save
+    assert plan.auto_save is True
     assert RemoteReference.objects.get(pk=plan.cloud_key).metadata['live_revision'] == remote_mode['revision']
 
     def logout_during_remote_poll(*args, **kwargs):
@@ -275,21 +275,18 @@ with tempfile.TemporaryDirectory(prefix='planos-live-autosave-', ignore_cleanup_
     assert not PdfPlan.objects.exists()
     engine.activate(owner_session)
     plan.refresh_from_db()
-    assert not plan.auto_save
+    assert plan.auto_save is True
     assert RemoteReference.objects.get(pk=plan.cloud_key).metadata['live_revision'] == remote_mode['revision']
 
-    # 7. Deactivate auto_save -> working draft created.
-    with patch('android_runtime.cloud.request', return_value={**remote_mode, 'auto_save': True, 'revision': '1:7:x'}):
-        android_views._poll_remote_live_once(directory, plan.pk, plan.cloud_origin, plan.cloud_key)
-    plan.refresh_from_db()
-    assert plan.auto_save
-    with patch('android_runtime.cloud.request', return_value={'auto_save': False}):
+    # 7. Mandatory auto_save: disabling auto_save is rejected with HTTP 400 and creates no draft.
+    with patch('android_runtime.cloud.request') as remote_off:
         req_off = rf.post(f'/api/projects/pdf/{plan.pk}/auto-save/', data=json.dumps({'auto_save': False}), content_type='application/json')
         req_off.user = owner
         res_off = android_views.toggle_auto_save(req_off, 'pdf', plan.pk)
-    assert res_off.status_code == 200
+        remote_off.assert_not_called()
+    assert res_off.status_code == 400
     plan.refresh_from_db()
-    assert plan.auto_save is False
-    assert PdfPlan.objects.filter(draft_of=plan, draft_user=owner).exists()
+    assert plan.auto_save is True
+    assert not PdfPlan.objects.filter(draft_of=plan).exists()
 
 print('live_auto_save_smoke: OK')

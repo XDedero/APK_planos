@@ -3,6 +3,7 @@ import postgres from "postgres";
 import { createPublications } from "./publications.mjs";
 import { createInbox } from "./inbox.mjs";
 import { createRepairs } from "./repairs.mjs";
+import { createSpareParts } from "./spare_parts.mjs";
 import { createAccountAdministration } from "./accounts.mjs";
 import { createProjects } from "./projects.mjs";
 import { computeSheetDelta, uint8ToBase64 } from "./xlsx_delta.mjs";
@@ -538,8 +539,9 @@ async function pieceCatalog(user:any) {
   const deletedIds=deleted.map((row:any)=>row.id);
   return {file:id,index,deleted:deletedIds,revision:await digest(JSON.stringify([id,index,deletedIds]))};
 }
-const inbox=createInbox({q,db,table,tenant,userId,drive,credentials,requireValue});
-const repairs=createRepairs({db,q,table,tenant,drive,credentials,requireValue,PublicError,inbox,directory,recipientKeyFor});
+const spareParts=createSpareParts({db,q,table,tenant,requireValue,inbox:{touch:(user:any,ids:any,tx?:any)=>inbox.touch(user,ids,tx)}});
+const inbox=createInbox({q,db,table,tenant,userId,drive,credentials,requireValue,spareParts});
+const repairs=createRepairs({db,q,table,tenant,drive,credentials,requireValue,PublicError,inbox,directory,recipientKeyFor,spareParts});
 const publications=createPublications({q,db,table,mirror,project,projects,canEdit,drive,credentials,requireValue,PublicError,digest,repairs});
 
 async function administration(user:any,action:string,req:Request) {
@@ -616,7 +618,7 @@ Deno.serve(async(req:Request)=>{
   try {
     const url = new URL(req.url);
     const pathname=url.pathname.replace(/^.*\/mobile-api(?:-v2)?(?=\/|$)/,'').replace(/\/$/,'')||'/';
-    if(pathname==='/health') return response({status:'ok',protocol:2,features:['inbox','maintenance-reports','account-administration','plan-edit-levels','plan-edit-sectors','maintenance-defects','defect-repairs','live-auto-save','sheet-delta']});
+    if(pathname==='/health') return response({status:'ok',protocol:2,features:['inbox','maintenance-reports','account-administration','plan-edit-levels','plan-edit-sectors','maintenance-defects','defect-repairs','live-auto-save','sheet-delta','spare-parts']});
     if(pathname==='/auth/login'&&req.method==='POST') {
       const data=await body(req);
       requireValue(typeof data.identifier==='string'&&typeof data.password==='string'&&data.password.length<=256,'Ingresa usuario y contraseña.');
@@ -704,6 +706,28 @@ Deno.serve(async(req:Request)=>{
       const users=user.role==='administrator'?members:members.map(({rut:_r,rut_is_test:_t,...safe}:any)=>safe);
       const categories=await q(`SELECT id::text,name,maintenance_required FROM ${table(tenant(user),'mobileApp_buttoncategory')} ORDER BY name`);
       return response({users,categories});
+    }
+    if(pathname==='/spare-parts'&&req.method==='GET') {
+      const uid=await userId(user);
+      requireValue(uid,'La cuenta todavía no está disponible en el espacio de la empresa.',403);
+      return response(await spareParts.list(user,Object.fromEntries(url.searchParams.entries())));
+    }
+    if(pathname==='/spare-parts/manage'&&req.method==='POST') {
+      const uid=await userId(user);
+      requireValue(uid,'La cuenta todavía no está disponible en el espacio de la empresa.',403);
+      return response(await spareParts.manage(user,uid,await body(req)));
+    }
+    const spareAdjust=/^\/spare-parts\/(\d+)\/adjust$/.exec(pathname);
+    if(spareAdjust&&req.method==='POST') {
+      const uid=await userId(user);
+      requireValue(uid,'La cuenta todavía no está disponible en el espacio de la empresa.',403);
+      return response(await spareParts.adjust(user,uid,spareAdjust[1],await body(req)));
+    }
+    const spareMoves=/^\/spare-parts\/(\d+)\/movements$/.exec(pathname);
+    if(spareMoves&&req.method==='GET') {
+      const uid=await userId(user);
+      requireValue(uid,'La cuenta todavía no está disponible en el espacio de la empresa.',403);
+      return response(await spareParts.movements(user,spareMoves[1]));
     }
     if(pathname==='/auth/logout'&&req.method==='POST') {await q('DELETE FROM app_mobile.sessions WHERE id=$1::uuid',[session.id]);return response({logged_out:true});}
     if(pathname==='/projects'&&req.method==='GET') return response({projects:await projects(user)});

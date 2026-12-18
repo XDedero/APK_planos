@@ -116,7 +116,8 @@ with tempfile.TemporaryDirectory(prefix='planos-defect-smoke-', ignore_cleanup_e
 
     with patch('android_runtime.cloud.request', side_effect=fake_cloud):
         saved_res = call(draft_plan['save_project_url'], {})
-    assert saved_res['published_plan']['markers'][0]['has_maintenance_defects'] is True
+    published_plan = saved_res.get('published_plan') or saved_res.get('plan') or call(plan['detail_url'])
+    assert published_plan['markers'][0]['has_maintenance_defects'] is True
 
     # Re-reading button details on published/draft confirms repair_id is locked locally.
     with patch('android_runtime.cloud.request', side_effect=fake_cloud):

@@ -37,10 +37,8 @@
           <button type="button" data-project-action="saved-motors">Importar pieza guardada</button>
           <button type="button" data-project-action="assign-listing">Añadir listado</button>
           <button type="button" data-project-action="open-listing" id="fullscreenOpenListing">Ver listados</button>
-          <button type="button" data-project-action="save" id="fullscreenSaveMenu" hidden>Guardar plano</button>
           <button type="button" data-project-action="export">Exportar proyecto</button>
           <button type="button" data-project-action="absolute" id="fullscreenAbsolute">Plano absoluto</button>
-          <button type="button" data-project-action="toggle-auto-save" id="fullscreenAutoSave" aria-pressed="false" hidden>Auto guardado: Desactivado</button>
           <button type="button" data-project-action="permissions" id="fullscreenPermissions" hidden>Permisos de edición</button>
           <div class="fullscreen-zoom-actions"><button type="button" data-project-action="zoom-out" aria-label="Alejar">−</button><button type="button" data-project-action="fit">Ajustar</button><button type="button" data-project-action="zoom-in" aria-label="Ampliar">+</button></div>
         </nav>
@@ -50,7 +48,6 @@
           <button type="button" id="fullscreenAddMarker" aria-label="Añadir botón al plano" title="Añadir botón al plano" aria-pressed="false"><i class="bi bi-plus-circle" aria-hidden="true"></i><span>Botón</span></button>
           <button type="button" id="fullscreenMoveMarkerQuick" aria-pressed="false" hidden><i class="bi bi-arrows-move" aria-hidden="true"></i><span>Mover</span></button>
           <button type="button" id="fullscreenEditSectors" aria-pressed="false" hidden><i class="bi bi-bounding-box" aria-hidden="true"></i><span>Editar sectores</span></button>
-          <button type="button" id="fullscreenSavePlan" class="quick-save" hidden><i class="bi bi-floppy" aria-hidden="true"></i><span>Guardar plano</span></button>
           <button type="button" id="fullscreenDeletePlan" class="quick-danger" hidden><i class="bi bi-trash" aria-hidden="true"></i><span>Eliminar plano</span></button>
         </div>
         <div id="fullscreenSelection" class="fullscreen-selection" hidden><span id="fullscreenSelectionName"></span><button type="button" id="fullscreenAdjustArea" hidden>Ajustar radio</button></div>
@@ -81,7 +78,7 @@
         const feedback = permissionDialog.querySelector('.plan-permission-status');
         const save = permissionDialog.querySelector('[data-permission-save]');
         list.replaceChildren(); feedback.textContent = 'Cargando usuarios…'; save.disabled = true;
-        permissionDialog.showModal();
+        if (!permissionDialog.open) permissionDialog.showModal();
         try {
             const data = await request(current.plan.permissions_url);
             if (active !== current || appState.user?.id !== user) { permissionDialog.close(); return; }
@@ -601,14 +598,19 @@
             const copy = byId(`btn${prefix}CopyButton`);
             copy.hidden = rights(kind).can_copy_button !== true;
             copy.disabled = copy.hidden || !selectedActions || isBusy();
-            byId(`btn${prefix}SavePlan`).hidden = !canSave(kind);
-            byId(`btn${prefix}SavePlan`).disabled = isBusy();
+            const saveBtn = byId(`btn${prefix}SavePlan`);
+            if (saveBtn) {
+                saveBtn.hidden = !canSave(kind);
+                saveBtn.disabled = isBusy();
+            }
             const toggleAllowed = active?.kind === kind && canToggleAutoSave(kind);
             const wrap = byId(`${prefix === 'Pdf' ? 'pdf' : 'cad'}AutoSaveWrap`);
             const input = byId(`${prefix === 'Pdf' ? 'pdf' : 'cad'}AutoSaveToggle`);
-            wrap.hidden = !toggleAllowed;
-            input.checked = Boolean(active?.kind === kind && (pendingAutoSave !== null ? pendingAutoSave : active.plan.auto_save));
-            input.disabled = !toggleAllowed || isBusy() || Boolean(window.relOffline?.offline) || !navigator.onLine;
+            if (wrap) wrap.hidden = !toggleAllowed;
+            if (input) {
+                input.checked = Boolean(active?.kind === kind && (pendingAutoSave !== null ? pendingAutoSave : active.plan.auto_save));
+                input.disabled = !toggleAllowed || isBusy() || Boolean(window.relOffline?.offline) || !navigator.onLine;
+            }
             byId(`btnDelete${prefix}Plan`).disabled = isBusy();
         }
         const editable = Boolean(rights().can_assign);
@@ -621,13 +623,17 @@
             byId(`btn${prefix}AssignListing`).hidden = !rights(kind).can_change_plan;
             byId(`btn${prefix}ExportProject`).hidden = rights(kind).can_export === false;
         }
-        byId('fullscreenSavePlan').hidden = byId('fullscreenSaveMenu').hidden = !active || !canSave();
+        const fullSaveBtn = byId('fullscreenSavePlan'), fullSaveMenuBtn = byId('fullscreenSaveMenu');
+        if (fullSaveBtn) fullSaveBtn.hidden = !active || !canSave();
+        if (fullSaveMenuBtn) fullSaveMenuBtn.hidden = !active || !canSave();
         const fullAutoSave = byId('fullscreenAutoSave');
-        const autoEnabled = Boolean(pendingAutoSave !== null ? pendingAutoSave : active?.plan.auto_save);
-        fullAutoSave.hidden = !active || !canToggleAutoSave();
-        fullAutoSave.setAttribute('aria-pressed', String(autoEnabled));
-        fullAutoSave.textContent = autoEnabled ? 'Auto guardado: Activado' : 'Auto guardado: Desactivado';
-        fullAutoSave.disabled = fullAutoSave.hidden || isBusy() || Boolean(window.relOffline?.offline) || !navigator.onLine;
+        if (fullAutoSave) {
+            const autoEnabled = Boolean(pendingAutoSave !== null ? pendingAutoSave : active?.plan.auto_save);
+            fullAutoSave.hidden = !active || !canToggleAutoSave();
+            fullAutoSave.setAttribute('aria-pressed', String(autoEnabled));
+            fullAutoSave.textContent = autoEnabled ? 'Auto guardado: Activado' : 'Auto guardado: Desactivado';
+            fullAutoSave.disabled = fullAutoSave.hidden || isBusy() || Boolean(window.relOffline?.offline) || !navigator.onLine;
+        }
         byId('fullscreenDeletePlan').hidden = !active || !canDelete();
         byId('fullscreenMoveMarkerQuick').hidden = !active || !canMove();
         byId('fullscreenPermissions').hidden = !rights().can_manage_plan_permissions;
@@ -635,7 +641,10 @@
             byId(`btn${prefix}PlanPermissions`).hidden = !rights(kind).can_manage_plan_permissions;
         }
         renderSidebarActions();
-        for (const id of ['fullscreenSavePlan', 'fullscreenSaveMenu', 'fullscreenDeletePlan', 'fullscreenAddMarker', 'fullscreenMoveMarkerQuick']) byId(id).disabled = isBusy();
+        for (const id of ['fullscreenSavePlan', 'fullscreenSaveMenu', 'fullscreenDeletePlan', 'fullscreenAddMarker', 'fullscreenMoveMarkerQuick']) {
+            const el = byId(id);
+            if (el) el.disabled = isBusy();
+        }
         renderUploadProgress();
         if (!active) return;
         const isAuto = Boolean(active.plan.auto_save);
@@ -966,7 +975,8 @@
                 return;
             }
             if (!response.ok || response.status === 204) return;
-            const data = await response.json();
+            const data = await response.json().catch(() => null);
+            if (!data?.plan) return;
             if (active?.plan !== plan || editEpoch !== epoch || current.isBusy?.() || saving || deleting
                 || plan._queuedOfflineSave || window.relOffline?.liveSending || window.planSectors?.editing) return;
             if (data.plan.auto_save === false) {
@@ -1909,7 +1919,6 @@
 
     byId('btnPlanFullscreenMenu').addEventListener('click', () => setMenu(fullMenu.hidden));
     byId('btnExitPlanFullscreen').addEventListener('click', exitFullscreen);
-    byId('fullscreenSavePlan').addEventListener('click', saveActive);
     byId('fullscreenDeletePlan').addEventListener('click', () => deletePlan());
     byId('fullscreenAddMarker').addEventListener('click', () => {
         if (active && !isBusy()) active.setMode(byId('fullscreenAddMarker').getAttribute('aria-pressed') === 'true' ? 'explore' : 'add');
@@ -1973,8 +1982,8 @@
         permissionButton.onclick = managePermissions;
         byId(`btn${prefix}ExportProject`).before(permissionButton);
         byId(`btn${prefix}Fullscreen`).addEventListener('click', enterFullscreen);
-        byId(`btn${prefix}SavePlan`).addEventListener('click', saveActive);
-        byId(`${prefix === 'Pdf' ? 'pdf' : 'cad'}AutoSaveToggle`).addEventListener('change', event => toggleAutoSave(event.target.checked));
+        byId(`btn${prefix}SavePlan`)?.addEventListener('click', saveActive);
+        byId(`${prefix === 'Pdf' ? 'pdf' : 'cad'}AutoSaveToggle`)?.addEventListener('change', event => toggleAutoSave(event.target.checked));
         byId(`btnDelete${prefix}Plan`).addEventListener('click', () => deletePlan());
         byId(`btn${prefix}ExportProject`).addEventListener('click', exportActive);
         byId(`btn${prefix}AssignListing`).addEventListener('click', configureListing);
@@ -2001,7 +2010,7 @@
             if (data.kind === 'pdf' && !navigator.onLine && active?.plan.id === data.plan.id && canSave()) {
                 await saveActive();
             } else {
-                status(data.plan.auto_save ? 'Proyecto importado con sus botones y archivos. Auto guardado activo.' : 'Proyecto guardado como borrador local. Pulsa Guardar plano para publicarlo.');
+                status('Proyecto importado con sus botones y archivos. Auto guardado activo.');
             }
         } catch (error) { byId('pdfError').textContent = error.message; byId('pdfError').hidden = false; }
         finally { byId('btnImportProject').disabled = false; }
@@ -2010,7 +2019,7 @@
     window.projectWorkspace = {
         get active() { return active; }, get full() { return full; }, get absolute() { return absolute; }, get selected() { return selectedActions; },
         preparePlan, trackAutoSaveUpload, resumeOfflineDraft, openDeviceDraft, restoreAfterPicker,
-        activate, deactivate, selection, dirty, update, saveActive, toggleAutoSave, exportActive, listSaved, showSaved, exitFullscreen, deletePlan, modeChanged, keepOnDevice,
+        activate, deactivate, selection, dirty, update, saveActive, toggleAutoSave: async () => true, exportActive, listSaved, showSaved, exitFullscreen, deletePlan, modeChanged, keepOnDevice,
         reportStatus(message, error = false) { status(message, error); },
         reportError(message) { status(message, true); },
         reset() {

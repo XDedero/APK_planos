@@ -5,7 +5,7 @@ const driveId = /^[A-Za-z0-9_-]{8,128}$/;
 const photoLimit = 5 * 1024 * 1024;
 const migratedSchemas = new Set();
 
-export function createRepairs({db, q, table, tenant, drive, credentials, requireValue: check, PublicError, inbox, directory, recipientKeyFor}) {
+export function createRepairs({db, q, table, tenant, drive, credentials, requireValue: check, PublicError, inbox, directory, recipientKeyFor, spareParts = null}) {
   const model = (user, name) => table(tenant(user), 'mobileApp_' + name);
   const query = (tx, text, args = []) => tx ? tx.unsafe(text, args) : q(text, args);
   const displayName = row => [row.first_name, row.last_name].filter(Boolean).join(' ') || row.username;
@@ -143,7 +143,8 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
             WHERE p.company_id=$2::uuid AND p.project_key=$1 AND p.deleted_at IS NULL
               AND m->>'maintenance_key' ~ '^[0-9a-fA-F-]{36}$'
           )
-          SELECT l.maintenance_key::text AS maintenance_key, l.title, l.description, l.performed_on::text AS performed_on
+          SELECT l.maintenance_key::text AS maintenance_key, l.title, l.description, l.performed_on::text AS performed_on,
+            coalesce(to_jsonb(l)->'used_parts', '[]'::jsonb) AS used_parts
           FROM ${model(user, 'latestmaintenance')} l JOIN keys k ON k.maintenance_key=l.maintenance_key`,
           [projectKey, user.company_id])
         : [];
@@ -505,6 +506,11 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
     check(repairPhotoCount <= 1, 'Adjunta hasta una imagen del arreglo.');
     check(fullMaintenance ? maintenancePhotoCount <= 3 : maintenancePhotoCount === 0, 'Puedes adjuntar hasta 3 imágenes de mantención.');
 
+    const usedParts = spareParts ? spareParts.parseUsedParts(value.used_parts) : [];
+    if (usedParts.length && spareParts) {
+      await spareParts.validateAvailability(user, usedParts);
+    }
+
     const [task] = await q(`SELECT * FROM ${model(user, 'defectrepair')} WHERE id=$1::uuid AND assignee_id=$2`, [repairId, uid]);
     check(task, 'La solicitud de arreglo no existe.', 404);
     check(task.status === 'open' && String(task.attempt) === String(value.attempt),
@@ -526,6 +532,7 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       repair_id: repairId, attempt: task.attempt, title, description, performed_on: performedOn,
       full_maintenance: fullMaintenance, maintenance_title: maintenanceTitle, maintenance_description: maintenanceDescription,
       photos: photos.map((photo, index) => ({id: ids[index], maintenance: photo.maintenance})),
+      ...(usedParts.length ? {used_parts: usedParts} : {}),
     };
     try {
       await q(`INSERT INTO app_mobile.operations(id, company_id, principal_id, entity, kind, base_revision, payload)
@@ -594,7 +601,11 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       check(task, 'La solicitud de arreglo no existe.', 404);
       check(task.status === 'open' && task.attempt === payload.attempt,
         'Esta solicitud cambió. Revisa la versión actual en tu buzón.', 409);
-      check(task.assigned_by_id, 'La cuenta del administrador que asignó el arreglo ya no está disponible.', 409);
+      const current = await inbox.button(user, task.maintenance_key, tx);
+      const reviewers = inbox.repairReviewers
+        ? await inbox.repairReviewers(user, task, current, tx)
+        : (task.assigned_by_id ? [{id: task.assigned_by_id}] : []);
+      check(reviewers.length > 0, 'No hay un administrador supervisor disponible para revisar este arreglo.', 409);
 
       const maintenanceResult = payload.full_maintenance ? 'pending' : task.maintenance_result;
       const mTitle = payload.full_maintenance ? payload.maintenance_title : task.maintenance_title;
@@ -605,6 +616,14 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
         WHERE id=$1::uuid`,
         [task.id, payload.title, payload.description, mTitle, mDesc, maintenanceResult, payload.performed_on]);
 
+      if (Array.isArray(payload.used_parts) && payload.used_parts.length && spareParts) {
+        await spareParts.applyUsage(user, uid, payload.used_parts, {
+          repairId: task.id,
+          maintenanceKey: task.maintenance_key,
+          note: `Arreglo ${task.piece}: ${task.button_name}`,
+        }, tx);
+      }
+
       for (const photo of payload.photos || []) {
         await tx.unsafe(`INSERT INTO ${model(user, 'repairevidence')}(repair_id, maintenance, drive_id, cleanup_after)
           VALUES($1::uuid, $2, $3, now() + interval '30 days')
@@ -613,20 +632,24 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       }
 
       const today = await todaySantiago(tx);
-      await tx.unsafe(`INSERT INTO ${model(user, 'maintenancenotification')}
-        (kind, repair_id, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
-         plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state)
-        VALUES ('inspect', $1::uuid, $2, NULL, '', NULL, NULL, NULL, $3::date, $4, $5, '', '', $6, '', '', false, 'pending')`,
-        [task.id, task.assigned_by_id, today, task.plan_name, task.button_name,
-         `${task.assignee_name} solicita validar el arreglo de ${task.piece}.`]);
+      const noticesTable = model(user, 'maintenancenotification');
+      await tx.unsafe(`DELETE FROM ${noticesTable} WHERE repair_id=$1::uuid AND kind='inspect'`, [task.id]);
+      for (const reviewer of reviewers) {
+        await tx.unsafe(`INSERT INTO ${noticesTable}
+          (kind, repair_id, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
+           plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state)
+          VALUES ('inspect', $1::uuid, $2, NULL, '', NULL, NULL, NULL, $3::date, $4, $5, '', '', $6, '', '', false, 'pending')`,
+          [task.id, reviewer.id, today, task.plan_name, task.button_name,
+           `${task.assignee_name} solicita validar el arreglo de ${task.piece}.`]);
+      }
 
-      const updated = await tx.unsafe(`UPDATE ${model(user, 'maintenancenotification')}
+      const updated = await tx.unsafe(`UPDATE ${noticesTable}
         SET day=$2::date, message=$3, push_state='pending'
         WHERE repair_id=$1::uuid AND kind='repair'`,
         [task.id, today, `Arreglo de ${task.piece} enviado a revisión.`]);
       void updated;
 
-      await inbox.touch(user, [task.assignee_id, task.assigned_by_id].filter(Boolean), tx);
+      await inbox.touch(user, [task.assignee_id, task.assigned_by_id, ...reviewers.map(r => r.id)].filter(Boolean), tx);
       await tx.unsafe("UPDATE app_mobile.operations SET state='committed' WHERE id=$1::uuid", [op.id]);
       return {committed: true};
     });
@@ -729,10 +752,20 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
 
     const photos = await db.begin(async tx => {
       const [task] = await tx.unsafe(`SELECT *, performed_on::text AS performed_day FROM ${model(user, 'defectrepair')}
-        WHERE id=$1::uuid AND assigned_by_id=$2 FOR UPDATE`, [repairId, uid]);
+        WHERE id=$1::uuid FOR UPDATE`, [repairId]);
       check(task, 'La solicitud de arreglo no existe.', 404);
+      const button = await inbox.button(user, task.maintenance_key, tx);
+      const reviewers = inbox.repairReviewers
+        ? await inbox.repairReviewers(user, task, button, tx)
+        : (task.assigned_by_id ? [{id: task.assigned_by_id}] : []);
+      check(reviewers.some(r => String(r.id) === String(uid)), 'La solicitud de arreglo no existe.', 404);
       check(task.status === 'review' && String(task.attempt) === String(value.attempt),
         'Esta solicitud cambió. Revisa la versión actual en tu buzón.', 409);
+
+      if (spareParts) {
+        await spareParts.confirmUsage(user, {repairId: task.id}, tx);
+      }
+      const confirmedParts = spareParts ? await spareParts.appliedUsageForRepair(user, task.id, tx) : [];
 
       let maintenanceResult = task.maintenance_result;
       let maintenanceFeedback = task.maintenance_feedback;
@@ -746,7 +779,7 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
           check(raw.length <= 2000, 'El campo supera el máximo de 2000 caracteres.');
           maintenanceFeedback = raw;
         } else {
-          const current = await inbox.button(user, task.maintenance_key, tx);
+          const current = button;
           check(current, 'El botón ya no está disponible para confirmar su mantención.', 400);
           const [newerRow] = await tx.unsafe(`SELECT 1 FROM ${model(user, 'latestmaintenance')}
             WHERE maintenance_key=$1::uuid AND performed_on > $2::date`, [task.maintenance_key, task.performed_day]);
@@ -756,16 +789,25 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
             const affected = new Set([
               ...assigned.responsible.map(m => String(m.id)),
               ...assigned.supervisors.map(m => String(m.id)),
+              ...reviewers.map(m => String(m.id)),
               ...[task.assignee_id, task.assigned_by_id].filter(Boolean).map(String),
             ]);
             const nextDue = current.maintenance_interval
               ? nextDate(task.performed_day, current.maintenance_interval, current.maintenance_unit)
               : null;
-            await tx.unsafe(`INSERT INTO ${model(user, 'latestmaintenance')}(maintenance_key, title, description, performed_on)
-              VALUES ($1::uuid, $2, $3, $4::date)
-              ON CONFLICT (maintenance_key) DO UPDATE
-              SET title=EXCLUDED.title, description=EXCLUDED.description, performed_on=EXCLUDED.performed_on`,
-              [task.maintenance_key, task.maintenance_title, task.maintenance_description, task.performed_day]);
+            if (spareParts && await spareParts.hasUsedPartsColumn(user, tx)) {
+              await tx.unsafe(`INSERT INTO ${model(user, 'latestmaintenance')}(maintenance_key, title, description, performed_on, used_parts)
+                VALUES ($1::uuid, $2, $3, $4::date, $5::jsonb)
+                ON CONFLICT (maintenance_key) DO UPDATE
+                SET title=EXCLUDED.title, description=EXCLUDED.description, performed_on=EXCLUDED.performed_on, used_parts=EXCLUDED.used_parts`,
+                [task.maintenance_key, task.maintenance_title, task.maintenance_description, task.performed_day, db.json(confirmedParts)]);
+            } else {
+              await tx.unsafe(`INSERT INTO ${model(user, 'latestmaintenance')}(maintenance_key, title, description, performed_on)
+                VALUES ($1::uuid, $2, $3, $4::date)
+                ON CONFLICT (maintenance_key) DO UPDATE
+                SET title=EXCLUDED.title, description=EXCLUDED.description, performed_on=EXCLUDED.performed_on`,
+                [task.maintenance_key, task.maintenance_title, task.maintenance_description, task.performed_day]);
+            }
             if (nextDue) {
               await tx.unsafe(`UPDATE ${model(user, current.marker)} SET last_maintenance=$2::date, next_maintenance=$3::date WHERE id=$1`,
                 [current.id, task.performed_day, nextDue]);
@@ -810,13 +852,21 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
 
       const released = await releaseEvidence(user, tx, task.id);
       const notices = model(user, 'maintenancenotification');
+      const inspectRows = await tx.unsafe(`SELECT recipient_id FROM ${notices} WHERE repair_id=$1::uuid AND kind='inspect'`, [task.id]);
       await tx.unsafe(`DELETE FROM ${notices} WHERE repair_id=$1::uuid AND kind='inspect'`, [task.id]);
       const today = await todaySantiago(tx);
       const outcome = fixed ? 'confirmado' : 'rechazado';
+      const reviewer = reviewers.find(r => String(r.id) === String(uid));
+      const reviewerName = reviewer ? displayName(reviewer) : (user.first_name || user.last_name ? displayName(user) : task.assigner_name);
       await tx.unsafe(`UPDATE ${notices} SET day=$2::date, message=$3, push_state='pending'
         WHERE repair_id=$1::uuid AND kind='repair'`,
-        [task.id, today, `Arreglo de ${task.piece} ${outcome} por ${task.assigner_name}.`]);
-      await inbox.touch(user, [task.assignee_id, task.assigned_by_id].filter(Boolean), tx);
+        [task.id, today, `Arreglo de ${task.piece} ${outcome} por ${reviewerName}.`]);
+      await inbox.touch(user, [
+        task.assignee_id,
+        task.assigned_by_id,
+        ...reviewers.map(r => r.id),
+        ...inspectRows.map(r => r.recipient_id),
+      ].filter(Boolean), tx);
       return released;
     });
 
@@ -834,9 +884,13 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
         WHERE id=$1::uuid AND assignee_id=$2 AND assigned_by_id IS DISTINCT FROM $2 AND status <> 'done' FOR UPDATE`,
         [repairId, uid]);
       check(task, 'La solicitud de arreglo no existe.', 404);
+      if (spareParts) {
+        await spareParts.restoreUsage(user, uid, {repairId: task.id, note: `Arreglo declinado: ${task.piece}`}, tx);
+      }
       await detachDefect(user, tx, task, false);
       const released = await releaseEvidence(user, tx, task.id);
       const notices = model(user, 'maintenancenotification');
+      const inspectRows = await tx.unsafe(`SELECT recipient_id FROM ${notices} WHERE repair_id=$1::uuid AND kind='inspect'`, [task.id]);
       await tx.unsafe(`DELETE FROM ${notices} WHERE repair_id=$1::uuid`, [task.id]);
       if (task.assigned_by_id) {
         const today = await todaySantiago(tx);
@@ -847,7 +901,7 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
           [task.assigned_by_id, today, task.assignee_name,
            `${task.assignee_name} declinó el arreglo de ${task.piece} en ${task.button_name} del plano ${task.plan_name}.`]);
       }
-      await inbox.touch(user, [task.assignee_id, task.assigned_by_id].filter(Boolean), tx);
+      await inbox.touch(user, [task.assignee_id, task.assigned_by_id, ...inspectRows.map(r => r.recipient_id)].filter(Boolean), tx);
       await tx.unsafe(`DELETE FROM ${model(user, 'defectrepair')} WHERE id=$1::uuid`, [task.id]);
       return released;
     });
@@ -857,12 +911,19 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
 
   async function evidence(user, uid, photoId) {
     check(/^\d+$/.test(String(photoId)) && await hasTables(user), 'La evidencia ya no está disponible.', 404);
-    const [photo] = await q(`SELECT e.drive_id, r.assignee_id, r.assigned_by_id
+    const [photo] = await q(`SELECT e.drive_id, r.assignee_id, r.assigned_by_id, r.maintenance_key::text AS maintenance_key
       FROM ${model(user, 'repairevidence')} e JOIN ${model(user, 'defectrepair')} r ON r.id=e.repair_id
       WHERE e.id=$1 AND r.status='review'`, [Number(photoId)]);
-    check(photo && (String(photo.assignee_id) === String(uid) ||
-      (user.role === 'administrator' && String(photo.assigned_by_id) === String(uid))),
-      'La evidencia ya no está disponible.', 404);
+    let allowed = Boolean(photo && String(photo.assignee_id) === String(uid));
+    if (photo && !allowed && user.role === 'administrator') {
+      if (inbox.repairReviewers) {
+        const reviewers = await inbox.repairReviewers(user, photo);
+        allowed = reviewers.some(r => String(r.id) === String(uid));
+      } else {
+        allowed = String(photo.assigned_by_id) === String(uid);
+      }
+    }
+    check(allowed, 'La evidencia ya no está disponible.', 404);
     check(driveId.test(photo.drive_id), 'La evidencia ya no está disponible.', 404);
     const response = await drive(user, '/files/' + photo.drive_id + '?alt=media');
     check(response.ok && response.headers.get('content-type')?.startsWith('image/jpeg'),
@@ -877,10 +938,30 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
     const rows = await q(`SELECT id::text AS pk, maintenance_key::text AS maintenance_key, plan_key, plan_name, button_name,
         piece, defect, assigner_name, assignee_name, assignee_id, title, description, performed_on::text AS performed_on
       FROM ${model(user, 'defectrepair')} WHERE status='done' ORDER BY performed_on DESC NULLS LAST, id ASC LIMIT 300`);
-    if (user.role === 'administrator') {
-      return {items: rows.map(({assignee_id: _a, ...rest}) => rest)};
+    const partsByRepair = new Map();
+    if (spareParts && rows.length && await spareParts.hasTables(user)) {
+      const partRows = await q(`SELECT repair_id::text AS repair_id, part_name, part_code, quantity, category_name, is_mandatory
+        FROM ${model(user, 'maintenancepartusage')}
+        WHERE repair_id = ANY($1::uuid[]) AND status='applied' ORDER BY id`, [rows.map(r => r.pk)]);
+      for (const part of partRows) {
+        const list = partsByRepair.get(part.repair_id) || [];
+        list.push({
+          name: part.part_name,
+          code: part.part_code || '',
+          quantity: Number(part.quantity),
+          category_name: part.category_name || '',
+          is_mandatory: Boolean(part.is_mandatory),
+        });
+        partsByRepair.set(part.repair_id, list);
+      }
     }
-    const visibleKeys = new Set();
+    const formatHistory = items => items.map(({assignee_id: _a, ...rest}) => ({
+      ...rest,
+      used_parts: partsByRepair.get(rest.pk) || [],
+    }));
+    if (user.role === 'administrator') {
+      return {items: formatHistory(rows)};
+    }
     const roles = await q(`SELECT r.id, r.all_plans, r.can_view FROM ${model(user, 'planrole')} r
       WHERE r.id IN (
         SELECT planrole_id FROM ${model(user, 'planrole_users')} WHERE user_id=$1
@@ -889,8 +970,9 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       )`, [uid]);
     const restricted = roles.length > 0 && !roles.some(r => r.can_view && r.all_plans);
     if (!restricted) {
-      return {items: rows.map(({assignee_id: _a, ...rest}) => rest)};
+      return {items: formatHistory(rows)};
     }
+    const visibleKeys = new Set();
     const hasCadPlan = await hasTable(user, 'mobileApp_plan');
     const hasCadRoleLinks = hasCadPlan && await hasTable(user, 'mobileApp_planrole_cad_plans');
     for (const role of roles.filter(r => r.can_view)) {
@@ -911,9 +993,7 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
     for (const r of ownRows) visibleKeys.add(r.cloud_key);
 
     return {
-      items: rows
-        .filter(row => String(row.assignee_id) === String(uid) || visibleKeys.has(row.plan_key))
-        .map(({assignee_id: _a, ...rest}) => rest),
+      items: formatHistory(rows.filter(row => String(row.assignee_id) === String(uid) || visibleKeys.has(row.plan_key))),
     };
   }
 

@@ -47,6 +47,7 @@
             window.planVersions?.reset();
             window.projectWorkspace?.reset();
             window.pieceLibrary?.reset();
+            window.sparePartsInventory?.reset();
         }
         appState.user = user;
         if (previousId !== user?.id) window.dispatchEvent(new Event('app-user-changed'));

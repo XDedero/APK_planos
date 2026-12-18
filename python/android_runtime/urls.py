@@ -1,5 +1,5 @@
 from django.urls import path,include
-from . import inbox, views
+from . import inbox, spare_parts, views
 urlpatterns=[
     path('',views.index,name='android_index'),
     path('api/auth/session/',views.auth_session),
@@ -46,5 +46,9 @@ urlpatterns=[
     path('api/projects/<str:kind>/<int:plan_id>/changes/',views.live_plan_changes),
     path('api/projects/<str:kind>/<int:plan_id>/permissions/',views.edit_grants),
     path('api/projects/<str:kind>/<int:plan_id>/refresh/',views.refresh_project),
+    path('api/spare-parts/',spare_parts.spare_parts_list),
+    path('api/spare-parts/manage/',spare_parts.manage_spare_part),
+    path('api/spare-parts/<int:part_id>/adjust/',spare_parts.adjust_spare_part_stock),
+    path('api/spare-parts/<int:part_id>/movements/',spare_parts.spare_part_movements),
     path('',include('mobileApp.urls')),
 ]

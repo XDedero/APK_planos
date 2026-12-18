@@ -45,7 +45,7 @@ def can_delete_plan(user, plan):
 
 
 def can_toggle_auto_save(user, plan):
-    return bool(can_edit_plan_fully(user, plan) and (is_administrator(user) or owns_plan(user, plan)))
+    return False
 
 
 def roles_for(user):
@@ -343,6 +343,9 @@ def api_permissions(*permissions, allow_add=False):
                                 obj = queryset.filter(pk=value['id']).first()
                             if obj:
                                 value['permissions'] = capabilities(request.user, obj)
+                                if ('markers' in value or 'motors' in value) and not obj.draft_of_id:
+                                    from .live_plans import revision_token
+                                    value['live_revision'] = revision_token(request.user, obj)
                                 editable = value['permissions']['can_change_plan']
                                 target_plan = obj
                         if value.pop('_plan_button', False):

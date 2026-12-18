@@ -276,30 +276,48 @@ def online_session():
 def notice_events(previous_owner='', revision=''):
     import copy
     from urllib.parse import urlencode
-    from .cloud import SessionClient
+    from django.db import connections
+    from .cloud import CloudError, SessionClient
     from . import inbox
 
     with lock:
         value = copy.deepcopy(principal)
         directory = active_directory
-    if not value:
+    if not value or directory is None:
         return json.dumps({'owner': ''})
     identity = value['user']
     owner = str(identity['company_id']) + ':' + str(identity['principal_id'])
     client = SessionClient(value)
-    if previous_owner == owner and revision:
-        result = client.request('/inbox/changes?' + urlencode({'revision': revision}), timeout=8)
-        if not result['changed']:
-            return json.dumps({'owner': owner, 'revision': revision})
-    epoch_before = inbox.current_dismiss_epoch()
-    result = client.request('/inbox', timeout=15)
-    with lock:
-        current = principal['user'] if principal else {}
-        if identity['principal_id'] != current.get('principal_id') or identity['company_id'] != current.get('company_id'):
+    try:
+        if previous_owner == owner and revision:
+            result = client.request('/inbox/changes?' + urlencode({'revision': revision}), timeout=8)
+            if not result['changed']:
+                return json.dumps({'owner': owner, 'revision': revision})
+        epoch_before = inbox.current_dismiss_epoch()
+        result = client.request('/inbox', timeout=15)
+    except CloudError as exc:
+        if exc.status in (401, 403):
             return json.dumps({'owner': ''})
-    filtered = inbox.save_remote_snapshot(result, directory=directory, epoch_before=epoch_before)
-    return json.dumps({'owner': owner, 'revision': filtered['revision'], 'events': list(inbox.delivery_events(copy.deepcopy(filtered)))},
-                      ensure_ascii=False)
+        raise
+    with account_scope(directory) as active:
+        if not active:
+            return json.dumps({'owner': ''})
+        with lock:
+            current = principal['user'] if principal else {}
+            if identity['principal_id'] != current.get('principal_id') or identity['company_id'] != current.get('company_id'):
+                return json.dumps({'owner': ''})
+        try:
+            filtered = inbox.save_remote_snapshot(result, directory=directory, epoch_before=epoch_before)
+            return json.dumps(
+                {
+                    'owner': owner,
+                    'revision': filtered.get('revision', ''),
+                    'events': list(inbox.delivery_events(copy.deepcopy(filtered))),
+                },
+                ensure_ascii=False,
+            )
+        finally:
+            connections.close_all()
 
 def dispatch(message):
     with _request_scope():

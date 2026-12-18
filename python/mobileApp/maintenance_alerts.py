@@ -33,10 +33,11 @@ def button_name(button):
 
 
 def touch_inboxes(user_ids):
-    if user_ids:
+    ids = sorted({pk for pk in (user_ids or ()) if pk})
+    if ids:
         revision = uuid4()
         MaintenanceInboxState.objects.bulk_create(
-            [MaintenanceInboxState(user_id=pk, revision=revision) for pk in sorted(set(user_ids))],
+            [MaintenanceInboxState(user_id=pk, revision=revision) for pk in ids],
             update_conflicts=True, update_fields=['revision'], unique_fields=['user'],
         )
 

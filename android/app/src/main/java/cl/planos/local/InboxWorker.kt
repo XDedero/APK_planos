@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Log
 import androidx.work.*
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
@@ -37,13 +38,11 @@ class InboxWorker(context: Context, params: WorkerParameters) : Worker(context, 
                 val owner = response.optString("owner")
                 if (owner != previousOwner) manager.cancelAll()
                 if (owner.isEmpty()) {
-                    clearDelivery(prefs)
+                    clearDelivery(context, prefs)
                     return Result.success()
                 }
                 val items = response.optJSONArray("events") ?: return Result.success()
-                if (items.length() > 0) {
-                    manager.createNotificationChannel(NotificationChannel(CHANNEL, "Mantenciones y avisos", NotificationManager.IMPORTANCE_DEFAULT))
-                }
+                ensureChannel(manager)
                 val old = if (owner == previousOwner) prefs.getStringSet("seen", emptySet()) ?: emptySet() else emptySet()
                 val current = mutableSetOf<String>()
                 for (index in 0 until items.length()) {
@@ -56,7 +55,8 @@ class InboxWorker(context: Context, params: WorkerParameters) : Worker(context, 
                     .putStringSet("seen", current).apply()
             }
             Result.success()
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            Log.w("InboxWorker", "No se pudo consultar notificaciones del buzón", error)
             Result.retry()
         }
     }
@@ -68,7 +68,7 @@ class InboxWorker(context: Context, params: WorkerParameters) : Worker(context, 
         val manager = context.getSystemService(NotificationManager::class.java)
         synchronized(deliveryLock) {
             if (isStopped || !isActive(context) || preferences.getString("apkRelease", "") == release.version) return
-            manager.createNotificationChannel(NotificationChannel(CHANNEL, "Mantenciones y avisos", NotificationManager.IMPORTANCE_DEFAULT))
+            ensureChannel(manager)
             publish(context, manager, JSONObject().put("id", "android-release").put("kind", "update")
                 .put("title", "Planos Local ${release.version} está disponible")
                 .put("body", "Pulsa Actualizar para descargar e instalar la nueva versión."))
@@ -113,7 +113,16 @@ class InboxWorker(context: Context, params: WorkerParameters) : Worker(context, 
         fun preferences(context: Context): SharedPreferences =
             context.getSharedPreferences("inbox-delivery", Context.MODE_PRIVATE)
 
-        private fun enabled(prefs: SharedPreferences): Boolean = prefs.getBoolean("enabled", prefs.contains("owner"))
+        private fun ensureChannel(manager: NotificationManager) {
+            if (manager.getNotificationChannel(CHANNEL) == null) {
+                manager.createNotificationChannel(
+                    NotificationChannel(CHANNEL, "Mantenciones y avisos", NotificationManager.IMPORTANCE_DEFAULT)
+                )
+            }
+        }
+
+        private fun enabled(context: Context, prefs: SharedPreferences = preferences(context)): Boolean =
+            prefs.getBoolean("enabled", !needsPermission(context) || prefs.contains("owner"))
 
         fun needsPermission(context: Context): Boolean = Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -124,40 +133,43 @@ class InboxWorker(context: Context, params: WorkerParameters) : Worker(context, 
                 manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
         }
 
-        fun isActive(context: Context): Boolean = enabled(preferences(context)) && isAllowed(context)
+        fun isActive(context: Context): Boolean = enabled(context) && isAllowed(context)
 
         fun setEnabled(context: Context, enable: Boolean) = synchronized(deliveryLock) {
             val prefs = preferences(context)
-            if (enabled(prefs) != enable) generation++
+            if (enabled(context, prefs) != enable) generation++
             prefs.edit().putBoolean("enabled", enable).apply()
+            val manager = context.getSystemService(NotificationManager::class.java)
             if (enable) {
+                ensureChannel(manager)
                 schedule(context)
             } else {
                 val work = WorkManager.getInstance(context)
                 work.cancelUniqueWork(PERIODIC)
                 work.cancelUniqueWork(IMMEDIATE)
-                context.getSystemService(NotificationManager::class.java).cancelAll()
+                manager.cancelAll()
             }
         }
 
         fun schedule(context: Context) {
             synchronized(deliveryLock) {
                 if (!isActive(context)) return
+                ensureChannel(context.getSystemService(NotificationManager::class.java))
                 val work = WorkManager.getInstance(context)
                 work.enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.KEEP,
                     PeriodicWorkRequestBuilder<InboxWorker>(15, TimeUnit.MINUTES).setConstraints(connection).build())
-                work.enqueueUniqueWork(IMMEDIATE, ExistingWorkPolicy.KEEP,
+                work.enqueueUniqueWork(IMMEDIATE, ExistingWorkPolicy.REPLACE,
                     OneTimeWorkRequestBuilder<InboxWorker>().setConstraints(connection).build())
             }
         }
 
-        private fun clearDelivery(prefs: SharedPreferences) {
-            prefs.edit().putBoolean("enabled", enabled(prefs)).remove("owner").remove("revision").remove("seen").apply()
+        private fun clearDelivery(context: Context, prefs: SharedPreferences) {
+            prefs.edit().putBoolean("enabled", enabled(context, prefs)).remove("owner").remove("revision").remove("seen").apply()
         }
 
         fun clear(context: Context) = synchronized(deliveryLock) {
             generation++
-            clearDelivery(preferences(context))
+            clearDelivery(context, preferences(context))
             WorkManager.getInstance(context).cancelUniqueWork(IMMEDIATE)
             context.getSystemService(NotificationManager::class.java).cancelAll()
         }

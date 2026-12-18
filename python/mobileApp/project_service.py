@@ -187,7 +187,7 @@ def create_offline_pdf(upload, user, draft_json, files):
             sector['created_by'] = user.get_username()
     display_settings = clean_display(draft.get('display_settings', {}))
     plan = PdfPlan(name=name.strip(), size=upload.size, pages=pages, sectors=sectors,
-                   display_settings=display_settings, imported_by=user, owner_username=user.get_username())
+                   display_settings=display_settings, imported_by=user, owner_username=user.get_username(), auto_save=True)
     plan.save()
     listing = files.get('listing')
     if listing is not None:
@@ -216,8 +216,7 @@ def create_offline_pdf(upload, user, draft_json, files):
 
 def import_shared_project(plan, source, markers, books, manifest, user, *, restore_maintenance=False):
     from .sectors import button_sector, clean_sectors
-    if restore_maintenance and isinstance(manifest.get('auto_save'), bool):
-        plan.auto_save = manifest['auto_save']
+    plan.auto_save = True
     plan.sectors = clean_sectors(manifest.get('sectors', []), pages=len(plan.pages))
     from .button_descriptions import imported_details
     from .display_settings import clean_display
@@ -341,7 +340,7 @@ def import_downloaded_project(manifest, source, book_content, user, *, restore_m
         if not isinstance(marker.get('label', ''), str) or len(marker.get('label', '')) > 120:
             raise ValidationError('El nombre de un botón no es válido.')
 
-    plan = PdfPlan(name=name, size=len(source), imported_by=user, owner_username=user.get_username(), pages=pages)
+    plan = PdfPlan(name=name, size=len(source), imported_by=user, owner_username=user.get_username(), pages=pages, auto_save=True)
     try:
         return import_shared_project(plan, source, markers, books, manifest, user, restore_maintenance=restore_maintenance)
     except Exception:
@@ -421,7 +420,7 @@ def import_project(upload, user, *, restore_maintenance=False):
     except (BadZipFile, KeyError, ValueError, TypeError, OSError, RuntimeError, UnicodeError, EOFError, ZlibError) as exc:
         raise ValidationError('El proyecto está dañado o incompleto.') from exc
 
-    plan = PdfPlan(name=name, size=len(source), imported_by=user, owner_username=user.get_username(), pages=pages)
+    plan = PdfPlan(name=name, size=len(source), imported_by=user, owner_username=user.get_username(), pages=pages, auto_save=True)
     if manifest['version'] == 3:
         try:
             return import_shared_project(plan, source, markers, books, manifest, user, restore_maintenance=restore_maintenance)

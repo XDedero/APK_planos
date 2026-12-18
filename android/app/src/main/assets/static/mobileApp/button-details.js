@@ -75,6 +75,7 @@
               <h3 class="h6 mb-2">Última mantención confirmada</h3>
               <p class="small mb-1"><strong id="buttonDetailsMaintenanceResultTitle"></strong> · <time id="buttonDetailsMaintenanceResultDate"></time></p>
               <p id="buttonDetailsMaintenanceResultDescription" class="small text-break mb-0" style="white-space: pre-wrap"></p>
+              <div id="buttonDetailsMaintenanceResultParts" class="small mt-2" hidden></div>
             </section>
             <section id="buttonDetailsDefectSummary" class="border rounded p-3 mb-3" hidden>
               <h3 class="h6 mb-1">Desperfectos</h3>
@@ -263,6 +264,28 @@
             byId('MaintenanceResultDescription').textContent = latest.description;
             byId('MaintenanceResultDate').dateTime = latest.performed_on;
             byId('MaintenanceResultDate').textContent = window.buttonMaintenanceForm.formatDate(latest.performed_on);
+            const partsBox = byId('MaintenanceResultParts');
+            if (partsBox) {
+                const used = Array.isArray(latest.used_parts) ? latest.used_parts : [];
+                partsBox.replaceChildren();
+                if (used.length) {
+                    const heading = document.createElement('strong');
+                    heading.className = 'd-block mb-1';
+                    heading.textContent = 'Repuestos utilizados';
+                    const list = document.createElement('ul');
+                    list.className = 'spare-usage-list mb-0';
+                    for (const item of used) {
+                        const li = document.createElement('li');
+                        const code = item.code ? ` (${item.code})` : '';
+                        li.textContent = `${item.name}${code} ×${item.quantity}`;
+                        list.append(li);
+                    }
+                    partsBox.append(heading, list);
+                    partsBox.hidden = false;
+                } else {
+                    partsBox.hidden = true;
+                }
+            }
         }
         const warning = byId('MaintenanceStatus');
         warning.textContent = data?.maintenance?.overdue ? 'Por favor realizar mantención'

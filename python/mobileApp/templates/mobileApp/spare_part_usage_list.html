@@ -1,0 +1,10 @@
+﻿{% if parts %}
+  <div class="mb-2">
+    <strong class="small d-block mb-1">{{ label|default:'Repuestos utilizados' }}</strong>
+    <ul class="spare-usage-list">
+      {% for part in parts %}
+        <li>{{ part.name }}{% if part.code %} ({{ part.code }}){% endif %} · <strong>×{{ part.quantity }}</strong>{% if part.category_name %} · <span class="text-secondary">{{ part.category_name }}</span>{% endif %}</li>
+      {% endfor %}
+    </ul>
+  </div>
+{% endif %}

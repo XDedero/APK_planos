@@ -342,7 +342,7 @@ def update_piece(request, piece_id):
     try:
         data = json_body(request)
         with transaction.atomic():
-            record = get_object_or_404(SavedPiece.objects.select_for_update().select_related('workbook'), pk=piece_id)
+            record = get_object_or_404(SavedPiece.objects.select_for_update(of=('self',)).select_related('workbook'), pk=piece_id)
             expected = positive_integer(data.get('piece_revision'), 'Versión de la pieza')
             if expected != record.workbook.revision:
                 raise RegistrationConflict('La pieza cambió. Cierre esta ficha y vuelva a pulsar Modificar para cargar la versión actual.')
@@ -389,7 +389,7 @@ def delete_piece(request, piece_id):
     try:
         data = json_body(request)
         with transaction.atomic():
-            record = get_object_or_404(SavedPiece.objects.select_for_update().select_related('workbook'), pk=piece_id)
+            record = get_object_or_404(SavedPiece.objects.select_for_update(of=('self',)).select_related('workbook'), pk=piece_id)
             if positive_integer(data.get('revision'), 'Versión de la pieza') != record.workbook.revision:
                 raise RegistrationConflict('La pieza cambió. Actualice el catálogo antes de eliminarla.')
             PieceDeletion.objects.get_or_create(pk=record.uuid)

@@ -278,4 +278,112 @@ with tempfile.TemporaryDirectory(prefix='planos-inbox-smoke-', ignore_cleanup_er
         _, user_b_html = call('/notificaciones/')
     assert 'data-cached="0"' in user_b_html and 'Notificación 106' not in user_b_html
 
-    print('PASS: local-first inbox open, worker pre-warm, async merge, instant dismiss, race protection, background sync & account isolation.')
+    # 12. Empty optional file uploads (maintenance & repair) must NOT trigger 5 MB validation error.
+    from django.core.exceptions import ValidationError
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from mobileApp.maintenance_storage import MAX_IMAGE_BYTES, prepared_images
+    try:
+        prepared_images([SimpleUploadedFile('empty.jpg', b'', content_type='image/jpeg')])
+        raise AssertionError('Expected ValidationError for empty image')
+    except ValidationError as exc:
+        assert 'vacía' in str(exc) and '5 MB' not in str(exc), str(exc)
+    try:
+        prepared_images([SimpleUploadedFile('big.jpg', b'x' * (MAX_IMAGE_BYTES + 1), content_type='image/jpeg')])
+        raise AssertionError('Expected ValidationError for oversized image')
+    except ValidationError as exc:
+        assert '5 MB' in str(exc), str(exc)
+
+    worker_b = {
+        'principal_id': 'worker-b', 'company_id': company_b, 'username': 'worker_b',
+        'rut': '22222222-2', 'first_name': 'Carla', 'last_name': 'Operaria', 'role': 'worker',
+        'primary_administrator': False, 'company_name': 'Empresa B', 'base_color': '#123456',
+    }
+    with patch('android_runtime.engine.secret_store'), patch(
+        'android_runtime.cloud.request',
+        side_effect=lambda p, *a, **kw: (
+            {'user': worker_b, 'access_token': 'tok-w', 'offline_until': time.time() + 86400}
+            if p == '/auth/login' else {'users': [], 'categories': []}
+        ),
+    ):
+        call('/api/auth/logout/', {})
+        call('/api/auth/login/', {'username': '22222222-2', 'password': 'pw'})
+
+    empty_up = engine.upload_root() / '00000000000000000000000000000001'
+    empty_up.write_bytes(b'')
+    maint_req = {
+        'url': 'https://appassets.androidplatform.net/notificaciones/777/mantencion/',
+        'method': 'POST',
+        'multipart': [
+            {'name': 'title', 'value': 'Mantención sin foto'},
+            {'name': 'description', 'value': 'Sin archivo adjunto'},
+            {'name': 'used_parts', 'value': '[]'},
+            {'name': 'images', 'file': empty_up.name, 'filename': '', 'type': 'application/octet-stream'},
+        ],
+    }
+    maint_res = json.loads(engine.dispatch(json.dumps(maint_req)))
+    assert maint_res['status'] in (200, 202), maint_res
+
+    empty_up2 = engine.upload_root() / '00000000000000000000000000000002'
+    empty_up2.write_bytes(b'')
+    repair_id = str(uuid4())
+    repair_req = {
+        'url': f'https://appassets.androidplatform.net/notificaciones/arreglos/{repair_id}/informar/',
+        'method': 'POST',
+        'multipart': [
+            {'name': 'attempt', 'value': '0'},
+            {'name': 'title', 'value': 'Arreglo sin foto'},
+            {'name': 'description', 'value': 'Sin adjunto'},
+            {'name': 'used_parts', 'value': '[]'},
+            {'name': 'images', 'file': empty_up2.name, 'filename': 'documento', 'type': 'application/octet-stream'},
+        ],
+    }
+    with patch('android_runtime.publication.synchronize', return_value={'retry': True, 'syncing': False, 'count': 1}):
+        repair_res = json.loads(engine.dispatch(json.dumps(repair_req)))
+    assert repair_res['status'] in (200, 202), repair_res
+    assert '5 MB' not in repair_res.get('text', ''), repair_res
+
+    import subprocess
+    transport_check = r"""
+    const fs = require('node:fs');
+    const vm = require('node:vm');
+    const assert = require('node:assert/strict');
+    let sentMultipart = null;
+    class FakeBlob { constructor() { this.size = 0; this.type = 'application/octet-stream'; } }
+    class FakeFile extends FakeBlob { constructor(parts, name, opts = {}) { super(); this.name = name; this.size = 0; this.type = opts.type || ''; } }
+    class FakeFormData {
+      constructor(entries) { this._entries = entries; }
+      entries() { return this._entries[Symbol.iterator](); }
+      get(k) { const found = this._entries.find(([n]) => n === k); return found ? found[1] : null; }
+    }
+    const env = {
+      console, Map, Set, URL, Event: class { constructor(t){ this.type = t; } },
+      CustomEvent: class { constructor(t){ this.type = t; } },
+      Headers: class { constructor() {} [Symbol.iterator]() { return [][Symbol.iterator](); } }, Response: class { constructor(b, o){ this.status = o.status; this.text = b; } },
+      Request: class {}, DOMException: Error, File: FakeFile, Blob: FakeBlob, FormData: FakeFormData,
+      URLSearchParams, crypto: { randomUUID: () => '11111111-1111-4111-8111-111111111111' },
+      location: { origin: 'https://appassets.androidplatform.net', href: 'https://appassets.androidplatform.net/' },
+      navigator: { onLine: true },
+      PlanosNative: { postMessage(raw) {
+        const msg = JSON.parse(raw);
+        sentMultipart = msg.request.multipart;
+        this.onmessage({ data: JSON.stringify({ id: msg.id, result: { status: 202, headers: {}, text: '{"url":"/notificaciones/"}' } }) });
+      } },
+      document: { addEventListener() {}, querySelectorAll: () => [], querySelector: () => null },
+      fetch: async () => ({}),
+      dispatchEvent() {},
+    };
+    env.window = env;
+    vm.createContext(env);
+    vm.runInContext(fs.readFileSync('web/native/transport.js', 'utf8'), env);
+    const fd = new FakeFormData([['title', 'Ok'], ['images', new FakeFile([], '')]]);
+    env.fetch('/notificaciones/1/mantencion/', { method: 'POST', body: fd }).then(() => {
+      assert.deepEqual(sentMultipart, [{ name: 'title', value: 'Ok' }]);
+      console.log('TRANSPORT_EMPTY_FILE_SKIP_OK');
+    });
+    """
+    proc = subprocess.run(['node', '-e', transport_check], cwd=str(ROOT), capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise AssertionError(f'{proc.stdout}\n{proc.stderr}')
+    assert 'TRANSPORT_EMPTY_FILE_SKIP_OK' in proc.stdout
+
+    print('PASS: local-first inbox open, worker pre-warm, async merge, instant dismiss, race protection, background sync, empty file handling & account isolation.')

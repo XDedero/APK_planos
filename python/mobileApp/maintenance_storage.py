@@ -32,7 +32,9 @@ def prepared_images(uploads):
         raise ValidationError('Puedes adjuntar hasta 3 imágenes.')
     images = []
     for upload in uploads:
-        if not 0 < upload.size <= MAX_IMAGE_BYTES:
+        if upload.size <= 0:
+            raise ValidationError('La imagen seleccionada está vacía.')
+        if upload.size > MAX_IMAGE_BYTES:
             raise ValidationError('Cada imagen debe pesar hasta 5 MB.')
         try:
             with Image.open(upload, formats=['JPEG', 'PNG', 'WEBP']) as source:

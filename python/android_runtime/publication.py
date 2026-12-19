@@ -2,6 +2,7 @@
 from collections import OrderedDict
 import copy,hashlib,json,logging,shutil,tempfile,threading,zipfile
 from pathlib import Path
+from uuid import uuid4
 from django.db.models import Q
 from .cloud import CloudError,SessionClient
 
@@ -146,7 +147,22 @@ def _synchronize(work,only_ids):
                 operation.save(using=alias, update_fields=['state', 'error'])
                 continue
             if operation.kind!='project':raise CloudError('Esta sincronización no es un guardado de plano. Se conserva pendiente para revisar su adaptación.',409)
-            receipt=publish_project(operation,work,client,progress,first_attempt=(operation.attempts<=1))
+            pub_meta={}
+            try:
+                receipt=publish_project(operation,work,client,progress,first_attempt=(operation.attempts<=1),out_meta=pub_meta)
+            except CloudError as first_exc:
+                err_lower=str(first_exc).lower()
+                is_cloud_drift=(first_exc.status==409 and ('cambió en la nube' in err_lower or 'cambió antes de iniciar la subida' in err_lower))
+                if not is_cloud_drift or int(operation.payload.get('rebase_attempts') or 0)>=2:
+                    raise
+                rebased=_try_rebase_project_operation(operation,work,client,alias,progress)
+                if not rebased:
+                    raise
+                operation.refresh_from_db(using=alias)
+                target=(SavedProject.objects.using(alias).filter(pk=operation.payload.get('saved_id'),saved_at=operation.payload.get('saved_at'))
+                        if operation.kind=='project' else SavedProject.objects.using(alias).none())
+                pub_meta={}
+                receipt=publish_project(operation,work,client,progress,first_attempt=True,out_meta=pub_meta)
             prior_ref=RemoteReference.objects.using(alias).filter(pk=operation.entity).first()
             merged_meta=dict(prior_ref.metadata or {}) if prior_ref and isinstance(prior_ref.metadata,dict) else {}
             merged_meta.update(receipt)
@@ -156,6 +172,7 @@ def _synchronize(work,only_ids):
             if src_info.get('md5Checksum'):merged_meta['source_md5']=src_info['md5Checksum']
             if src_info.get('size'):merged_meta['source_size']=int(src_info['size'])
             if wb_info.get('md5Checksum'):merged_meta['workbook_md5']=wb_info['md5Checksum']
+            if pub_meta.get('sync_base'):merged_meta['sync_base']=pub_meta['sync_base']
             RemoteReference.objects.using(alias).update_or_create(pk=operation.entity,defaults={'revision':receipt['revision'],'metadata':merged_meta})
             target.update(cloud_status='synced',cloud_stage='done',cloud_progress=100,cloud_error='',cloud_receipt=receipt)
             PdfPlan.objects.using(alias).filter(
@@ -206,9 +223,164 @@ def _file_hashes(path):
             size+=len(chunk)
     return {'size':size,'sha256':sha.hexdigest(),'md5':md5.hexdigest()}
 
-def publish_project(operation,work=None,client=None,progress=lambda *_:None,first_attempt=False):
+def _try_rebase_project_operation(operation, work, client, alias, progress):
+    """Attempt a collision-free 3-way rebase onto the latest cloud revision."""
+    from django.db import connections, transaction
+    from django.utils import timezone
+    from mobileApp.file_content import write_content
+    from mobileApp.models import PdfPlan, SavedProject
+    from mobileApp.project_service import export_project
+    from . import engine
+    from .models import RemoteReference
+    from .sync import fetch_project_update, merge_project_conflict
+    from .views import _apply_remote_live_snapshot, _open_project_lock
+
+    logger = logging.getLogger(__name__)
+    payload = operation.payload or {}
+    prior_ref = RemoteReference.objects.using(alias).filter(pk=operation.entity).first()
+    if prior_ref is None or not isinstance(prior_ref.metadata, dict):
+        return False
+    base_snapshot = prior_ref.metadata.get('sync_base')
+    if not isinstance(base_snapshot, dict):
+        return False
+    plan = PdfPlan.objects.using(alias).select_related('workbook').filter(
+        pk=payload.get('plan_id'), draft_of__isnull=True,
+    ).first()
+    if plan is None:
+        return False
+    cloud_id = prior_ref.metadata.get('id') or prior_ref.metadata.get('source') or plan.cloud_origin
+    if not cloud_id:
+        return False
+
+    media = Path(work['media']).resolve()
+    archive = (media / payload['content']).resolve()
+    if not archive.is_relative_to(media) or not archive.is_file():
+        return False
+    try:
+        with zipfile.ZipFile(archive) as package:
+            local_manifest = json.loads(package.read('manifest.json'))
+            if local_manifest.get('kind') != 'pdf':
+                return False
+            local_book_bytes = package.read('workbooks/w1.xlsx')
+            source_info = _file_hashes(archive)
+            with tempfile.TemporaryDirectory(prefix='planos-rebase-src-') as src_tmp:
+                src_path = Path(src_tmp) / 'source.pdf'
+                with package.open(local_manifest['source']) as src_stream, src_path.open('wb') as out_stream:
+                    shutil.copyfileobj(src_stream, out_stream)
+                local_source_info = _file_hashes(src_path)
+    except (zipfile.BadZipFile, KeyError, ValueError, OSError):
+        logger.warning('Auto-rebase skipped: unreadable local archive for %s', operation.entity, exc_info=True)
+        return False
+
+    try:
+        remote_item = client.request('/projects/' + cloud_id, timeout=15)
+    except CloudError:
+        return False
+    if not remote_item or not remote_item.get('can_edit'):
+        return False
+    remote_rev = remote_item.get('revision') or ''
+    if not remote_rev or remote_rev == payload.get('base_revision'):
+        return False
+    remote_src_meta = remote_item.get('sourceMetadata') or {}
+    remote_src_md5 = str(remote_item.get('source_md5') or remote_src_meta.get('md5Checksum') or '').lower()
+    remote_src_size = int(remote_item.get('source_size') or remote_src_meta.get('size') or 0)
+    if remote_src_md5 and remote_src_md5 != local_source_info['md5']:
+        return False
+    if remote_src_size and remote_src_size != local_source_info['size']:
+        return False
+
+    progress('preparing', 15)
+    with tempfile.TemporaryDirectory(prefix='planos-rebase-') as tmp:
+        try:
+            update_meta = fetch_project_update(
+                remote_item, tmp, previous=plan, reference=prior_ref, client=client.request,
+            )
+        except Exception:
+            logger.warning('Auto-rebase fetch failed for %s', operation.entity, exc_info=True)
+            return False
+        if update_meta.get('source_bytes') is not None:
+            return False
+        remote_manifest = update_meta.get('manifest')
+        remote_book_bytes = update_meta.get('book_bytes')
+        if remote_book_bytes is None:
+            if not plan.workbook_id:
+                return False
+            try:
+                remote_book_bytes = bytes(plan.workbook.content)
+            except OSError:
+                return False
+
+    merged = merge_project_conflict(
+        base_snapshot, local_manifest, local_book_bytes, remote_manifest, remote_book_bytes,
+        edit_sector_id=payload.get('edit_sector_id', ''),
+    )
+    if merged is None:
+        return False
+    merged_manifest, merged_book_bytes = merged
+
+    directory = media.parent
+    try:
+        with engine.account_scope(directory) as active:
+            if not active:
+                return False
+            try:
+                with _open_project_lock(operation.entity), transaction.atomic():
+                    fresh_plan = PdfPlan.objects.select_for_update().filter(
+                        pk=plan.pk, draft_of__isnull=True,
+                    ).first()
+                    user = engine.current_user()
+                    if fresh_plan is None or user is None:
+                        return False
+                    _apply_remote_live_snapshot(
+                        fresh_plan, remote_item, merged_manifest, None, merged_book_bytes, user,
+                        source_md5=local_source_info['md5'],
+                        source_size=local_source_info['size'],
+                        workbook_md5='',
+                        allow_unsynced=True,
+                    )
+                    fresh_plan.refresh_from_db()
+                    new_archive = export_project('pdf', fresh_plan)
+                    saved_row = SavedProject.objects.filter(pk=payload.get('saved_id')).first()
+                    if saved_row is not None:
+                        saved_row.name = fresh_plan.name
+                        saved_row.content = new_archive
+                        saved_row.saved_at = timezone.now()
+                        saved_row.cloud_status = 'pending'
+                        saved_row.cloud_stage = 'preparing'
+                        saved_row.cloud_progress = 20
+                        saved_row.cloud_error = ''
+                        saved_row._skip_cloud_queue = True
+                        saved_row.save()
+                        new_content_ref = saved_row.__dict__['content']
+                        new_saved_at = saved_row.saved_at.isoformat()
+                    else:
+                        new_content_ref = write_content(new_archive, 'planproj')
+                        new_saved_at = payload.get('saved_at', '')
+                    operation.payload = {
+                        **payload,
+                        'name': fresh_plan.name,
+                        'content': new_content_ref,
+                        'saved_at': new_saved_at,
+                        'base_revision': remote_rev,
+                        'cloud_operation_id': str(uuid4()),
+                        'rebase_attempts': int(payload.get('rebase_attempts') or 0) + 1,
+                    }
+                    operation.error = ''
+                    operation.save(using='default', update_fields=['payload', 'error'])
+            finally:
+                connections.close_all()
+    except Exception:
+        logger.warning('Auto-rebase apply failed for %s', operation.entity, exc_info=True)
+        return False
+    logger.info('Auto-rebase succeeded for %s onto %s', operation.entity, remote_rev)
+    return True
+
+
+def publish_project(operation,work=None,client=None,progress=lambda *_:None,first_attempt=False,out_meta=None):
     from .portable import attach_manifest
+    from .sync import manifest_sync_snapshot
     from mobileApp.project_service import validate_pdf_source
+    from mobileApp.xlsx_package import sheet_revisions_bytes
     work=work or context();client=client or SessionClient(work['session']);payload=operation.payload
     progress('preparing',10)
     media=Path(work['media']).resolve();archive=(media/payload['content']).resolve()
@@ -241,9 +413,12 @@ def publish_project(operation,work=None,client=None,progress=lambda *_:None,firs
                 with _SOURCE_META_LOCK:
                     _SOURCE_META_CACHE[cache_key]={'info':dict(source_info),'pages':pages}
                     if len(_SOURCE_META_CACHE)>16:_SOURCE_META_CACHE.popitem(last=False)
+        if out_meta is not None:
+            out_meta['sync_base']=manifest_sync_snapshot(manifest,sheet_hashes=sheet_revisions_bytes(book_path.read_bytes()))
         attach_manifest(book_path,manifest,source_path,operation.entity,source_sha256=source_info['sha256'])
         book_info=_file_hashes(book_path)
-        begin=client.request('/publications/begin',{'protocol':2,'operation_id':str(operation.pk),'project_key':operation.entity,
+        cloud_op_id=str(payload.get('cloud_operation_id') or operation.pk)
+        begin=client.request('/publications/begin',{'protocol':2,'operation_id':cloud_op_id,'project_key':operation.entity,
             'base_revision':payload.get('base_revision',''),'name':payload['name'],'kind':payload['kind'],
             **({'edit_sector_id': payload['edit_sector_id']} if payload.get('edit_sector_id') else {}),
             'manifest':manifest,'pages':pages,'files':{'source':source_info,'workbook':book_info}})
@@ -257,7 +432,7 @@ def publish_project(operation,work=None,client=None,progress=lambda *_:None,firs
             upload_file(begin,'source',source_path,client,lambda ratio:progress('pdf',int(15+ratio*35)),resume=resume_upload)
         upload_file(begin,'workbook',book_path,client,lambda ratio:progress('excel',int((50 if not skip_source else 20)+ratio*(35 if not skip_source else 65))),resume=resume_upload)
         progress('database',95)
-        return client.request('/publications/commit',{'operation_id':str(operation.pk)})
+        return client.request('/publications/commit',{'operation_id':cloud_op_id})
 
 def upload_file(begin,role,path,client,progress=lambda *_:None,*,resume=True):
     route='/publications/'+str(begin['operation_id'])+'/upload/'+role

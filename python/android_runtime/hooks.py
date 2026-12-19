@@ -283,7 +283,7 @@ def android_recipient_catalog(*, include_rut=False):
 def saved_project(sender, instance, **kwargs):
     from .models import PendingOperation, RemoteReference
     from .engine import principal
-    if not principal:
+    if not principal or getattr(instance, '_skip_cloud_queue', False):
         return
     plan=instance.pdf_plan if instance.pdf_plan_id else instance.cad_plan
     key=plan.cloud_key

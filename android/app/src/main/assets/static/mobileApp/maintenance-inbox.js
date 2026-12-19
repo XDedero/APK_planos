@@ -172,9 +172,9 @@
         }
     }
 
-    async function refreshInbox({ preload = false, force = false } = {}) {
+    async function refreshInbox({ preload = false, force = false, ignoreWriting = false } = {}) {
         const user = userId();
-        if (!user || pending || submitting || (!preload && !visible()) || writing()) return;
+        if (!user || pending || submitting || (!preload && !visible()) || (!ignoreWriting && writing())) return;
         if (reading) {
             if (force) forceQueued = true;
             return;
@@ -194,7 +194,7 @@
                 const template = document.createElement('template');
                 template.innerHTML = await response.text();
                 const next = template.content.querySelector('[data-inbox-content]');
-                if (!current() || submitting || writing()) return;
+                if (!current() || submitting || (!ignoreWriting && writing())) return;
                 if (!applyContentNode(next, user)) throw new Error('No se pudo cargar el buzón.');
                 content = body.firstElementChild;
                 if (isColdContent(content)) showStatus('Cargando notificaciones del servidor…');
@@ -205,7 +205,7 @@
                 syncUrl.searchParams.set('revision', content?.dataset.revision || '');
                 const syncResponse = await fetch(syncUrl, options);
                 const syncData = await syncResponse.json().catch(() => null);
-                if (!current() || submitting || writing()) return;
+                if (!current() || submitting || (!ignoreWriting && writing())) return;
                 if (!syncResponse.ok || !syncData) {
                     const message = syncData?.error || 'No se pudo cargar el buzón.';
                     setEmptyPlaceholder(content, message);
@@ -242,7 +242,7 @@
                 const changesUrl = new URL(inbox.dataset.changesUrl, location.origin);
                 changesUrl.searchParams.set('revision', content.dataset.revision || '');
                 const check = await fetch(changesUrl, options);
-                if (check.ok && (await check.json()).changed && current() && !writing()) {
+                if (check.ok && (await check.json()).changed && current() && (ignoreWriting || !writing())) {
                     const url = new URL(panel && opener ? opener.href : location.href, location.origin);
                     url.searchParams.set('partial', '1');
                     const response = await fetch(url, options);
@@ -250,7 +250,7 @@
                         const template = document.createElement('template');
                         template.innerHTML = await response.text();
                         const next = template.content.querySelector('[data-inbox-content]');
-                        if (current() && !submitting && !writing()) applyContentNode(next, user);
+                        if (current() && !submitting && (ignoreWriting || !writing())) applyContentNode(next, user);
                     }
                 }
             }
@@ -399,7 +399,12 @@
 
     document.addEventListener('planos-inbox-refresh', () => {
         submitting = false;
-        refreshInbox({ force: true });
+        for (const dialog of body.querySelectorAll('dialog[open]')) dialog.close();
+        for (const details of body.querySelectorAll('details[open]')) details.open = false;
+        refreshInbox({ force: true, ignoreWriting: true });
+    });
+    document.addEventListener('planos-inbox-submit-error', () => {
+        submitting = false;
     });
     const channel = window.appStartupSession?.channel ||
         (typeof BroadcastChannel === 'function' ? new BroadcastChannel('planos-auth-session') : null);

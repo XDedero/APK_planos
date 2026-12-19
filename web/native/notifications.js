@@ -89,6 +89,11 @@
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || 'No se pudo confirmar la operación.');
       if (!isDismiss) {
+        const modal = form.closest?.('dialog');
+        if (modal && modal.id !== 'inboxPanel' && modal.open) modal.close();
+        const details = form.closest?.('details');
+        if (details) details.open = false;
+        if (typeof form.reset === 'function') form.reset();
         const panel = document.getElementById('inboxPanel');
         const nextUrl = result?.url ? new URL(result.url, location.origin) : null;
         if (panel?.open && nextUrl?.pathname === '/notificaciones/') {
@@ -108,6 +113,7 @@
         status.textContent = error.message;
         (card || form).append(status);
       } else {
+        document.dispatchEvent(new CustomEvent('planos-inbox-submit-error'));
         status.textContent = error.message;
         form.append(status);
       }

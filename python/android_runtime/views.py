@@ -303,7 +303,8 @@ def discard_operation(request, operation_id):
     payload = operation.payload or {}
     plan_id = payload.get('plan_id')
     with transaction.atomic():
-        PendingOperation.objects.filter(pk=operation.pk, state='conflict').delete()
+        PendingOperation.objects.filter(entity=entity, state='conflict').delete()
+        PendingOperation.objects.filter(entity=entity, kind='project', state='pending', attempts=0).delete()
         remaining = PendingOperation.objects.filter(entity=entity).exclude(state='done').exists()
         if not remaining:
             SavedProject.objects.filter(pdf_plan__cloud_key=entity).update(
@@ -697,6 +698,7 @@ def open_project(request,pdf_id):
                             saved_row.cloud_error = ''
                             saved_row.cloud_stage = 'done'
                             saved_row.cloud_progress = 100
+                            saved_row._skip_cloud_queue = True
                             saved_row.save()
                     else:
                         if archive is not None:
@@ -720,6 +722,7 @@ def open_project(request,pdf_id):
                             item,
                             previous_meta=(reference.metadata if reference else None),
                             plan=plan,
+                            manifest=manifest,
                             source_md5=update_meta.get('source_md5', ''),
                             source_size=update_meta.get('source_size', 0),
                             workbook_md5=update_meta.get('workbook_md5', ''),
@@ -840,21 +843,33 @@ def project_version(request,kind,plan_id):
             plan.drafts.filter(draft_dirty=False).delete()
     saved=SavedProject.objects.filter(**{'pdf_plan_id' if kind=='pdf' else 'cad_plan_id':plan.pk}).first()
     current=saved.saved_at.isoformat() if saved else ''
-    result={'stale':bool(request.GET.get('version') and current and request.GET['version']!=current),
-            'remote':False,'latest_version':current,'auto_save':True,
-            'live_revision':live_plans.revision_token(request.user, plan),
-            'refresh_url':reverse('refresh_project',args=[kind,plan.pk]),'verified':True}
-    has_pending=PendingOperation.objects.filter(entity=plan.cloud_key).exclude(state__in=['done','conflict']).exists()
-    if kind=='pdf' and plan.cloud_origin:
+    conflict_op = PendingOperation.objects.filter(
+        entity=plan.cloud_key, kind='project', state='conflict',
+    ).order_by('-created_at').first()
+    has_pending = PendingOperation.objects.filter(entity=plan.cloud_key).exclude(state__in=['done', 'conflict']).exists()
+    result = {
+        'stale': bool(request.GET.get('version') and current and request.GET['version'] != current),
+        'remote': False, 'latest_version': current, 'auto_save': True,
+        'live_revision': live_plans.revision_token(request.user, plan),
+        'refresh_url': reverse('refresh_project', args=[kind, plan.pk]), 'verified': True,
+        'has_conflict': bool(conflict_op),
+        'conflict_error': conflict_op.error if conflict_op else '',
+        'conflict_operation_id': str(conflict_op.pk) if conflict_op else None,
+        'conflict_discard_url': (f'/api/native/operations/{conflict_op.pk}/discard/' if conflict_op else None),
+    }
+    if conflict_op:
+        result['stale'] = False
+        result['remote'] = False
+    elif kind == 'pdf' and plan.cloud_origin:
         try:
-            item=remote('/projects/'+plan.cloud_origin+'?meta=version',timeout=6)
+            item = remote('/projects/' + plan.cloud_origin + '?meta=version', timeout=6)
             cache_project_grant(item, request.user, plan)
             if not has_pending:
-                previous=RemoteReference.objects.filter(pk=plan.cloud_key).first()
-                result['remote']=bool(previous and not _same_remote_state(previous, item, allow_legacy=True))
-                result['stale']=result['remote'] if request.GET.get('live') == '1' else (result['stale'] or result['remote'])
+                previous = RemoteReference.objects.filter(pk=plan.cloud_key).first()
+                result['remote'] = bool(previous and not _same_remote_state(previous, item, allow_legacy=True))
+                result['stale'] = result['remote'] if request.GET.get('live') == '1' else (result['stale'] or result['remote'])
         except CloudError as exc:
-            result.update(verified=False,warning=str(exc))
+            result.update(verified=False, warning=str(exc))
     elif request.GET.get('live') == '1':
         result['stale'] = False
     return JsonResponse(result)
@@ -867,7 +882,9 @@ def refresh_project(request,kind,plan_id):
     from .cloud import request as remote
     plan=get_plan(kind,plan_id)
     if plan.draft_of_id:plan=plan.draft_of
+    conflict_exists = False
     if kind=='pdf' and plan.cloud_origin:
+        conflict_exists = PendingOperation.objects.filter(entity=plan.cloud_key, state='conflict').exists()
         if PendingOperation.objects.filter(entity=plan.cloud_key).exclude(state='done').exists():
             plan_already_current=True
         else:
@@ -887,11 +904,13 @@ def refresh_project(request,kind,plan_id):
     from mobileApp.views import plan_data
     from mobileApp.authorization import capabilities
     data=pdf_data(plan) if kind=='pdf' else plan_data(plan,detail=True);data['permissions']=capabilities(request.user,plan)
-    return JsonResponse({'plan':data,'warning':''})
+    warning = 'Hay cambios locales en conflicto con la nube. Actualiza el plano desde la nube.' if conflict_exists else ''
+    return JsonResponse({'plan':data,'warning':warning})
 
 
 def _apply_remote_live_snapshot(plan, item, manifest, source_bytes, book_bytes, user, live_info=None,
-                                *, edge_sheet_hashes=None, source_md5='', source_size=0, workbook_md5=''):
+                                *, edge_sheet_hashes=None, source_md5='', source_size=0, workbook_md5='',
+                                allow_unsynced=False):
     from django.core.files.uploadedfile import SimpleUploadedFile
     from django.utils import timezone
     from mobileApp import live_plans
@@ -925,7 +944,7 @@ def _apply_remote_live_snapshot(plan, item, manifest, source_bytes, book_bytes, 
 
     with transaction.atomic():
         plan = PdfPlan.objects.select_for_update().filter(pk=plan.pk).first()
-        if plan is None or _has_unsynced_project_changes(plan):
+        if plan is None or (not allow_unsynced and _has_unsynced_project_changes(plan)):
             return
         for marker_item in manifest.get('markers', []):
             identifier, name = marker_item.get('category_id'), marker_item.get('category_name')
@@ -1102,6 +1121,7 @@ def _apply_remote_live_snapshot(plan, item, manifest, source_bytes, book_bytes, 
             item,
             previous_meta=(existing_ref.metadata if existing_ref else None),
             plan=plan,
+            manifest=manifest,
             source_md5=source_md5,
             source_size=source_size,
             workbook_md5=workbook_md5,
@@ -1236,7 +1256,7 @@ def _schedule_remote_live_poll(plan_id, cloud_id, cloud_key):
         try:
             _poll_remote_live_once(directory, plan_id, cloud_id, cloud_key)
         except Exception:
-            logging.getLogger(__name__).debug('Remote live poll failed for %s', cloud_key, exc_info=True)
+            logging.getLogger(__name__).warning('Remote live poll failed for %s', cloud_key, exc_info=True)
         finally:
             connections.close_all()
             with _live_poll_lock:

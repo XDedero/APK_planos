@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json,logging,tempfile,zipfile
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 from zipfile import BadZipFile
 from .cloud import request,CloudError
 from .publication import synchronize,publish_project,upload_file
@@ -391,7 +391,330 @@ def fetch_project_update(item, temporary, *, previous=None, reference=None, clie
     }
 
 
-def reference_metadata_for(item, *, previous_meta=None, plan=None, source_md5='', source_size=0,
+def _canonical_json(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+
+
+def _round_float(value):
+    if value is None:
+        return None
+    try:
+        return round(float(value), 6)
+    except (TypeError, ValueError):
+        return value
+
+
+def marker_identity(marker):
+    mkey = marker.get('maintenance_key')
+    if mkey:
+        return f'mk:{str(mkey).strip().lower()}'
+    sheet = str(marker.get('sheet') or '').strip()
+    if sheet:
+        return f"sh:{int(marker.get('page') or 0)}:{sheet}"
+    return (
+        f"pos:{int(marker.get('page') or 0)}:"
+        f"{_round_float(marker.get('x') or 0)}:"
+        f"{_round_float(marker.get('y') or 0)}:"
+        f"{str(marker.get('label') or '').strip()}"
+    )
+
+
+def marker_digest(marker):
+    normalized = {}
+    for key, value in marker.items():
+        if key == 'workbook':
+            continue
+        if key in ('x', 'y', 'area_radius_x', 'area_radius_y', 'button_scale'):
+            normalized[key] = _round_float(value)
+        else:
+            normalized[key] = value
+    normalized.setdefault('label', '')
+    normalized.setdefault('sheet', '')
+    normalized.setdefault('has_area', False)
+    return hashlib.sha256(_canonical_json(normalized).encode('utf-8')).hexdigest()
+
+
+def _index_markers(markers):
+    indexed = {}
+    duplicates = False
+    for raw in markers or []:
+        if not isinstance(raw, dict):
+            continue
+        uid = marker_identity(raw)
+        if uid in indexed:
+            duplicates = True
+        indexed[uid] = raw
+    return indexed, duplicates
+
+
+def _hash_json(value):
+    return hashlib.md5(_canonical_json(value).encode('utf-8')).hexdigest()
+
+
+def manifest_sync_snapshot(manifest, *, sheet_hashes=None):
+    indexed, duplicates = _index_markers((manifest or {}).get('markers') or [])
+    return {
+        'markers': {uid: marker_digest(m) for uid, m in indexed.items()},
+        'duplicate_ids': duplicates,
+        'sectors_hash': _hash_json((manifest or {}).get('sectors') or []),
+        'display_hash': _hash_json((manifest or {}).get('display_settings') or {}),
+        'name': str((manifest or {}).get('name') or ''),
+        'sheet_hashes': dict(sheet_hashes or {}),
+    }
+
+
+def plan_sync_snapshot(plan):
+    from mobileApp.button_descriptions import TemplateReader, snapshot_details
+    from mobileApp.maintenance import export_schedule
+    from mobileApp.project_service import category_data
+    from mobileApp.xlsx_package import sheet_revisions_for_document
+
+    document = plan.workbook if plan.workbook_id else None
+    markers = []
+    if document is not None:
+        with TemplateReader(document) as reader:
+            for item in plan.markers.select_related('category'):
+                markers.append({
+                    'page': item.page, 'x': item.x, 'y': item.y, 'label': item.label,
+                    'has_area': getattr(item, 'has_area', False),
+                    'area_radius_x': getattr(item, 'area_radius_x', None),
+                    'area_radius_y': getattr(item, 'area_radius_y', None),
+                    'area_color': getattr(item, 'area_color', 'rgba(59, 130, 246, 0.25)'),
+                    'workbook': 'w1' if item.sheet_name else None, 'sheet': item.sheet_name,
+                    **({'sector_id': item.sector_id} if item.sector_id is not None else {}),
+                    **category_data(item), **snapshot_details(item, reader), **export_schedule(item),
+                })
+    else:
+        for item in plan.markers.select_related('category'):
+            markers.append({
+                'page': item.page, 'x': item.x, 'y': item.y, 'label': item.label,
+                'has_area': getattr(item, 'has_area', False),
+                'area_radius_x': getattr(item, 'area_radius_x', None),
+                'area_radius_y': getattr(item, 'area_radius_y', None),
+                'area_color': getattr(item, 'area_color', 'rgba(59, 130, 246, 0.25)'),
+                'workbook': 'w1' if item.sheet_name else None, 'sheet': item.sheet_name,
+                **({'sector_id': item.sector_id} if item.sector_id is not None else {}),
+                **category_data(item), **export_schedule(item),
+            })
+    sheet_hashes = sheet_revisions_for_document(document) if document is not None else {}
+    return manifest_sync_snapshot({
+        'name': plan.name,
+        'sectors': plan.sectors or [],
+        'display_settings': plan.display_settings or {},
+        'markers': markers,
+    }, sheet_hashes=sheet_hashes)
+
+
+def merge_project_conflict(base_snapshot, local_manifest, local_book_bytes, remote_manifest, remote_book_bytes, *, edit_sector_id=''):
+    """Three-way merge non-conflicting project edits (e.g. concurrent button additions).
+
+    Returns (merged_manifest, merged_book_bytes) or None if a manual conflict decision is required.
+    """
+    from django.core.exceptions import ValidationError
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from mobileApp.project_service import MAX_PROJECT_BYTES
+    from mobileApp.views import validate_excel
+    from mobileApp.xlsx_package import (
+        append_sheet, arrange_sheets, remove_sheet, rename_sheet, sheet_names, sheet_revisions_bytes,
+    )
+
+    if not isinstance(base_snapshot, dict) or base_snapshot.get('duplicate_ids'):
+        return None
+    base_markers = base_snapshot.get('markers')
+    if not isinstance(base_markers, dict):
+        return None
+    local_markers, local_dup = _index_markers(local_manifest.get('markers') or [])
+    remote_markers, remote_dup = _index_markers(remote_manifest.get('markers') or [])
+    if local_dup or remote_dup:
+        return None
+
+    local_sectors = local_manifest.get('sectors') or []
+    remote_sectors = remote_manifest.get('sectors') or []
+    local_display = local_manifest.get('display_settings') or {}
+    remote_display = remote_manifest.get('display_settings') or {}
+    local_name = str(local_manifest.get('name') or '')
+    remote_name = str(remote_manifest.get('name') or '')
+
+    base_sectors_hash = base_snapshot.get('sectors_hash', '')
+    base_display_hash = base_snapshot.get('display_hash', '')
+    base_name = str(base_snapshot.get('name') or '')
+
+    l_sectors_ch = _hash_json(local_sectors) != base_sectors_hash
+    r_sectors_ch = _hash_json(remote_sectors) != base_sectors_hash
+    if l_sectors_ch and r_sectors_ch and _hash_json(local_sectors) != _hash_json(remote_sectors):
+        return None
+
+    l_display_ch = _hash_json(local_display) != base_display_hash
+    r_display_ch = _hash_json(remote_display) != base_display_hash
+    if l_display_ch and r_display_ch and _hash_json(local_display) != _hash_json(remote_display):
+        return None
+
+    l_name_ch = local_name != base_name
+    r_name_ch = remote_name != base_name
+    if l_name_ch and r_name_ch and local_name != remote_name:
+        return None
+
+    if edit_sector_id and (l_sectors_ch or l_display_ch or l_name_ch):
+        return None
+
+    merged_markers = []
+    added_local_markers = []
+    removed_local_sheets = set()
+    all_uids = list(dict.fromkeys([*remote_markers.keys(), *local_markers.keys(), *base_markers.keys()]))
+    for uid in all_uids:
+        in_b = uid in base_markers
+        in_l = uid in local_markers
+        in_r = uid in remote_markers
+        b_dig = base_markers.get(uid)
+        l_dig = marker_digest(local_markers[uid]) if in_l else None
+        r_dig = marker_digest(remote_markers[uid]) if in_r else None
+
+        if edit_sector_id:
+            changed_locally = (in_b != in_l) or (in_b and in_l and l_dig != b_dig)
+            if changed_locally:
+                l_sector = str(local_markers[uid].get('sector_id') or '') if in_l else ''
+                r_sector = str(remote_markers[uid].get('sector_id') or '') if in_r else ''
+                if in_l and l_sector != edit_sector_id:
+                    return None
+                if not in_l and in_r and r_sector != edit_sector_id:
+                    return None
+
+        if in_b and in_l and in_r:
+            l_ch = l_dig != b_dig
+            r_ch = r_dig != b_dig
+            if l_ch and r_ch and l_dig != r_dig:
+                return None
+            chosen = dict(local_markers[uid] if l_ch else remote_markers[uid])
+            merged_markers.append(chosen)
+        elif in_b and not in_l and in_r:
+            if r_dig != b_dig:
+                return None
+            old_sheet = str(remote_markers[uid].get('sheet') or '').strip()
+            if old_sheet:
+                removed_local_sheets.add(old_sheet)
+        elif in_b and in_l and not in_r:
+            if l_dig != b_dig:
+                return None
+        elif not in_b and in_l and not in_r:
+            added = dict(local_markers[uid])
+            added_local_markers.append(added)
+            merged_markers.append(added)
+        elif not in_b and not in_l and in_r:
+            merged_markers.append(dict(remote_markers[uid]))
+        elif not in_b and in_l and in_r:
+            if l_dig != r_dig:
+                return None
+            merged_markers.append(dict(remote_markers[uid]))
+
+    if len(merged_markers) > 5000:
+        return None
+
+    base_sheet_hashes = base_snapshot.get('sheet_hashes') or {}
+    local_sheet_hashes = sheet_revisions_bytes(local_book_bytes)
+    remote_sheet_hashes = sheet_revisions_bytes(remote_book_bytes)
+    local_sheets_meta = {
+        row['name']: dict(row)
+        for row in (local_manifest.get('sheets') or [])
+        if isinstance(row, dict) and isinstance(row.get('name'), str)
+    }
+    merged_sheets = [dict(row) for row in (remote_manifest.get('sheets') or []) if isinstance(row, dict)]
+    merged_sheets_by_name = {row['name']: row for row in merged_sheets if isinstance(row.get('name'), str)}
+    merged_book_bytes = bytes(remote_book_bytes)
+    copied_sheet_map = {}
+
+    for added in added_local_markers:
+        orig_sheet = str(added.get('sheet') or '').strip()
+        if not orig_sheet:
+            continue
+        if orig_sheet in copied_sheet_map:
+            added['sheet'] = copied_sheet_map[orig_sheet]
+            continue
+        if orig_sheet not in local_sheet_hashes:
+            return None
+        if orig_sheet not in remote_sheet_hashes:
+            merged_book_bytes, actual_name = append_sheet(merged_book_bytes, local_book_bytes, orig_sheet, requested=orig_sheet)
+            copied_sheet_map[orig_sheet] = actual_name
+            added['sheet'] = actual_name
+            meta_row = dict(local_sheets_meta.get(orig_sheet) or {
+                'name': actual_name, 'is_listing': False, 'is_primary': False, 'is_protected': False, 'listing_order': 0,
+            })
+            meta_row['name'] = actual_name
+            merged_sheets.append(meta_row)
+            merged_sheets_by_name[actual_name] = meta_row
+        elif orig_sheet not in base_sheet_hashes:
+            if local_sheet_hashes[orig_sheet] == remote_sheet_hashes[orig_sheet]:
+                copied_sheet_map[orig_sheet] = orig_sheet
+            else:
+                merged_book_bytes, actual_name = append_sheet(merged_book_bytes, local_book_bytes, orig_sheet, requested=orig_sheet)
+                copied_sheet_map[orig_sheet] = actual_name
+                added['sheet'] = actual_name
+                meta_row = dict(local_sheets_meta.get(orig_sheet) or {
+                    'name': actual_name, 'is_listing': False, 'is_primary': False, 'is_protected': False, 'listing_order': 0,
+                })
+                meta_row['name'] = actual_name
+                merged_sheets.append(meta_row)
+                merged_sheets_by_name[actual_name] = meta_row
+
+    for name in list(base_sheet_hashes.keys()):
+        if name not in local_sheet_hashes or name not in remote_sheet_hashes:
+            continue
+        l_sh_ch = local_sheet_hashes[name] != base_sheet_hashes[name]
+        r_sh_ch = remote_sheet_hashes[name] != base_sheet_hashes[name]
+        if l_sh_ch and r_sh_ch and local_sheet_hashes[name] != remote_sheet_hashes[name]:
+            return None
+        if l_sh_ch and not r_sh_ch:
+            original_order = sheet_names(merged_book_bytes)
+            merged_book_bytes, tmp_name = append_sheet(merged_book_bytes, local_book_bytes, name, requested=f'__rb_{uuid4().hex[:8]}')
+            merged_book_bytes = remove_sheet(merged_book_bytes, name)
+            merged_book_bytes = rename_sheet(merged_book_bytes, tmp_name, name)
+            if original_order:
+                merged_book_bytes = arrange_sheets(merged_book_bytes, {}, original_order)
+
+    used_sheets = {str(m.get('sheet') or '').strip() for m in merged_markers if m.get('sheet')}
+    for name in removed_local_sheets:
+        if name in used_sheets:
+            continue
+        sheet_row = merged_sheets_by_name.get(name)
+        if sheet_row and (sheet_row.get('is_listing') or sheet_row.get('is_primary') or sheet_row.get('is_protected')):
+            continue
+        current_names = sheet_names(merged_book_bytes)
+        if name in current_names and len(current_names) >= 2:
+            merged_book_bytes = remove_sheet(merged_book_bytes, name)
+            merged_sheets = [row for row in merged_sheets if row.get('name') != name]
+            merged_sheets_by_name.pop(name, None)
+
+    if len(merged_sheets) > 5001:
+        return None
+    wb_name = next(
+        (row.get('name') for row in (remote_manifest.get('workbooks') or []) if isinstance(row, dict) and row.get('key') == remote_manifest.get('workbook')),
+        None,
+    ) or 'workbook.xlsx'
+    try:
+        validated = set(validate_excel(SimpleUploadedFile(wb_name, merged_book_bytes), max_bytes=MAX_PROJECT_BYTES, fast=True))
+    except (ValidationError, BadZipFile, ValueError, KeyError, OSError):
+        return None
+    if any(m.get('sheet') and m['sheet'] not in validated for m in merged_markers):
+        return None
+    actual_names = sheet_names(merged_book_bytes)
+    merged_sheets_by_name = {row['name']: row for row in merged_sheets if row.get('name') in validated}
+    ordered_sheets = [
+        merged_sheets_by_name.get(name, {
+            'name': name, 'is_listing': False, 'is_primary': False, 'is_protected': False, 'listing_order': 0,
+        })
+        for name in actual_names
+    ]
+    merged_manifest = {
+        **remote_manifest,
+        'name': local_name if l_name_ch else remote_name,
+        'sectors': local_sectors if l_sectors_ch else remote_sectors,
+        'display_settings': local_display if l_display_ch else remote_display,
+        'markers': merged_markers,
+        'sheets': ordered_sheets,
+    }
+    return merged_manifest, merged_book_bytes
+
+
+def reference_metadata_for(item, *, previous_meta=None, plan=None, manifest=None, source_md5='', source_size=0,
                            workbook_md5='', edge_sheet_hashes=None, live_info=None):
     from mobileApp.xlsx_package import sheet_revisions_for_document
 
@@ -408,6 +731,7 @@ def reference_metadata_for(item, *, previous_meta=None, plan=None, source_md5=''
         metadata['source_size'] = resolved_src_size
     if resolved_wb_md5:
         metadata['workbook_md5'] = resolved_wb_md5
+    local_sheet_hashes = None
     if plan is not None:
         if plan.source:
             metadata['source_name'] = plan.source.name
@@ -417,9 +741,14 @@ def reference_metadata_for(item, *, previous_meta=None, plan=None, source_md5=''
             ref = plan.workbook.__dict__.get('content')
             if isinstance(ref, str) and len(Path(ref).stem) == 64:
                 metadata['workbook_sha256'] = Path(ref).stem.lower()
+            local_sheet_hashes = sheet_revisions_for_document(plan.workbook)
             if isinstance(edge_sheet_hashes, dict) and edge_sheet_hashes:
                 metadata['edge_sheet_hashes'] = edge_sheet_hashes
-                metadata['local_sheet_hashes'] = sheet_revisions_for_document(plan.workbook)
+                metadata['local_sheet_hashes'] = local_sheet_hashes
+    if manifest is not None:
+        metadata['sync_base'] = manifest_sync_snapshot(manifest, sheet_hashes=local_sheet_hashes or {})
+    elif plan is not None:
+        metadata['sync_base'] = plan_sync_snapshot(plan)
     if live_info:
         metadata['live_revision'] = live_info.get('revision', '')
         metadata['content_revision'] = live_info.get('content_revision', '')

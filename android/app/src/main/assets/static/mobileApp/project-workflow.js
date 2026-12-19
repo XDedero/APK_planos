@@ -90,6 +90,89 @@
             }
         }, 1800);
     }
+    const conflictBanner = document.createElement('div');
+    conflictBanner.id = 'planConflictBanner';
+    conflictBanner.className = 'plan-conflict-banner';
+    conflictBanner.setAttribute('role', 'alert');
+    conflictBanner.hidden = true;
+    conflictBanner.innerHTML = `<p class="plan-conflict-text" data-conflict-text></p>
+        <div class="plan-conflict-actions">
+            <button type="button" class="btn btn-light btn-sm" data-conflict-close>Cerrar</button>
+            <button type="button" class="btn btn-danger btn-sm" data-conflict-refresh>Actualizar desde la nube</button>
+        </div>`;
+    document.body.append(conflictBanner);
+    const conflictTextEl = conflictBanner.querySelector('[data-conflict-text]');
+    const conflictRefreshBtn = conflictBanner.querySelector('[data-conflict-refresh]');
+    const conflictCloseBtn = conflictBanner.querySelector('[data-conflict-close]');
+    let conflictState = null;
+    let resumeSyncLastAt = 0;
+    function hidePlanConflict() {
+        conflictState = null;
+        conflictBanner.hidden = true;
+        conflictTextEl.textContent = '';
+        conflictRefreshBtn.disabled = false;
+        conflictRefreshBtn.textContent = 'Actualizar desde la nube';
+    }
+    function showPlanConflict(plan, info = {}) {
+        if (!plan) return;
+        const discardUrl = info.conflict_discard_url || info.discard_url || '';
+        if (!discardUrl) return;
+        conflictState = {
+            plan,
+            cloudKey: plan.cloud_key || '',
+            discardUrl,
+            refreshUrl: info.refresh_url || plan.refresh_url || '',
+        };
+        conflictTextEl.textContent = info.conflict_error || info.error || 'El proyecto cambió en la nube. Actualiza el plano para seguir subiendo botones.';
+        conflictRefreshBtn.disabled = false;
+        conflictRefreshBtn.textContent = 'Actualizar desde la nube';
+        conflictBanner.hidden = false;
+    }
+    async function checkPlanConflicts(plan = active?.plan) {
+        if (!plan || !appState.user) return false;
+        try {
+            const state = await request('/api/native/state/');
+            const row = (state.rows || []).find(item => item.kind === 'project' && item.state === 'conflict'
+                && ((plan.cloud_key && item.entity === plan.cloud_key) || (plan.id && item.plan_id === plan.id)));
+            if (row && row.discard_url) {
+                showPlanConflict(plan, {
+                    conflict_discard_url: row.discard_url,
+                    conflict_error: row.error || 'El proyecto cambió en la nube. Actualiza el plano para seguir subiendo botones.',
+                    refresh_url: plan.refresh_url,
+                });
+                return true;
+            }
+            if (conflictState && (!plan.cloud_key || conflictState.cloudKey === plan.cloud_key)) {
+                hidePlanConflict();
+            }
+        } catch (_) {}
+        return false;
+    }
+    conflictCloseBtn.addEventListener('click', hidePlanConflict);
+    conflictRefreshBtn.addEventListener('click', async () => {
+        if (!conflictState) return;
+        const target = conflictState;
+        conflictRefreshBtn.disabled = true;
+        conflictRefreshBtn.textContent = 'Actualizando…';
+        try {
+            await request(target.discardUrl, { method: 'POST' });
+            const refreshUrl = target.refreshUrl || active?.plan?.refresh_url;
+            if (refreshUrl) {
+                const data = await request(refreshUrl, { method: 'POST' });
+                const current = active;
+                if (current && (!target.cloudKey || current.plan?.cloud_key === target.cloudKey)) {
+                    applyLivePlan(current, data.plan || data);
+                }
+            }
+            hidePlanConflict();
+            listSaved({ quiet: true }).catch(() => {});
+            status('Plano actualizado desde la nube.');
+        } catch (err) {
+            conflictTextEl.textContent = err?.message || 'No se pudo actualizar el plano desde la nube.';
+            conflictRefreshBtn.disabled = false;
+            conflictRefreshBtn.textContent = 'Actualizar desde la nube';
+        }
+    });
     const fullMenu = byId('fullscreenPlanMenu');
     const permissionDialog = document.createElement('dialog');
     permissionDialog.className = 'app-confirm plan-permissions-dialog';
@@ -463,11 +546,15 @@
                         autoSaveDetailEl.textContent = 'Reintentando conexión con la nube…';
                         continue;
                     }
+                    const errMsg = saved.cloud_error || 'Error al subir a la nube.';
                     finishAutoSaveBar(jobId, 'error', {
-                        detail: saved.cloud_error || 'Error al subir a la nube.',
+                        detail: errMsg,
                         elapsedMs: performance.now() - startedAt,
                         hideAfterMs: 5000,
                     });
+                    if (/cambió en la nube|cambió antes de iniciar la subida|otro usuario|conflicto|revisar los cambios/i.test(errMsg)) {
+                        checkPlanConflicts(plan);
+                    }
                     return;
                 }
                 errorGraceUntil = 0;
@@ -692,6 +779,7 @@
     function deactivate(kind) {
         if (active?.kind !== kind) return;
         hideAutoSaveBar();
+        hidePlanConflict();
         exitFullscreen();
         active = null;
         selection(null);
@@ -833,6 +921,13 @@
                 url.searchParams.set('live', '1');
                 const info = await request(url);
                 if (active !== current || active?.plan !== plan) return;
+                if (info.has_conflict) {
+                    showPlanConflict(plan, info);
+                    return;
+                }
+                if (conflictState && (!plan.cloud_key || conflictState.cloudKey === plan.cloud_key)) {
+                    hidePlanConflict();
+                }
                 const localRev = plan._liveRevision || plan.live_revision || '';
                 const needsCloudRefresh = Boolean(info.remote);
                 const needsDbRefresh = Boolean(
@@ -847,6 +942,7 @@
                     if (active === current && active?.plan === plan) {
                         applyLivePlan(current, data.plan || data);
                         updated = true;
+                        if (data.warning) checkPlanConflicts(active.plan);
                     }
                     return;
                 }
@@ -863,7 +959,16 @@
     scheduleReceiveChanges(1200);
     window.addEventListener('online', () => { liveIdleCount = 0; syncFromCloud({ reason: 'online', checkDrive: true }); });
     document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) { liveIdleCount = 0; scheduleReceiveChanges(150); }
+        if (!document.hidden) {
+            liveIdleCount = 0;
+            const now = Date.now();
+            if (active?.plan && !active.plan.is_draft && navigator.onLine && now - resumeSyncLastAt >= 3000) {
+                resumeSyncLastAt = now;
+                syncFromCloud({ reason: 'resume', checkDrive: true });
+            } else {
+                scheduleReceiveChanges(150);
+            }
+        }
     });
     window.addEventListener('app-signal-changed', ({ detail }) => {
         if (detail.level > 0 && (detail.previous === 0 || detail.slow)) {
@@ -1782,7 +1887,7 @@
     document.addEventListener('workbook:saved', dirty);
     window.projectWorkspace = {
         get active() { return active; }, get full() { return full; }, get absolute() { return absolute; }, get selected() { return selectedActions; },
-        preparePlan, trackAutoSaveUpload, showSlowCloudSync, hideSlowCloudSync, syncFromCloud, restoreAfterPicker,
+        preparePlan, trackAutoSaveUpload, showSlowCloudSync, hideSlowCloudSync, showPlanConflict, hidePlanConflict, checkPlanConflicts, syncFromCloud, restoreAfterPicker,
         activate, deactivate, selection, dirty, update, exportActive, listSaved, showSaved, exitFullscreen, deletePlan, modeChanged, keepOnDevice,
         saveActive: async () => true, toggleAutoSave: async () => true,
         reportStatus(message, error = false) { status(message, error); },
@@ -1790,6 +1895,7 @@
         reset() {
             hideAutoSaveBar();
             hideSlowCloudSync();
+            hidePlanConflict();
             permissionDialog.close();
             libraryRequestVersion += 1;
             libraryLoading = false;

@@ -340,7 +340,8 @@ def multipart_body(parts, boundary):
                 file = (directory/item['file']).resolve()
                 if file.parent != directory or not file.name or any(c not in '0123456789abcdef' for c in file.name):
                     raise ValueError('Invalid upload')
-                filename = Path(item.get('filename','file')).name.replace('"','').replace('\r','').replace('\n','')
+                raw_name = item.get('filename')
+                filename = '' if raw_name == '' else Path(raw_name or 'file').name.replace('"','').replace('\r','').replace('\n','')
                 body.write(('; filename="'+filename+'"\r\nContent-Type: '+item.get('type','application/octet-stream')+'\r\n\r\n').encode())
                 with file.open('rb') as original:
                     shutil.copyfileobj(original,body)

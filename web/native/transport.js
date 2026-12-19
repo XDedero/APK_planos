@@ -56,6 +56,7 @@
     if(body instanceof FormData) {
       call.multipart=[];
       for(const [name,value] of body.entries()) {
+        if(typeof File === 'function' && value instanceof File && !value.name && value.size === 0) continue;
         call.multipart.push(value instanceof Blob ? {name,file:await upload(value,expectedUser),filename:value.name||'documento',type:value.type||'application/octet-stream'} : {name,value});
       }
     } else if(body !== undefined && body !== null) call.body = body instanceof URLSearchParams ? body.toString() : String(body);

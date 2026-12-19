@@ -40,6 +40,10 @@ _dismissed_recently = {}
 _logger = logging.getLogger(__name__)
 
 
+def _non_empty_uploads(files):
+    return [f for f in files if not (getattr(f, 'size', 0) == 0 and getattr(f, 'name', '') in ('', 'documento'))]
+
+
 def prepare_item(item, user_pk=None):
     for field in ('day', 'last_maintenance', 'due_date'):
         value = item.get(field)
@@ -402,7 +406,7 @@ def submit(request, notification_id):
         if not 1 <= len(title) <= 120 or len(description) > 2000:
             raise ValidationError('Ingresa un título de hasta 120 caracteres y una descripción de hasta 2.000.')
         used_parts = parse_parts_payload(request.POST.get('used_parts'))
-        photos = prepared_images(request.FILES.getlist('images'))
+        photos = prepared_images(_non_empty_uploads(request.FILES.getlist('images')))
         identity = engine.online_session()['user']
         entity = 'notice:' + str(notification_id)
         with transaction.atomic():
@@ -559,7 +563,7 @@ def submit_repair(request, repair_id):
             raise ValidationError('Indica una fecha válida para el arreglo.')
         if performed_on > today:
             raise ValidationError('La fecha del arreglo no puede ser futura.')
-        repair_files = request.FILES.getlist('images')
+        repair_files = _non_empty_uploads(request.FILES.getlist('images'))
         if len(repair_files) > 1:
             raise ValidationError('Adjunta hasta una imagen del arreglo.')
         raw_photos = [(False, photo) for photo in prepared_images(repair_files)]
@@ -569,7 +573,7 @@ def submit_repair(request, repair_id):
         if full:
             maintenance_title = text_field(request.POST, 'maintenance_title', 120)
             maintenance_description = text_field(request.POST, 'maintenance_description', 2000)
-            raw_photos.extend((True, photo) for photo in prepared_images(request.FILES.getlist('maintenance_images')))
+            raw_photos.extend((True, photo) for photo in prepared_images(_non_empty_uploads(request.FILES.getlist('maintenance_images'))))
         used_parts = parse_parts_payload(request.POST.get('used_parts'))
         identity = engine.online_session()['user']
         entity = 'repair:' + str(repair_id)

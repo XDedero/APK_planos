@@ -45,6 +45,12 @@
             url.searchParams.set('live', '1');
             const result = await request(url);
             if (appState.user?.id !== user) return null;
+            if (result.has_conflict) {
+                workspace?.showPlanConflict?.(plan, result);
+                plan.auto_save = true;
+                remember(plan);
+                return plan;
+            }
             const localRev = plan._liveRevision || plan.live_revision || '';
             const liveChanged = Boolean(result.live_revision && (!localRev || result.live_revision !== localRev));
             const versionChanged = Boolean(result.stale || result.remote || (current && result.latest_version && result.latest_version !== current));
@@ -59,6 +65,7 @@
                 remember(fresh);
                 workspace?.keepOnDevice?.(fresh, fresh._localSourceFile);
                 if (result.remote) workspace?.listSaved?.({ quiet: true });
+                if (data.warning) workspace?.checkPlanConflicts?.(fresh);
                 updatedFromCloud = true;
                 return fresh;
             }

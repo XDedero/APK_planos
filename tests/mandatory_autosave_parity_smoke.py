@@ -405,7 +405,7 @@ function makeDomEnv() {
       if (u.includes('/notificaciones/sincronizar/')) {
         return { ok: true, json: async () => ({ changed: true, revision: 'rev-2', html: '<div data-inbox-content data-user="7" data-revision="rev-2">updated</div>' }) };
       }
-      if (u.includes('/revisar/')) {
+      if (u.includes('/revisar/') || u.includes('/informar/')) {
         return { ok: true, json: async () => ({ url: '/notificaciones/' }) };
       }
       return { ok: true, status: 204, json: async () => ({}) };
@@ -473,6 +473,65 @@ function makeDomEnv() {
   await new Promise(r => setTimeout(r, 40));
   assert.equal(assignedUrls.length, 0, 'Submitting inside open #inboxPanel must refresh panel in-place instead of navigating away');
   assert.ok(fetches.slice(fetchesBefore).some(f => f.url.includes('partial=1')), 'planos-inbox-refresh must reload panel content');
+
+  // Verify submitting inside <dialog class="repair-dialog"> closes modal, resets form, and refreshes inbox with ignoreWriting
+  const modalDlg = makeNode('dialog');
+  modalDlg.id = 'report-77';
+  modalDlg.open = true;
+  let modalResetCount = 0;
+  let modalClosedCount = 0;
+  const origClose = modalDlg.close.bind(modalDlg);
+  modalDlg.close = () => { modalClosedCount += 1; origClose(); };
+  const repairDetails = makeNode('details');
+  repairDetails.open = true;
+  const repairForm = new FakeForm();
+  repairForm.method = 'POST';
+  repairForm.action = 'http://localhost/notificaciones/arreglos/11111111-1111-4111-8111-111111111111/informar/';
+  repairForm.dataset = {};
+  repairForm.querySelector = () => null;
+  repairForm.querySelectorAll = () => [];
+  repairForm.hasAttribute = () => false;
+  repairForm.append = () => {};
+  repairForm.reset = () => { modalResetCount += 1; };
+  repairForm.closest = sel => sel === 'dialog' ? modalDlg : (sel === 'details' ? repairDetails : null);
+  inboxBody._queriesAll = new Map([['dialog[open]', [modalDlg]], ['details[open]', [repairDetails]]]);
+  const fetchesBeforeModal = fetches.length;
+  for (const fn of docListeners.get('submit') || []) fn({
+    target: repairForm, submitter: null, defaultPrevented: false,
+    preventDefault() { this.defaultPrevented = true; }, stopPropagation() {},
+  });
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(modalDlg.open, false, 'Submitting inside repair dialog must close dialog');
+  assert.equal(modalClosedCount >= 1, true);
+  assert.equal(repairDetails.open, false, 'Submitting inside details must close details');
+  assert.equal(modalResetCount, 1, 'Submitting must reset form');
+  assert.ok(fetches.slice(fetchesBeforeModal).some(f => f.url.includes('partial=1')), 'Inbox must refresh even when dialog was open');
+  inboxBody._queriesAll = new Map();
+
+  // Verify submit error unlocks submitting flag so user can retry
+  const badForm = new FakeForm();
+  badForm.method = 'POST';
+  badForm.action = 'http://localhost/notificaciones/mantenciones/12/revisar/';
+  badForm.dataset = {};
+  badForm.querySelector = () => null;
+  badForm.querySelectorAll = () => [];
+  badForm.hasAttribute = () => false;
+  badForm.append = () => {};
+  const origFetch = env.fetch;
+  env.fetch = async (url, opts) => {
+    if (String(url).includes('/revisar/')) return { ok: false, status: 400, json: async () => ({ error: 'Error de validación' }) };
+    return origFetch(url, opts);
+  };
+  for (const fn of docListeners.get('submit') || []) fn({
+    target: badForm, submitter: null, defaultPrevented: false,
+    preventDefault() { this.defaultPrevented = true; }, stopPropagation() {},
+  });
+  await new Promise(r => setTimeout(r, 30));
+  env.fetch = origFetch;
+  const fetchesAfterErr = fetches.length;
+  doc.dispatchEvent(new CE('planos-inbox-refresh'));
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(fetches.slice(fetchesAfterErr).some(f => f.url.includes('partial=1')), 'After submit error, submitting must be unlocked');
 
   // Verify cold offline/error sync shows error + Retry even when navigator.onLine is false
   const coldEnv = {
@@ -602,6 +661,32 @@ def run_browser_e2e_checks():
                 'button_name': 'Bomba E2E',
                 'can_dismiss': True,
                 'message': 'Revisar fuga E2E.',
+            }, {
+                'pk': 42,
+                'kind': 'repair',
+                'day': '2026-12-19',
+                'repair_id': '22222222-2222-4222-8222-222222222222',
+                'button_name': 'Bomba E2E',
+                'plan_name': 'Plano E2E',
+                'message': 'Reparar sello.',
+                'can_dismiss': False,
+                'repair': {
+                    'id': '22222222-2222-4222-8222-222222222222',
+                    'pk': '22222222-2222-4222-8222-222222222222',
+                    'maintenance_key': '33333333-3333-4333-8333-333333333333',
+                    'plan_name': 'Plano E2E',
+                    'button_name': 'Bomba E2E',
+                    'piece': 'Sello mecánico',
+                    'defect': 'Fuga leve',
+                    'assigner_name': 'Admin',
+                    'assignee_name': 'Prueba Chrome',
+                    'status': 'open',
+                    'attempt': 0,
+                    'assigned_by_me': False,
+                    'can_review_me': False,
+                    'evidence': [],
+                    'active_parts': [],
+                },
             }],
             'reviews': [{
                 'pk': 91,
@@ -641,6 +726,8 @@ def run_browser_e2e_checks():
                 return {'parts': []}
             if path.startswith('/directory'):
                 return {'users': []}
+            if path.startswith('/inbox/repairs/submit/') or path.startswith('/inbox/repairs/confirm/'):
+                return {'committed': True}
             if path.startswith('/maintenance/'):
                 return {'ok': True}
             if path.endswith('/image/1') or 'image' in path:
@@ -778,6 +865,14 @@ def run_browser_e2e_checks():
                     page.locator('#inboxPanel dialog.evidence-lightbox [data-evidence-close]').first.click()
                     page.wait_for_function('document.querySelector("#inboxPanel dialog.evidence-lightbox")?.open === false', timeout=5000)
                     assert page.evaluate('document.getElementById("inboxPanel").open === true')
+                    # Submit repair modal WITHOUT attaching any image -> must close modal, zero 5 MB error
+                    page.locator('#inboxPanel button[data-open-dialog="report-42"]').click()
+                    page.wait_for_function('document.getElementById("report-42")?.open === true', timeout=5000)
+                    page.locator('#report-42 input[name="title"]').fill('Sello cambiado')
+                    page.locator('#report-42 textarea[name="description"]').fill('Sin imagen adjunta')
+                    page.locator('#report-42 button[type="submit"]').click()
+                    page.wait_for_function('!document.getElementById("report-42") || document.getElementById("report-42").open === false', timeout=8000)
+                    assert '5 MB' not in (page.locator('#inboxPanel').text_content() or '')
                     page.locator('#inboxPanel [data-inbox-back]').click()
                     page.wait_for_function('document.getElementById("inboxPanel")?.open === false', timeout=5000)
 
@@ -789,10 +884,40 @@ def run_browser_e2e_checks():
                     assert 'Sin conexión con la nube' in page.locator('#pdfError').text_content()
                     page.evaluate('Object.defineProperty(navigator, "onLine", { configurable: true, get: () => true })')
 
-                    # Import PDF online -> queue PendingOperation -> logout must succeed immediately (not 409)
+                    # Import PDF online -> simulate conflict row -> banner displays & Actualizar desde la nube clears it
                     page.locator('#pdfFileInput').set_input_files(str(pdf_path))
                     page.wait_for_function("projectWorkspace.active?.kind === 'pdf' && !projectWorkspace.active.isBusy()", timeout=20000)
                     assert page.evaluate('projectWorkspace.active.plan.auto_save === true') is True
+                    active_plan_info = page.evaluate('({ key: projectWorkspace.active.plan.cloud_key, id: projectWorkspace.active.plan.id })')
+                    import concurrent.futures
+                    from django.db import connections as _conns
+
+                    def _db_call(fn):
+                        def _run():
+                            try:
+                                return fn()
+                            finally:
+                                _conns.close_all()
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                            return pool.submit(_run).result()
+
+                    conflict_op_pk = _db_call(lambda: PendingOperation.objects.create(
+                        entity=active_plan_info['key'], kind='project', state='conflict',
+                        error='El proyecto cambió en la nube. Se conserva tu copia local para revisar los cambios.',
+                        payload={'plan_id': active_plan_info['id'], 'saved_id': 1, 'name': 'e2e.pdf', 'kind': 'pdf'},
+                    ).pk)
+                    assert page.evaluate('() => window.projectWorkspace.checkPlanConflicts()') is True
+                    page.wait_for_function('document.getElementById("planConflictBanner")?.hidden === false', timeout=5000)
+                    page.locator('#planConflictBanner [data-conflict-refresh]').click()
+                    page.wait_for_function('document.getElementById("planConflictBanner")?.hidden === true', timeout=8000)
+                    assert not _db_call(lambda: PendingOperation.objects.filter(pk=conflict_op_pk).exists())
+                    native_after = page.evaluate("async () => await (await fetch('/api/native/state/')).json()")
+                    assert not any(r['entity'] == active_plan_info['key'] for r in native_after['rows']), native_after
+                    # Also verify non-blocking logout with a queued op succeeds immediately (not 409)
+                    _db_call(lambda: PendingOperation.objects.create(
+                        entity=active_plan_info['key'], kind='project', state='pending',
+                        payload={'plan_id': active_plan_info['id'], 'saved_id': 1, 'name': 'e2e.pdf', 'kind': 'pdf'},
+                    ))
                     assert page.evaluate("async () => (await (await fetch('/api/native/state/')).json()).count") >= 1
                     assert page.evaluate('''async () => {
                         const r = await fetch('/api/auth/logout/', { method: 'POST', headers: { 'X-CSRFToken': csrfToken() } });

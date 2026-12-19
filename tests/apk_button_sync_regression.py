@@ -761,6 +761,197 @@ try:
     saved_obj = SavedProject.objects.filter(pdf_plan_id=ref_plan['id']).first()
     assert saved_obj is not None and saved_obj.cloud_status == 'synced', getattr(saved_obj, 'cloud_status', None)
 
+    # 9. _skip_cloud_queue on open_project, 3-way auto-rebase on 409 (disjoint buttons+sheets), real conflict & multi-discard
+    import hashlib
+    from copy import deepcopy
+    from django.utils import timezone
+    from android_runtime.models import RemoteReference
+    from android_runtime.sync import manifest_sync_snapshot, merge_project_conflict
+    from mobileApp.models import PdfMarker, PdfPlan, SavedProject
+    from mobileApp.project_service import export_project
+    from mobileApp.xlsx_package import append_sheet, sheet_names, sheet_revisions_bytes
+
+    def make_sheet_wb(sheet_title, cell_value):
+        wb = Workbook()
+        ws = wb.active
+        ws.title = sheet_title
+        ws['A1'] = cell_value
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+
+    base_plan = PdfPlan.objects.get(pk=ref_plan['id'])
+    # Ensure base plan has a clean SavedProject row & sync_base
+    base_archive = export_project('pdf', base_plan)
+    import zipfile as _zf
+    with _zf.ZipFile(io.BytesIO(base_archive)) as _pkg:
+        base_manifest = json.loads(_pkg.read('manifest.json'))
+        base_book = _pkg.read('workbooks/w1.xlsx')
+        base_pdf = _pkg.read(base_manifest['source'])
+    base_pdf_md5 = hashlib.md5(base_pdf).hexdigest()
+    base_pdf_size = len(base_pdf)
+    base_snap = manifest_sync_snapshot(base_manifest, sheet_hashes=sheet_revisions_bytes(base_book))
+
+    # 9a. Test pure 3-way merge: remote adds BtnA+HojaA, local adds BtnB+HojaB -> both preserved
+    wb_a = make_sheet_wb('HojaA', 'ValA')
+    wb_b = make_sheet_wb('HojaB', 'ValB')
+    remote_book, actual_a = append_sheet(base_book, wb_a, 'HojaA', requested='HojaA')
+    local_book, actual_b = append_sheet(base_book, wb_b, 'HojaB', requested='HojaB')
+    remote_manifest = deepcopy(base_manifest)
+    remote_manifest['markers'].append({
+        'page': 1, 'x': 0.2, 'y': 0.2, 'label': 'BtnA', 'sheet': actual_a, 'workbook': 'w1',
+        'has_area': False, 'maintenance_key': str(uuid4()),
+    })
+    remote_manifest['sheets'].append({
+        'name': actual_a, 'is_listing': False, 'is_primary': False, 'is_protected': False, 'listing_order': 0,
+    })
+    local_manifest = deepcopy(base_manifest)
+    local_manifest['markers'].append({
+        'page': 1, 'x': 0.8, 'y': 0.8, 'label': 'BtnB', 'sheet': actual_b, 'workbook': 'w1',
+        'has_area': False, 'maintenance_key': str(uuid4()),
+    })
+    local_manifest['sheets'].append({
+        'name': actual_b, 'is_listing': False, 'is_primary': False, 'is_protected': False, 'listing_order': 0,
+    })
+    merged_res = merge_project_conflict(base_snap, local_manifest, local_book, remote_manifest, remote_book)
+    assert merged_res is not None, 'Disjoint button+sheet additions must auto-merge cleanly'
+    merged_manifest, merged_book = merged_res
+    merged_labels = {m.get('label') for m in merged_manifest['markers']}
+    assert 'BtnA' in merged_labels and 'BtnB' in merged_labels, merged_labels
+    merged_names = set(sheet_names(merged_book))
+    assert actual_a in merged_names and actual_b in merged_names, merged_names
+
+    # 9b. Test real conflict: both sides modify the same marker -> merge returns None
+    target_key = base_manifest['markers'][0].get('maintenance_key')
+    if target_key:
+        r_conflict = deepcopy(base_manifest)
+        l_conflict = deepcopy(base_manifest)
+        r_conflict['markers'][0]['label'] = 'EditRemote'
+        l_conflict['markers'][0]['label'] = 'EditLocal'
+        assert merge_project_conflict(base_snap, l_conflict, base_book, r_conflict, base_book) is None
+
+    # 9c. Full publication.synchronize auto-rebase on 409 end-to-end
+    rb_ref, _ = RemoteReference.objects.update_or_create(
+        pk=cloud_key,
+        defaults={
+            'revision': 'rev-base-rebase',
+            'metadata': {
+                'id': pdf_drive_id, 'source': pdf_drive_id, 'workbook': xlsx_drive_id,
+                'source_md5': base_pdf_md5, 'source_size': base_pdf_size,
+                'source_name': base_plan.source.name,
+                'sync_base': base_snap,
+            },
+        },
+    )
+    PendingOperation.objects.filter(entity=cloud_key).delete()
+    saved_rb = SavedProject.objects.filter(pdf_plan=base_plan).first()
+    if saved_rb is None:
+        saved_rb = SavedProject(pdf_plan=base_plan, name=base_plan.name, content=base_archive)
+    saved_rb._skip_cloud_queue = True
+    saved_rb.content = base_archive
+    saved_rb.saved_at = timezone.now()
+    saved_rb.cloud_status = 'synced'
+    saved_rb.save()
+    assert not PendingOperation.objects.filter(entity=cloud_key).exists(), '_skip_cloud_queue must prevent phantom op'
+
+    # Prepare local archive containing BtnB on top of base_rev
+    local_buf = io.BytesIO()
+    with _zf.ZipFile(local_buf, 'w', _zf.ZIP_DEFLATED) as _out:
+        _out.writestr('manifest.json', json.dumps(local_manifest, ensure_ascii=False))
+        _out.writestr(local_manifest['source'], base_pdf)
+        _out.writestr('workbooks/w1.xlsx', local_book)
+    saved_rb._skip_cloud_queue = True
+    saved_rb.content = local_buf.getvalue()
+    saved_rb.saved_at = timezone.now()
+    saved_rb.cloud_status = 'pending'
+    saved_rb.save()
+
+    rebase_op = PendingOperation.objects.create(
+        entity=cloud_key, kind='project', state='pending',
+        payload={
+            'saved_id': saved_rb.pk, 'content': saved_rb.__dict__['content'],
+            'saved_at': saved_rb.saved_at.isoformat(), 'kind': 'pdf',
+            'plan_id': base_plan.pk, 'name': base_plan.name, 'live': True,
+            'base_revision': 'rev-base-rebase',
+            'company_id': session['user']['company_id'],
+            'principal_id': session['user']['principal_id'],
+        },
+    )
+    begin_calls = []
+
+    class RebaseCloudClient:
+        def __init__(self, _sess): self.session = deepcopy(_sess)
+        def request(self, path, data=None, **kwargs):
+            if path == '/publications/begin':
+                begin_calls.append((data['operation_id'], data['base_revision'], [m.get('label') for m in data['manifest']['markers']]))
+                if data['base_revision'] == 'rev-base-rebase':
+                    raise CloudError('El proyecto cambió en la nube. Se conserva tu copia local para revisar los cambios.', 409)
+                assert data['base_revision'] == 'rev-remote-new', data['base_revision']
+                labels = {m.get('label') for m in data['manifest']['markers']}
+                assert 'BtnA' in labels and 'BtnB' in labels, labels
+                return {'operation_id': data['operation_id']}
+            if path == f'/projects/{pdf_drive_id}':
+                return {
+                    'id': pdf_drive_id, 'projectKey': cloud_key, 'revision': 'rev-remote-new',
+                    'name': base_plan.name, 'kind': 'pdf', 'source': pdf_drive_id, 'workbook': xlsx_drive_id,
+                    'can_edit': True, 'owner_username': 'company_owner',
+                    'source_md5': base_pdf_md5, 'source_size': base_pdf_size,
+                    'workbook_md5': hashlib.md5(remote_book).hexdigest(),
+                    'manifest': remote_manifest,
+                    'supports_sheet_delta': False,
+                }
+            if path == f'/files/{xlsx_drive_id}':
+                Path(kwargs['output']).write_bytes(remote_book)
+                return {}
+            if path.startswith('/publications/') and '/upload/' in path:
+                if kwargs.get('method') == 'PUT':
+                    cr = (kwargs.get('extra_headers') or {}).get('Content-Range', '')
+                    end_byte = int(cr.split(' ', 1)[1].split('/', 1)[0].split('-', 1)[1]) if cr else len(kwargs.get('binary', b'')) - 1
+                    return {'offset': end_byte + 1}
+                return {'offset': 0}
+            if path == '/publications/commit':
+                return {
+                    'id': pdf_drive_id, 'projectKey': cloud_key, 'revision': 'rev-merged-final',
+                    'name': base_plan.name, 'kind': 'pdf', 'source': pdf_drive_id, 'workbook': xlsx_drive_id,
+                    'owner_username': 'company_owner',
+                    'files': {'source': {'id': pdf_drive_id}, 'workbook': {'id': xlsx_drive_id}},
+                }
+            raise AssertionError(path)
+
+    with patch('android_runtime.publication.SessionClient', RebaseCloudClient):
+        publication.synchronize(publication.context(), only_ids=[rebase_op.pk])
+    rebase_op.refresh_from_db()
+    assert rebase_op.state == 'done', (rebase_op.state, rebase_op.error)
+    assert len(begin_calls) == 2 and begin_calls[0][0] != begin_calls[1][0], begin_calls
+    saved_rb.refresh_from_db()
+    assert saved_rb.cloud_status == 'synced', saved_rb.cloud_status
+
+    # 9d. Multiple conflicts cleared in one discard call + project_version exposes has_conflict
+    c1 = PendingOperation.objects.create(
+        entity=cloud_key, kind='project', state='conflict', error='Conflicto 1',
+        payload={'plan_id': base_plan.pk, 'saved_id': saved_rb.pk, 'name': base_plan.name, 'kind': 'pdf'},
+    )
+    c2 = PendingOperation.objects.create(
+        entity=cloud_key, kind='project', state='conflict', error='Conflicto 2',
+        payload={'plan_id': base_plan.pk, 'saved_id': saved_rb.pk, 'name': base_plan.name, 'kind': 'pdf'},
+    )
+    c_pend = PendingOperation.objects.create(
+        entity=cloud_key, kind='project', state='pending', attempts=0,
+        payload={'plan_id': base_plan.pk, 'saved_id': saved_rb.pk, 'name': base_plan.name, 'kind': 'pdf'},
+    )
+    ver_res = json.loads(engine.dispatch(json.dumps({
+        'url': f'/api/projects/pdf/{base_plan.pk}/version/?live=1', 'method': 'GET',
+    })))
+    ver_data = json.loads(ver_res['text'])
+    assert ver_data['has_conflict'] is True and ver_data['remote'] is False and ver_data['conflict_discard_url'], ver_data
+    d_res = json.loads(engine.dispatch(json.dumps({
+        'url': ver_data['conflict_discard_url'], 'method': 'POST',
+        'headers': {'Content-Type': 'application/json'}, 'body': '{}',
+    })))
+    assert d_res['status'] == 200, d_res
+    assert not PendingOperation.objects.filter(entity=cloud_key, state__in=['conflict', 'pending']).exists()
+    print('[OK] 9. _skip_cloud_queue, 3-way auto-rebase on 409, conflict exposure, and multi-conflict discard verified')
+
     subprocess.run(
         ['node', '--check', str(ROOT / 'android/app/src/main/assets/static/mobileApp/project-workflow.js')],
         check=True,

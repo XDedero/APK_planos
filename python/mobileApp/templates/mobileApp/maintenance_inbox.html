@@ -224,8 +224,17 @@
       if (inbox.dataset.page) url.searchParams.set('page', inbox.dataset.page);
       if (inbox.dataset.reviewPage) url.searchParams.set('review_page', inbox.dataset.reviewPage);
       const response = await fetch(url, { cache: 'no-store' });
-      if (!response.ok) return;
-      const result = await response.json();
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result) {
+        const message = result?.error || 'No se pudo cargar el buzón.';
+        if (cold) {
+          const empty = content.querySelector('[data-inbox-empty]');
+          if (empty) empty.textContent = message;
+        }
+        syncStatus.textContent = message;
+        syncStatus.hidden = false;
+        return;
+      }
       if (typeof result.revision === 'string') inbox.dataset.revision = result.revision;
       if (result.changed && result.html && !submitting && !writing()) {
         applySyncedHtml(result.html);

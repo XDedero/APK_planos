@@ -68,10 +68,12 @@ with tempfile.TemporaryDirectory(prefix='planos-inbox-smoke-', ignore_cleanup_er
         t0 = time.perf_counter()
         status, cold_html = call('/notificaciones/')
         cold_ms = (time.perf_counter() - t0) * 1000.0
+        partial_st, partial_cold = call('/notificaciones/?partial=1')
     assert status == 200
     assert 'data-cached="0"' in cold_html
     assert 'Cargando notificaciones' in cold_html
     assert 'data-sync-url="/notificaciones/sincronizar/"' in cold_html
+    assert partial_st == 200 and 'data-cached="0"' in partial_cold and '<script' not in partial_cold
 
     def notice(pk, title, message, *, can_dismiss=True, kind='general'):
         return {
@@ -113,9 +115,11 @@ with tempfile.TemporaryDirectory(prefix='planos-inbox-smoke-', ignore_cleanup_er
         t0 = time.perf_counter()
         _, warm_html = call('/notificaciones/')
         warm_ms = (time.perf_counter() - t0) * 1000.0
+        partial_warm_st, partial_warm = call('/notificaciones/?partial=1')
     assert warm_ms < 250, f'Warm inbox took too long: {warm_ms:.1f}ms'
     assert 'data-cached="1"' in warm_html and 'data-revision="rev-1"' in warm_html
     assert 'Primer mensaje local' in warm_html and 'Segundo mensaje local' in warm_html
+    assert partial_warm_st == 200 and 'data-cached="1"' in partial_warm and 'Primer mensaje local' in partial_warm
     print(f'Inbox open timings (test harness): cold={cold_ms:.1f}ms, warm={warm_ms:.1f}ms')
 
     # 4. Sync with matching revision checks /inbox/changes only (never fetches /inbox).

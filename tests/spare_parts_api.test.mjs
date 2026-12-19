@@ -692,3 +692,47 @@ test('repair dual supervision, photo evidence access, stock retention on reject,
   assert.equal(hist.items[0].used_parts[0].name, 'Rodillo');
   assert.equal(hist.items[0].used_parts[0].quantity, 2);
 });
+
+test('inbox ensureOwnAlerts skips redundant transactions when today alerts already match', async () => {
+  let txCount = 0;
+  const queries = [];
+  const q = async (sql, args = []) => {
+    const s = sql.replace(/\s+/g, ' ').trim();
+    queries.push(s);
+    if (s.includes('information_schema.tables')) return [];
+    if (s.includes('FROM "tenant_x"."mobileApp_pdfmarker" b JOIN')) {
+      return [{
+        maintenance_key: MAINT_KEY, button_name: 'Bomba 1', plan_name: 'Plano 1',
+        last_maintenance: '2026-11-01', due_date: '2026-12-01', day: '2026-12-19',
+        overdue: true, category_name: 'Motores',
+      }];
+    }
+    if (s.includes('WHERE recipient_id=$1 AND NOT button_deleted AND maintenance_key = ANY($2::uuid[])')) {
+      return [{
+        maintenance_key: MAINT_KEY, kind: 'alert', day: '2026-12-19',
+        last_maintenance: '2026-11-01', due_date: '2026-12-01',
+      }];
+    }
+    if (s.includes('FROM "tenant_x"."mobileApp_maintenanceinboxstate"')) {
+      return [{day: '2026-12-19', revision: 'rev-stable'}];
+    }
+    return [];
+  };
+  const db = {
+    begin: async fn => {
+      txCount += 1;
+      return fn({unsafe: q});
+    },
+    json: v => v,
+  };
+  const inbox = createInbox({
+    db, q, table: (s, t) => `"${s}"."${t}"`, tenant: () => 'tenant_x',
+    userId: async () => 4, drive: async () => ({ok: true, json: async () => ({})}),
+    credentials: async () => ({folders: {}}),
+    requireValue: (c, m, st = 400) => { if (!c) throw Object.assign(new Error(m), {status: st}); },
+  });
+  const rev = await inbox.revision(workerUser, 4);
+  assert.equal(txCount, 0, 'Already up-to-date alerts must not open per-button transactions');
+  assert.ok(queries.some(s => s.includes('maintenance_key = ANY($2::uuid[])')));
+  assert.ok(rev.endsWith(':2026-12-19:rev-stable'));
+});

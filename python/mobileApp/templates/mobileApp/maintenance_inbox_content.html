@@ -1,4 +1,4 @@
-<div data-inbox-content data-user="{{ inbox_user_id|default:request.user.pk|default:'' }}" data-revision="{{ inbox_revision|default:'' }}" data-can-reply="{{ can_reply|yesno:'true,false' }}">
+<div data-inbox-content data-user="{{ inbox_user_id|default:request.user.pk|default:'' }}" data-revision="{{ inbox_revision|default:'' }}" data-can-reply="{{ can_reply|yesno:'true,false' }}" data-cached="{% if inbox_cached %}1{% else %}0{% endif %}">
 {% if review_page %}
   <section id="maintenanceReviewSection" class="mb-4" aria-labelledby="maintenance-review-heading">
     <h2 id="maintenance-review-heading" class="h4 mb-3">Mantenciones por revisar</h2>

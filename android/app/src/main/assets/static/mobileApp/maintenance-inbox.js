@@ -21,6 +21,7 @@
     let pending = 0;
     let version = 0;
     let reading = null;
+    let forceQueued = false;
     let lightboxOpener = null;
 
     const lightbox = document.createElement('dialog');
@@ -157,47 +158,85 @@
         return true;
     }
 
+    function isColdContent(node) {
+        if (!node) return true;
+        if (node.dataset?.cached === '0') return true;
+        if (node.dataset?.cached === '1') return false;
+        return Boolean(node.querySelector?.('[data-inbox-empty]')?.textContent?.includes('Cargando notificaciones'));
+    }
+
+    function setEmptyPlaceholder(node, text) {
+        const empty = node?.querySelector?.('[data-inbox-empty]');
+        if (empty && empty.textContent?.includes('Cargando notificaciones')) {
+            empty.textContent = text;
+        }
+    }
+
     async function refreshInbox({ preload = false, force = false } = {}) {
         const user = userId();
-        if (!user || reading || pending || submitting || (!preload && !visible()) || writing()) return;
+        if (!user || pending || submitting || (!preload && !visible()) || writing()) return;
+        if (reading) {
+            if (force) forceQueued = true;
+            return;
+        }
         let content = body.firstElementChild;
         const request = reading = new AbortController();
         const originalVersion = version;
         const current = () => version === originalVersion && userId() === user;
         const options = { cache: 'no-store', credentials: 'same-origin', signal: request.signal };
-        if (!content) showStatus('Cargando notificaciones…');
+        if (!content || isColdContent(content)) showStatus('Cargando notificaciones…');
         try {
             if (!content || force) {
                 const url = new URL(panel && opener ? opener.href : location.href, location.origin);
                 url.searchParams.set('partial', '1');
                 const response = await fetch(url, options);
-                if (!response.ok || response.redirected) throw new Error();
+                if (!response.ok || response.redirected) throw new Error('No se pudo cargar el buzón.');
                 const template = document.createElement('template');
                 template.innerHTML = await response.text();
                 const next = template.content.querySelector('[data-inbox-content]');
                 if (!current() || submitting || writing()) return;
-                if (!applyContentNode(next, user)) throw new Error();
+                if (!applyContentNode(next, user)) throw new Error('No se pudo cargar el buzón.');
                 content = body.firstElementChild;
+                if (isColdContent(content)) showStatus('Cargando notificaciones del servidor…');
             }
             const syncBase = inbox.dataset.syncUrl;
-            if (syncBase && navigator.onLine) {
+            if (syncBase) {
                 const syncUrl = new URL(syncBase, location.origin);
                 syncUrl.searchParams.set('revision', content?.dataset.revision || '');
                 const syncResponse = await fetch(syncUrl, options);
-                if (syncResponse.ok) {
-                    const syncData = await syncResponse.json().catch(() => null);
-                    if (!current() || submitting || writing()) return;
-                    if (syncData?.changed && syncData.html) {
-                        const template = document.createElement('template');
-                        template.innerHTML = syncData.html;
-                        const syncedNode = template.content.querySelector('[data-inbox-content]');
-                        if (syncedNode) {
-                            if (typeof syncData.revision === 'string') syncedNode.dataset.revision = syncData.revision;
-                            applyContentNode(syncedNode, user);
-                        }
-                    } else if (typeof syncData?.revision === 'string' && content) {
-                        content.dataset.revision = syncData.revision;
+                const syncData = await syncResponse.json().catch(() => null);
+                if (!current() || submitting || writing()) return;
+                if (!syncResponse.ok || !syncData) {
+                    const message = syncData?.error || 'No se pudo cargar el buzón.';
+                    setEmptyPlaceholder(content, message);
+                    showStatus(message, true);
+                    return;
+                }
+                if (syncData.offline || syncData.error) {
+                    const cold = isColdContent(content);
+                    const message = syncData.error || (cold
+                        ? 'Sin conexión para cargar las notificaciones.'
+                        : 'Sin conexión: mostrando notificaciones guardadas.');
+                    if (cold) setEmptyPlaceholder(content, 'No se pudo conectar con la nube.');
+                    showStatus(message, true);
+                    return;
+                }
+                if (syncData.changed && syncData.html) {
+                    const template = document.createElement('template');
+                    template.innerHTML = syncData.html;
+                    const syncedNode = template.content.querySelector('[data-inbox-content]');
+                    if (syncedNode) {
+                        if (typeof syncData.revision === 'string') syncedNode.dataset.revision = syncData.revision;
+                        if (syncedNode.dataset) syncedNode.dataset.cached = '1';
+                        applyContentNode(syncedNode, user);
                     }
+                } else {
+                    if (content?.dataset) {
+                        if (typeof syncData.revision === 'string') content.dataset.revision = syncData.revision;
+                        content.dataset.cached = '1';
+                    }
+                    setEmptyPlaceholder(content, 'Aún no tienes notificaciones.');
+                    showStatus();
                 }
             } else if (content && !force && inbox.dataset.changesUrl && navigator.onLine) {
                 const changesUrl = new URL(inbox.dataset.changesUrl, location.origin);
@@ -215,10 +254,23 @@
                     }
                 }
             }
-        } catch {
-            if (current() && !content) showStatus('No se pudo cargar el buzón.', true);
+        } catch (err) {
+            if (request.signal.aborted) return;
+            if (current()) {
+                const message = err?.message && err.message !== 'Failed to fetch'
+                    ? err.message
+                    : 'No se pudo cargar el buzón.';
+                setEmptyPlaceholder(content, 'No se pudo cargar el buzón.');
+                showStatus(message, true);
+            }
         } finally {
             if (reading === request) reading = null;
+            if (forceQueued) {
+                forceQueued = false;
+                if (visible() && !pending && !submitting && !writing()) {
+                    refreshInbox({ force: true });
+                }
+            }
         }
     }
 
@@ -287,6 +339,7 @@
     function resetInbox() {
         if (lightbox.open) lightbox.close();
         version += 1;
+        forceQueued = false;
         reading?.abort();
         reading = null;
         submitting = false;

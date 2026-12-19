@@ -473,6 +473,88 @@ function makeDomEnv() {
   await new Promise(r => setTimeout(r, 40));
   assert.equal(assignedUrls.length, 0, 'Submitting inside open #inboxPanel must refresh panel in-place instead of navigating away');
   assert.ok(fetches.slice(fetchesBefore).some(f => f.url.includes('partial=1')), 'planos-inbox-refresh must reload panel content');
+
+  // Verify cold offline/error sync shows error + Retry even when navigator.onLine is false
+  const coldEnv = {
+    ...env,
+    navigator: { onLine: false },
+    history: { state: null, pushState(s) { this.state = s; }, back() { this.state = null; }, replaceState(s) { this.state = s; } },
+  };
+  const emptyNode = makeNode('p');
+  emptyNode.dataset = { inboxEmpty: '' };
+  emptyNode.textContent = 'Cargando notificaciones…';
+  emptyNode.hasAttribute = a => a === 'data-inbox-empty';
+  const coldPartial = makeNode('div');
+  coldPartial.dataset = { inboxContent: '', user: '7', revision: '', canReply: 'true', cached: '0' };
+  coldPartial.children.push(emptyNode);
+  coldPartial._queries = new Map([['[data-inbox-empty]', emptyNode]]);
+  const cById = new Map();
+  const cBody = makeNode('div');
+  const cStatus = makeNode('p');
+  const cRetry = makeNode('button');
+  const cError = makeNode('p');
+  const cOpener = makeNode('a'); cOpener.href = 'http://localhost/notificaciones/';
+  const cPanel = makeNode('dialog', 'inboxPanel'); cById.set('inboxPanel', cPanel);
+  const cInbox = makeNode('main', 'maintenanceInbox'); cById.set('maintenanceInbox', cInbox);
+  cInbox.dataset = { changesUrl: '/notificaciones/cambios/', syncUrl: '/notificaciones/sincronizar/' };
+  cInbox._queries = new Map([
+    ['[data-inbox-body]', cBody],
+    ['[data-inbox-error]', cError],
+    ['[data-inbox-status]', cStatus],
+    ['[data-inbox-retry]', cRetry],
+    ['[data-inbox-back]', makeNode('a')],
+    ['[data-inbox-admin]', makeNode('a')],
+  ]);
+  let recoverCloud = false;
+  const cDoc = {
+    ...doc,
+    getElementById: id => cById.get(id) || null,
+    querySelector: sel => sel === '[data-open-inbox]' ? cOpener : null,
+    createElement: tag => {
+      const node = doc.createElement(tag);
+      if (tag === 'template') {
+        Object.defineProperty(node, 'innerHTML', {
+          set(v) {
+            node._raw = v;
+            node.content = makeNode('fragment');
+            const chosen = v.includes('cold-ph') ? coldPartial : Object.assign(makeNode('div'), {
+              dataset: { inboxContent: '', user: '7', revision: 'rev-recovered', canReply: 'true', cached: '1' },
+            });
+            node.content._queries = new Map([['[data-inbox-content]', chosen]]);
+          },
+        });
+      }
+      return node;
+    },
+  };
+  coldEnv.document = cDoc;
+  coldEnv.fetch = async (url) => {
+    if (String(url).includes('partial=1')) {
+      return { ok: true, redirected: false, text: async () => 'cold-ph' };
+    }
+    if (!recoverCloud) {
+      return { ok: true, json: async () => ({ changed: false, offline: true, error: 'Sin conexión con la nube.' }) };
+    }
+    return { ok: true, json: async () => ({ changed: true, revision: 'rev-recovered', html: 'recovered' }) };
+  };
+  coldEnv.window = coldEnv;
+  vm.createContext(coldEnv);
+  vm.runInContext(fs.readFileSync('android/app/src/main/assets/static/mobileApp/maintenance-inbox.js', 'utf8'), coldEnv);
+
+  // Trigger pointerenter right before click -> must still handle failure cleanly and never freeze on placeholder
+  cOpener.dispatchEvent({ type: 'pointerenter' });
+  cOpener.dispatchEvent({ type: 'click', button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } });
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(cPanel.open, true);
+  assert.equal(cStatus.textContent, 'Sin conexión con la nube.');
+  assert.equal(cRetry.hidden, false, 'Retry button must become visible on offline/cloud error');
+  assert.equal(emptyNode.textContent.includes('Cargando notificaciones'), false, 'Cold placeholder must not remain stuck');
+
+  recoverCloud = true;
+  cRetry.dispatchEvent({ type: 'click' });
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(cRetry.hidden, true, 'Successful retry must hide retry button and apply synced inbox');
+  assert.equal(cBody.firstElementChild.dataset.revision, 'rev-recovered');
 }
 
 console.log('[OK] mandatory_autosave_parity_smoke JS VM checks passed');
@@ -537,6 +619,8 @@ def run_browser_e2e_checks():
             'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
         )
 
+        fail_inbox = {'active': True}
+
         def fake_cloud(path, data=None, *, output=None, method=None, timeout=None):
             if path == '/health':
                 return {'status': 'ok', 'protocol': 2}
@@ -547,6 +631,8 @@ def run_browser_e2e_checks():
             if path == '/projects':
                 return {'projects': []}
             if path == '/inbox' or path.startswith('/inbox?'):
+                if fail_inbox['active']:
+                    raise cloud.CloudError('Sin conexión con la nube.', 503)
                 return inbox_payload
             if path.startswith('/inbox/changes'):
                 rev = path.split('revision=')[-1] if 'revision=' in path else ''
@@ -679,9 +765,13 @@ def run_browser_e2e_checks():
                     assert 'Sincronizar pendientes' not in page.locator('dialog.pwa-panel').text_content()
                     page.locator('dialog.pwa-panel .pwa-close').click()
 
-                    # Open #inboxPanel via [data-open-inbox], sync items, open lightbox & close it cleanly
+                    # Open #inboxPanel while cloud is unreachable -> verify error + Retry recover cleanly!
                     page.locator('a[data-open-inbox]').click()
                     page.wait_for_function('document.getElementById("inboxPanel")?.open === true', timeout=8000)
+                    page.wait_for_function('document.querySelector("#inboxPanel [data-inbox-retry]")?.hidden === false', timeout=8000)
+                    assert 'Cargando notificaciones' not in (page.locator('#inboxPanel [data-inbox-body]').text_content() or '')
+                    fail_inbox['active'] = False
+                    page.locator('#inboxPanel [data-inbox-retry]').click()
                     page.wait_for_selector('#inboxPanel [data-evidence-preview]', timeout=10000)
                     page.locator('#inboxPanel [data-evidence-preview]').first.click()
                     page.wait_for_function('document.querySelector("#inboxPanel dialog.evidence-lightbox")?.open === true', timeout=5000)

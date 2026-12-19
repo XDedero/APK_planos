@@ -228,6 +228,25 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     const submissionPartsMap = spareParts && reviewReportIds.length
       ? await spareParts.reservedUsageForSubmissions(user, reviewReportIds)
       : new Map();
+    const rolesCache = new Map();
+    const getRoles = async currentBtn => {
+      if (!currentBtn) return {responsible: [], supervisors: []};
+      const cacheKey = `${currentBtn.kind}:${currentBtn.id}`;
+      if (!rolesCache.has(cacheKey)) {
+        rolesCache.set(cacheKey, await roles(user, currentBtn, null, await getMembers()));
+      }
+      return rolesCache.get(cacheKey);
+    };
+    const awaitingCache = new Map();
+    const isAwaitingReview = async key => {
+      const cacheKey = String(key);
+      if (!awaitingCache.has(cacheKey)) {
+        const open = await q(`SELECT 1 FROM ${model(user,'maintenancesubmission')}
+          WHERE maintenance_key=$1 AND status IN ('uploading','pending')`, [key]);
+        awaitingCache.set(cacheKey, open.length > 0);
+      }
+      return awaitingCache.get(cacheKey);
+    };
     const items = [], reviews = [], events = [];
     for (const row of rows) {
       const {latest_date, latest_title, latest_description, latest_used_parts, push_state: _push, ...item} = row;
@@ -237,7 +256,8 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
         const [report] = await q(`SELECT id AS pk, maintenance_key, title,description,plan_name,button_name,responsible_name,
           created_at, jsonb_array_length(drive_images) AS photos FROM ${model(user,'maintenancesubmission')}
           WHERE id=$1 AND status='pending'`, [row.review_report_id]);
-        if (!report || !(await accessToReview(user, uid, report))) continue;
+        const currentBtn = report ? await getButton(report.maintenance_key) : null;
+        if (!report || !(await accessToReview(user, uid, report, null, currentBtn, await getMembers(), getRoles))) continue;
         reviews.push({
           ...report,
           drive_images: Array.from({length: report.photos}, () => true),
@@ -268,12 +288,11 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
             item.button_category_id = current?.category_id ? String(current.category_id) : '';
             item.button_category_name = current?.category_name || row.category_name || '';
             if (matches(current, {last_day: row.last_maintenance, due_day: row.due_date})) {
-              const assigned = await roles(user, current, null, await getMembers());
+              const assigned = await getRoles(current);
               if (assigned.responsible.some(member => String(member.id) === String(uid))) {
                 item.can_submit = assigned.supervisors.length > 0;
                 item.needs_supervisor = !item.can_submit;
-                item.awaiting_review = (await q(`SELECT 1 FROM ${model(user,'maintenancesubmission')}
-                  WHERE maintenance_key=$1 AND status IN ('uploading','pending')`, [row.maintenance_key])).length > 0;
+                item.awaiting_review = await isAwaitingReview(row.maintenance_key);
               }
             }
           }
@@ -304,11 +323,39 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
         AND NOT EXISTS (SELECT 1 FROM ${model(user,'latestmaintenance')} l
           WHERE l.maintenance_key=b.maintenance_key AND l.performed_on=(${dates})::date)
         ORDER BY b.maintenance_key,b.id DESC LIMIT 250`,[user.username]);
-      for (const row of rows) {
+      const keys = [...new Set(rows.map(r => String(r.maintenance_key)).filter(Boolean))];
+      const existingByKey = new Map();
+      if (keys.length) {
+        const currentNotices = await q(`SELECT maintenance_key::text AS maintenance_key, kind, day::text AS day,
+            last_maintenance::text AS last_maintenance, due_date::text AS due_date
+          FROM ${model(user,'maintenancenotification')}
+          WHERE recipient_id=$1 AND NOT button_deleted AND maintenance_key = ANY($2::uuid[])
+            AND kind IN ('alert','reminder','retry')`, [uid, keys]);
+        for (const notice of currentNotices) {
+          const k = String(notice.maintenance_key);
+          const list = existingByKey.get(k) || [];
+          list.push(notice);
+          existingByKey.set(k, list);
+        }
+      }
+      const needsSync = rows.filter(row => {
+        const notices = existingByKey.get(String(row.maintenance_key));
+        if (!notices?.length) return true;
+        const sameDates = n => (n.last_maintenance ?? null) === (row.last_maintenance ?? null) &&
+          (n.due_date ?? null) === (row.due_date ?? null);
+        if (notices.some(n => n.kind === 'retry' && sameDates(n))) return false;
+        if (row.overdue) {
+          return !notices.some(n => n.kind === 'alert' && sameDates(n) && String(n.day || '') >= String(row.day || ''));
+        }
+        return !notices.some(n => n.kind === 'reminder' && sameDates(n));
+      });
+      if (!needsSync.length) continue;
+      const members = await activeMembers(user);
+      for (const row of needsSync) {
         await db.begin(async tx=>{
           const current=await button(user,row.maintenance_key,tx);
           if (!current || current.last_day!==row.last_maintenance || current.due_day!==row.due_date) return;
-          const assigned=await roles(user,current,tx);
+          const assigned=await roles(user,current,tx,members);
           if (!assigned.responsible.some(member=>String(member.id)===String(uid))) return;
           const notices=model(user,'maintenancenotification');
           const [retry]=await tx.unsafe(`SELECT 1 FROM ${notices} WHERE kind='retry' AND maintenance_key=$1
@@ -338,10 +385,12 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     return current && current.last_day && current.due_day && current.last_day === notice.last_day && current.due_day === notice.due_day;
   }
 
-  async function accessToReview(user, uid, report, tx, current) {
+  async function accessToReview(user, uid, report, tx, current, cachedMembers = null, resolveRoles = null) {
     if (user.role !== 'administrator' || !report) return false;
     current ??= await button(user, report.maintenance_key, tx);
-    return current && (await roles(user, current, tx)).supervisors.some(member => String(member.id) === String(uid));
+    if (!current) return false;
+    const assigned = resolveRoles ? await resolveRoles(current) : await roles(user, current, tx, cachedMembers);
+    return assigned.supervisors.some(member => String(member.id) === String(uid));
   }
 
   async function reportRequest(user, operation, tx) {

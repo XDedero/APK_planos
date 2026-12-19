@@ -3,6 +3,7 @@ import copy
 from datetime import date, datetime
 from html import unescape
 import json
+import logging
 from pathlib import Path
 import re
 import threading
@@ -36,6 +37,7 @@ from .models import PendingOperation
 _cache_lock = threading.Lock()
 _dismiss_epoch = 0
 _dismissed_recently = {}
+_logger = logging.getLogger(__name__)
 
 
 def prepare_item(item, user_pk=None):
@@ -280,9 +282,9 @@ def refresh():
     with _cache_lock:
         epoch_before = _dismiss_epoch
         cached = read_local_inbox()
-    if cached and not cloud.request('/inbox/changes?revision=' + cached['revision'], timeout=5)['changed']:
+    if cached and not cloud.request('/inbox/changes?revision=' + cached['revision'], timeout=12)['changed']:
         return cached
-    data = cloud.request('/inbox', timeout=8)
+    data = cloud.request('/inbox', timeout=25)
     return save_remote_snapshot(data, epoch_before=epoch_before)
 
 
@@ -297,13 +299,17 @@ def download_inbox():
 
 @require_GET
 def notifications(request):
+    partial = request.GET.get('partial') == '1'
     if not request.user.is_authenticated:
+        if partial:
+            return HttpResponse(status=401)
         return redirect('index')
     data = read_local_inbox()
-    template = 'mobileApp/maintenance_inbox_content.html' if request.GET.get('partial') == '1' else 'mobileApp/maintenance_inbox.html'
-    return html_response(render(request, template, _build_inbox_context(
+    template = 'mobileApp/maintenance_inbox_content.html' if partial else 'mobileApp/maintenance_inbox.html'
+    response = render(request, template, _build_inbox_context(
         request, data, page_number=request.GET.get('page'), review_page_number=request.GET.get('revision'),
-    )))
+    ))
+    return response if partial else html_response(response)
 
 
 @require_GET
@@ -319,7 +325,7 @@ def sync(request):
     review_page_number = request.GET.get('review_page')
     try:
         if local_revision:
-            changed = cloud.request('/inbox/changes?' + urlencode({'revision': local_revision}), timeout=5)['changed']
+            changed = cloud.request('/inbox/changes?' + urlencode({'revision': local_revision}), timeout=12)['changed']
             if not changed:
                 if client_revision == local_revision:
                     return JsonResponse({'changed': False, 'revision': local_revision})
@@ -329,7 +335,7 @@ def sync(request):
                     request=request,
                 )
                 return JsonResponse({'changed': True, 'revision': local_revision, 'html': html})
-        remote = cloud.request('/inbox', timeout=10)
+        remote = cloud.request('/inbox', timeout=25)
         data = save_remote_snapshot(remote, epoch_before=epoch_before)
         html = render_to_string(
             'mobileApp/maintenance_inbox_content.html',
@@ -338,6 +344,7 @@ def sync(request):
         )
         return JsonResponse({'changed': True, 'revision': data.get('revision', ''), 'html': html})
     except cloud.CloudError as exc:
+        _logger.warning('Inbox sync failed (%s): %s', exc.status, exc)
         if exc.status in (401, 403):
             return JsonResponse({'error': str(exc)}, status=exc.status)
         return JsonResponse({'changed': False, 'offline': True, 'error': str(exc), 'revision': local_revision})
@@ -350,7 +357,7 @@ def changes(request):
     if request.GET.get('revision') is None:
         return JsonResponse({'changed': True})
     try:
-        return JsonResponse(cloud.request('/inbox/changes?' + urlencode({'revision': request.GET['revision']}), timeout=5))
+        return JsonResponse(cloud.request('/inbox/changes?' + urlencode({'revision': request.GET['revision']}), timeout=12))
     except cloud.CloudError as exc:
         return JsonResponse({'error': str(exc)}, status=exc.status)
 

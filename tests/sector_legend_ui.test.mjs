@@ -377,3 +377,41 @@ test('APK DXF legend also zooms cleanly, avoids zoom redraws, and hides labels b
   assert.equal(layer.querySelectorAll('.sector-label').length, 0);
   assert.equal(layer.querySelectorAll('.sector-legend-frame').length, 0);
 });
+
+test('plan-sectors.css contains overflow and adds vertical scrollbar for sector legend box', () => {
+  const css = fs.readFileSync(path.join(STATIC_DIR, 'plan-sectors.css'), 'utf8');
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = css.match(new RegExp(`^${escaped}\\s*\\{([^}]*)\\}`, 'm'));
+    assert.ok(match, `Missing CSS rule for ${selector}`);
+    return match[1];
+  };
+
+  const legend = rule('.plan-sector-legend');
+  assert.match(legend, /display:\s*flex/);
+  assert.match(legend, /flex-direction:\s*column/);
+  assert.match(legend, /box-sizing:\s*border-box/);
+  assert.match(legend, /max-width:\s*min\(240px,\s*55%,\s*calc\(100%\s*-\s*20px\)\)/);
+  assert.match(legend, /max-height:\s*min\(36%,\s*calc\(100%\s*-\s*20px\)\)/);
+  assert.match(legend, /overflow:\s*hidden/);
+
+  assert.match(rule('.plan-sector-legend-header'), /flex:\s*0 0 auto/);
+  assert.match(rule('.plan-sector-legend-toggle'), /flex-shrink:\s*0/);
+
+  const list = rule('.plan-sector-legend-list');
+  assert.match(list, /display:\s*flex/);
+  assert.match(list, /flex-direction:\s*column/);
+  assert.match(list, /flex:\s*1 1 auto/);
+  assert.match(list, /min-height:\s*0/);
+  assert.match(list, /min-width:\s*0/);
+  assert.match(list, /overflow-y:\s*auto/);
+  assert.match(list, /overflow-x:\s*hidden/);
+  assert.match(list, /overscroll-behavior:\s*contain/);
+  assert.match(list, /scrollbar-width:\s*thin/);
+  assert.match(css, /\.plan-sector-legend-list::-webkit-scrollbar\s*\{\s*width:\s*6px;\s*\}/);
+
+  assert.match(rule('.plan-sector-legend-list > .sector-row'), /min-width:\s*0/);
+  assert.match(rule('.plan-sector-legend-list > .sector-row'), /flex-shrink:\s*0/);
+  assert.match(rule('.sector-legend-item'), /min-width:\s*0/);
+  assert.match(rule('.sector-legend-name'), /min-width:\s*0/);
+});

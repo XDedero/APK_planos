@@ -25,7 +25,7 @@
       <label class="form-label" for="sectorName">Nombre del sector</label>
       <input id="sectorName" class="form-control mb-3" maxlength="120" required>
       <label class="form-label" for="sectorShape">Forma</label>
-      <select id="sectorShape" class="form-select mb-3"><option value="brush">Pincel libre</option><option value="polygon">Polígono de seis puntos</option><option value="circle">Circular</option><option value="square">Cuadrada</option><option value="rectangle">Rectangular</option><option value="triangle">Triangular</option></select>
+      <select id="sectorShape" class="form-select mb-3"><option value="brush">Pincel libre</option><option value="polygon">Polígono de ocho puntos</option><option value="circle">Circular</option><option value="square">Cuadrada</option><option value="rectangle">Rectangular</option><option value="triangle">Triangular</option></select>
       <label class="form-label" for="sectorColor">Color del sector</label>
       <div class="d-flex gap-2 align-items-center mb-3"><input type="color" id="sectorColor" class="form-control form-control-color" value="#22c55e"><div id="sectorPalette" class="sector-palette"></div></div>
       <p class="small text-muted">Después podrás dibujar, mover, girar y cambiar el tamaño directamente sobre el plano.</p>
@@ -233,7 +233,7 @@
     });
     function tracedPolygon() {
         const points=editing.vertices;
-        if(points.length!==6) return null;
+        if(points.length!==8) return null;
         const xs=points.map(p=>p[0]),ys=points.map(p=>p[1]);
         const left=Math.min(...xs),right=Math.max(...xs),top=Math.min(...ys),bottom=Math.max(...ys);
         const x=(left+right)/2,y=(top+bottom)/2,width=Math.max(1,right-left),height=Math.max(1,bottom-top);
@@ -246,7 +246,7 @@
         const points=editing.vertices,color=editing.draft.color,polygon=tracedPolygon();
         if(polygon) drawSector(polygon);
         if(points.length>1) {
-            layer.append(svgNode(points.length===6?'polygon':'polyline',
+            layer.append(svgNode(points.length===8?'polygon':'polyline',
                 {points:points.join(' '),fill:'none',stroke:color,'stroke-width':2,'vector-effect':'non-scaling-stroke'}));
         }
         const matrix=layer.getScreenCTM();
@@ -379,8 +379,8 @@
         const hint=byId('sectorDrawingHint');
         if(editing.vertices) {
             const count=editing.vertices.length;
-            hint.textContent=count<6? `Marca seis puntos en orden sobre el contorno del sector. ${count} de 6 puntos.`
-                : tracedPolygon()?'6 de 6 puntos. Guarda el sector para confirmar el contorno.'
+            hint.textContent=count<8? `Marca ocho puntos en orden sobre el contorno del sector. ${count} de 8 puntos.`
+                : tracedPolygon()?'8 de 8 puntos. Guarda el sector para confirmar el contorno.'
                 :'El contorno se cruza o no encierra un área. Deshaz los puntos necesarios y vuelve a marcarlos.';
         } else {
             hint.textContent=paint?'Dibuja sobre el plano. Puedes añadir varios trazos; «Mover / ajustar» permite transformar el sector.':'Arrastra la figura para moverla, sus bordes o esquinas para estirarla y el punto superior para girarla. Mayús mantiene las proporciones.';
@@ -681,7 +681,7 @@
         if(vertexTap?.id===event.pointerId) {
             vertexTap=null;
             const points=editing?.vertices;
-            if(event.type!=='pointerup'||!points||points.length===6||saving) return;
+            if(event.type!=='pointerup'||!points||points.length===8||saving) return;
             const p=point(event),d=dimensions();
             if(!p||!d||p.x<0||p.x>d.width||p.y<0||p.y>d.height) return;
             points.push([p.x,p.y]);syncFields();draw();

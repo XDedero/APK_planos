@@ -146,7 +146,7 @@ def valid_point(point):
     )
 
 
-def clean_sectors(value, *, pages=None):
+def clean_sectors(value, *, pages=None, allow_legacy_polygons=True):
     if not isinstance(value, list) or len(value) > MAX_SECTORS:
         raise ValidationError('Un plano admite hasta 200 sectores.')
     result, identifiers, total_points = [], set(), 0
@@ -200,8 +200,9 @@ def clean_sectors(value, *, pages=None):
             row.update(brush_size=size, strokes=strokes)
         elif shape == 'polygon':
             points = item.get('points')
-            if not isinstance(points, list) or len(points) != 6 or not all(map(valid_point, points)) or not simple_polygon(points):
-                raise ValidationError('Marque seis puntos distintos en el orden del contorno, sin cruzar los lados.')
+            valid_counts = (6, 8) if allow_legacy_polygons else (8,)
+            if not isinstance(points, list) or len(points) not in valid_counts or not all(map(valid_point, points)) or not simple_polygon(points):
+                raise ValidationError('Marque ocho puntos distintos en el orden del contorno, sin cruzar los lados.')
             row['points'] = points
         result.append(row)
     if len(json.dumps(result)) > 1024 * 1024:

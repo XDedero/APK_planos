@@ -415,3 +415,37 @@ test('plan-sectors.css contains overflow and adds vertical scrollbar for sector 
   assert.match(rule('.sector-legend-item'), /min-width:\s*0/);
   assert.match(rule('.sector-legend-name'), /min-width:\s*0/);
 });
+
+test('plan-sectors.js and sector-geometry.js enforce 8-point polygons (b01c2da)', () => {
+  const sectorsSrc = fs.readFileSync(path.join(STATIC_DIR, 'plan-sectors.js'), 'utf8');
+  assert.ok(sectorsSrc.includes('<option value="polygon">Polígono de ocho puntos</option>'));
+  assert.ok(sectorsSrc.includes('if(points.length!==8) return null;'));
+  assert.ok(sectorsSrc.includes("points.length===8?'polygon':'polyline'"));
+  assert.ok(sectorsSrc.includes('Marca ocho puntos en orden sobre el contorno del sector. ${count} de 8 puntos.'));
+  assert.ok(sectorsSrc.includes('8 de 8 puntos. Guarda el sector para confirmar el contorno.'));
+  assert.ok(sectorsSrc.includes('points.length===8||saving'));
+  assert.equal(sectorsSrc.includes('Polígono de seis puntos'), false);
+  assert.equal(sectorsSrc.includes('de 6 puntos'), false);
+
+  const geomSrc = fs.readFileSync(path.join(STATIC_DIR, 'sector-geometry.js'), 'utf8');
+  const geomSandbox = { window: {}, Math, Number, Array, Object };
+  vm.runInNewContext(geomSrc, geomSandbox);
+  const { simplePolygon, containsPoint, transform } = geomSandbox.window.SectorGeometry;
+
+  const points = [[-0.5, -0.5], [0.5, -0.5], [0.5, -0.1], [0.25, -0.1], [0.25, 0], [0, 0], [0, 0.5], [-0.5, 0.5]];
+  const polygon = { id: 'p8', shape: 'polygon', page: 1, x: 500, y: 500, width: 200, height: 200, rotation: 37, points };
+  const at = (u, v, page = 1) => {
+    const [x, y] = transform(polygon, [u, v]);
+    return { x, y, page };
+  };
+  assert.equal(simplePolygon(points), true);
+  assert.equal(simplePolygon([0, 2, 1, 4, 3, 6, 5, 7].map((index) => points[index])), false);
+  assert.equal(containsPoint(polygon, at(-0.25, 0.25)), true);
+  assert.equal(containsPoint(polygon, at(0.25, 0.25)), false);
+  assert.equal(containsPoint(polygon, at(-0.25, 0.25, 2)), false);
+
+  // Legacy 6-point polygons remain geometrically readable for existing saved sectors.
+  const legacyPoints = [[-0.5, -0.5], [0.5, -0.5], [0.5, 0], [0, 0], [0, 0.5], [-0.5, 0.5]];
+  assert.equal(simplePolygon(legacyPoints), true);
+  assert.equal(containsPoint({ ...polygon, points: legacyPoints }, at(-0.25, 0.25)), true);
+});

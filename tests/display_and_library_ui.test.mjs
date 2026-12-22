@@ -55,8 +55,19 @@ test('plan-display.js removes button resize control and keeps opacity only', () 
   };
 
   let dockEl = null;
+  const zoomGroup = makeEl('div');
+  zoomGroup.id = 'pdfZoomGroup';
+  zoomGroup.parentElement = null;
   const ctx = {
-    document: { createElement: (tag) => (dockEl = makeEl(tag)) },
+    document: {
+      createElement: (tag) => {
+        const el = makeEl(tag);
+        el.prepend = (child) => { child.parentElement = el; el._prepended = child; };
+        dockEl = el;
+        return el;
+      },
+      getElementById: (id) => (id === 'pdfZoomGroup' ? zoomGroup : null),
+    },
     window: {},
     Number,
     String,
@@ -66,15 +77,27 @@ test('plan-display.js removes button resize control and keeps opacity only', () 
   assert.equal(ctx.window.planDisplay.flush(), true);
 
   const viewport = makeEl('div');
-  ctx.window.planDisplay.render({ plan: { id: 1 }, viewport }, { buttonId: 10 });
+  ctx.window.planDisplay.render({ kind: 'pdf', plan: { id: 1 }, viewport }, { buttonId: 10 });
   assert.equal(dockEl.hidden, false);
+  assert.equal(zoomGroup.hidden, false);
+  assert.equal(dockEl._prepended, zoomGroup);
   const slider = dockEl.querySelector('input');
   slider.value = '40';
   slider.listeners.input();
   assert.equal(viewport.style.getProperty('--plan-annotation-opacity'), '0.4');
+
+  // DXF plans keep their own zoom controls; PDF zoom group stays hidden.
+  ctx.window.planDisplay.render({ kind: 'dxf', plan: { id: 2 }, viewport }, { buttonId: 11 });
+  assert.equal(dockEl.hidden, false);
+  assert.equal(zoomGroup.hidden, true);
+
+  // Clearing context hides both dock and PDF zoom group.
+  ctx.window.planDisplay.render(null);
+  assert.equal(dockEl.hidden, true);
+  assert.equal(zoomGroup.hidden, true);
 });
 
-test('project-workflow.js deduplicates cloud, local, and device rows without duplicating renamed UUID entries', () => {
+test('project-workflow.js deduplicates cloud and local rows and hides stale or device-only entries once cloud loads', () => {
   const wfSrc = fs.readFileSync(path.join(staticDir, 'project-workflow.js'), 'utf8');
   const cssSrc = fs.readFileSync(path.join(staticDir, 'project-workflow.css'), 'utf8');
   assert.equal(wfSrc.includes('plan-size-control'), false);
@@ -89,19 +112,19 @@ test('project-workflow.js deduplicates cloud, local, and device rows without dup
   const localRows = [
     { kind: 'pdf', plan_id: 1, name: 'Plano A local', cloud_key: 'uuid-key-1', cloud_origin: 'drv-1', date: '2026-12-10T09:00:00Z' },
     { kind: 'pdf', plan_id: 2, name: 'Plano A segunda copia', cloud_key: 'uuid-key-1', cloud_origin: '', date: '2026-12-10T09:30:00Z' },
+    { kind: 'pdf', plan_id: 3, name: 'Plano obsoleto', cloud_key: 'stale-1', cloud_origin: 'drv-stale', cloud_status: 'synced', date: '2026-12-10T08:30:00Z' },
+    { kind: 'pdf', plan_id: 4, name: 'Plano subiendo', cloud_key: 'uploading-1', cloud_origin: '', cloud_status: 'pending', date: '2026-12-10T09:45:00Z' },
   ];
   const deviceRows = [
-    { kind: 'pdf', plan_id: 1, name: 'Plano A local', cloud_key: 'uuid-key-1', cloud_origin: 'drv-1', date: '2026-12-10T09:00:00Z' },
-    { kind: 'pdf', plan_id: 50, name: 'Local sin nube', cloud_key: 'local-only-1', cloud_origin: '', date: '2026-12-10T08:00:00Z' },
-    { kind: 'pdf', plan_id: 50, name: 'Local sin nube dup', cloud_key: 'local-only-1', cloud_origin: '', date: '2026-12-10T07:00:00Z' },
+    { kind: 'pdf', plan_id: 50, name: 'Solo dispositivo', cloud_key: 'local-only-1', cloud_origin: '', date: '2026-12-10T08:00:00Z' },
   ];
   const libCtx = {
     cloudRows,
     localRows,
     deviceRows,
     ownHistory: false,
-    matchesDevice: (copy, device) => copy.kind === device.kind && (copy.plan_id === device.plan_id || (copy.cloud_key && copy.cloud_key === device.cloud_key)),
-    byId: (id) => ({ value: id === 'savedDeviceFilter' ? 'all' : id === 'savedCloudOrder' ? 'newest' : '' }),
+    cloudLoaded: true,
+    byId: (id) => ({ value: id === 'savedCloudOrder' ? 'newest' : '' }),
     Intl,
     Date,
     Number,
@@ -113,6 +136,7 @@ test('project-workflow.js deduplicates cloud, local, and device rows without dup
   assert.equal(merged.length, 2);
   assert.equal(merged[0].cloud.id, 'drv-1');
   assert.equal(merged[0].copies.length, 2);
-  assert.ok(merged[0].device);
-  assert.equal(merged[1].device.plan_id, 50);
+  assert.equal(merged[1].name, 'Plano subiendo');
+  assert.equal(merged.some((item) => item.name === 'Plano obsoleto'), false);
+  assert.equal(merged.some((item) => item.name === 'Solo dispositivo'), false);
 });

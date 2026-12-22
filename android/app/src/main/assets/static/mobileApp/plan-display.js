@@ -23,14 +23,21 @@
     window.planDisplay = {
         flush: () => true,
         render(context) {
+            const zoomGroup = document.getElementById?.('pdfZoomGroup');
             if (!context) {
                 dock.hidden = true;
+                if (zoomGroup) zoomGroup.hidden = true;
                 current = null;
                 opacity = 1;
                 return;
             }
             if (current?.plan !== context.plan) opacity = 1;
             current = context;
+            const isPdf = !context.kind || context.kind === 'pdf';
+            if (zoomGroup) {
+                zoomGroup.hidden = !isPdf;
+                if (isPdf && zoomGroup.parentElement !== dock) dock.prepend?.(zoomGroup);
+            }
             const frame = context.viewport.closest('.plan-view-frame') || context.viewport;
             if (dock.previousElementSibling !== frame) frame.after(dock);
             dock.hidden = false;

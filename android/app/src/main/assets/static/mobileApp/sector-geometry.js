@@ -187,8 +187,23 @@
         }
         return closest;
     }
+    function fromWorldPolygon(sector, worldPoints) {
+        const xs = worldPoints.map(p => p[0]);
+        const ys = worldPoints.map(p => p[1]);
+        const left = Math.min(...xs), right = Math.max(...xs);
+        const top = Math.min(...ys), bottom = Math.max(...ys);
+        const x = (left + right) / 2;
+        const y = (top + bottom) / 2;
+        const width = Math.max(1, right - left);
+        const height = Math.max(1, bottom - top);
+        const points = worldPoints.map(([px, py]) => [
+            Math.max(-0.5, Math.min(0.5, (px - x) / width)),
+            Math.max(-0.5, Math.min(0.5, (py - y) / height)),
+        ]);
+        return { ...sector, x, y, width, height, rotation: 0, points };
+    }
     const api={coverage, contains:(sector,button)=>coverage(sector,button)>.5+1e-8,
-        containsPoint, sectorAt, simplePolygon, polygons, transform, resize};
+        containsPoint, sectorAt, simplePolygon, polygons, transform, resize, fromWorldPolygon};
     if(typeof module!=='undefined') module.exports=api;
     else root.SectorGeometry=api;
 })(typeof window!=='undefined'?window:globalThis);

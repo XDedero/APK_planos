@@ -227,6 +227,7 @@
         if (busy || !plan || !appState.user) return;
         const marker = plan.markers.find((item) => item.id === Number(id));
         if (!marker) return;
+        if (window.planExcel?.handlePickedMarker?.(marker)) return;
         const alreadySelected = selectedId === marker.id;
         selectedId = marker.id;
         updateMarkers();
@@ -565,6 +566,7 @@
     }
 
     function reset({ closeEditor = true } = {}) {
+        window.planExcel?.clearMinimizedDraft?.();
         window.projectWorkspace?.deactivate('pdf');
         revision += 1;
         closeAreaControls();
@@ -587,10 +589,11 @@
         if (!appState.user) return;
         switchView(view);
         activateProject();
+        window.planExcel?.syncResumePill?.();
         if (!plan) status('Importe un PDF o abra uno guardado para comenzar.');
         else viewer.fit();
     });
-    byId('btnPdfBack').addEventListener('click', () => { hideDialog(); switchView(viewMainMenu); });
+    byId('btnPdfBack').addEventListener('click', () => { hideDialog(); switchView(viewMainMenu); window.planExcel?.syncResumePill?.(); });
     byId('btnPdfSaved').addEventListener('click', () => window.projectWorkspace?.showSaved());
     const PICKER_CONTEXT_KEY = 'planos.android.pickerContext';
     function clearPdfPickerContext() {

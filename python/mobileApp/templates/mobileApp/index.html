@@ -445,14 +445,6 @@
                                     <button type="button" id="btnPdfNextPage" class="btn pdf-tool-action" aria-label="Página siguiente"><i class="bi bi-chevron-right" aria-hidden="true"></i></button>
                                 </div>
                             </div>
-                            <div>
-                                <span class="pdf-control-label">Vista del plano</span>
-                                <div class="pdf-zoom-controls">
-                                    <button type="button" id="btnPdfZoomOut" class="btn pdf-tool-action" aria-label="Alejar PDF"><i class="bi bi-dash-lg" aria-hidden="true"></i></button>
-                                    <button type="button" id="btnPdfZoomIn" class="btn pdf-tool-action" aria-label="Acercar PDF"><i class="bi bi-plus-lg" aria-hidden="true"></i></button>
-                                    <button type="button" id="btnPdfFit" class="btn pdf-tool-action pdf-fit-action"><i class="bi bi-arrows-fullscreen" aria-hidden="true"></i><span>Ajustar</span></button>
-                                </div>
-                            </div>
                         </div>
                         <div class="pdf-mode-toolbar mb-3" role="group" aria-label="Modo del plano">
                             <button type="button" id="btnPdfAddMarker" class="btn pdf-mode-action" aria-pressed="false"><i class="bi bi-plus-circle" aria-hidden="true"></i><span>Añadir botón</span></button>
@@ -480,6 +472,11 @@
                             </div>
                         </section>
                         <div id="pdfViewport" data-pdfjs-url="{% static 'mobileApp/vendor/pdfjs/pdf-entry.mjs' %}?v={{ asset_version }}" data-worker-url="{% static 'mobileApp/vendor/pdfjs/pdf.worker-entry.mjs' %}?v={{ asset_version }}" tabindex="0" aria-label="Plano PDF con botones configurables"></div>
+                        <div id="pdfZoomGroup" class="pdf-zoom-controls" role="group" aria-label="Vista del plano">
+                            <button type="button" id="btnPdfZoomOut" class="btn pdf-tool-action" aria-label="Alejar PDF"><i class="bi bi-dash-lg" aria-hidden="true"></i></button>
+                            <button type="button" id="btnPdfZoomIn" class="btn pdf-tool-action" aria-label="Acercar PDF"><i class="bi bi-plus-lg" aria-hidden="true"></i></button>
+                            <button type="button" id="btnPdfFit" class="btn pdf-tool-action pdf-fit-action"><i class="bi bi-arrows-fullscreen" aria-hidden="true"></i><span>Ajustar</span></button>
+                        </div>
                         <p class="small text-muted mt-2">Pulse un botón para seleccionarlo y vuelva a pulsarlo para abrir su ficha.</p>
                         <div id="pdfMarkerList" class="pdf-marker-list" aria-label="Botones de esta página"></div>
                     </section>
@@ -512,22 +509,16 @@
                 <div class="modal-body">
                     <div class="row g-2 mb-3">
                         <div class="col-6">
-                            <label class="form-label small" for="savedDeviceFilter">Copia en este dispositivo</label>
-                            <select id="savedDeviceFilter" class="form-select form-select-sm">
-                                <option value="all">Todos</option><option value="local">Guardados en este dispositivo</option><option value="cloud">Sin copia en este dispositivo</option>
-                            </select>
-                        </div>
-                        <div class="col-6">
                             <label class="form-label small" for="savedCloudOrder">Orden</label>
                             <select id="savedCloudOrder" class="form-select form-select-sm">
-                                <option value="device">Guardados en el dispositivo primero</option><option value="newest">Fecha de nube reciente</option><option value="oldest">Fecha de nube antigua</option>
+                                <option value="newest">Fecha de nube reciente</option><option value="oldest">Fecha de nube antigua</option>
                             </select>
                         </div>
                         <div class="col-6">
                             <label class="form-label small" for="savedCloudDate">Fecha en la nube</label>
                             <input type="date" id="savedCloudDate" class="form-control form-control-sm">
                         </div>
-                        <div class="col-6 d-flex align-items-end">
+                        <div class="col-12">
                             <button type="button" id="btnCloudProjects" class="btn btn-outline-primary btn-sm w-100">Actualizar lista</button>
                         </div>
                     </div>

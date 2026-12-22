@@ -20,9 +20,22 @@ svg.plan-sectors-layer { position: absolute; inset: 0; width: 100%; height: 100%
 .sector-handle:is([data-sector-handle="w"],[data-sector-handle="e"]) { cursor: ew-resize; }
 .sector-handle:is([data-sector-handle="ne"],[data-sector-handle="sw"]) { cursor: nesw-resize; }
 .sector-rotation { fill: var(--company-border, #bfdbfe); cursor: grab; }
+.sector-vertex-handle { fill: white; stroke: var(--company-hover, #1d4ed8); stroke-width: 2.5px; cursor: grab; pointer-events: all; touch-action: none; }
+.sector-vertex-handle:hover, .sector-vertex-handle.is-active { fill: var(--company-hover, #1d4ed8); cursor: grabbing; }
+.sector-polygon-outline.is-invalid { stroke: #dc2626; fill: rgba(220, 38, 38, .12); }
 .sector-rotation-guide { stroke: var(--company-hover, #1d4ed8); }
-.sector-editor-dock { position: fixed; z-index: 1045; bottom: max(12px, env(safe-area-inset-bottom)); right: 12px; width: min(540px, calc(100vw - 24px)); max-height: 45dvh; overflow: auto; padding: 12px; border: 1px solid var(--company-border, #bfdbfe); border-radius: 12px; background: var(--company-surface, #fffffff5); color: var(--company-ink, #172554); box-shadow: 0 8px 28px #0f172a33; }
-.sector-editor-dock[hidden], #sectorBrushTools[hidden], #sectorFigureTools[hidden], #sectorEditShapeField[hidden] { display: none !important; }
+.sector-editor-dock { position: fixed; z-index: 1045; bottom: max(12px, env(safe-area-inset-bottom)); right: 12px; width: min(540px, calc(100vw - 24px)); max-height: 45dvh; overflow: auto; padding: 10px 12px; border: 1px solid var(--company-border, #bfdbfe); border-radius: 12px; background: var(--company-surface, #fffffff5); color: var(--company-ink, #172554); box-shadow: 0 8px 28px #0f172a33; box-sizing: border-box; }
+.sector-editor-dock.is-collapsed { width: auto; max-width: calc(100vw - 16px); max-height: none; overflow: hidden; padding: 6px 10px; }
+.sector-editor-dock.is-dragging { user-select: none; box-shadow: 0 12px 34px #0f172a44; }
+.sector-editor-dock-header { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; cursor: grab; touch-action: none; user-select: none; }
+.sector-editor-dock.is-dragging .sector-editor-dock-header { cursor: grabbing; }
+.sector-editor-dock-header strong { min-width: 0; max-width: 100%; }
+.sector-editor-dock-grip { color: var(--company-muted, #64748b); font-size: 1rem; flex-shrink: 0; }
+.sector-editor-dock-actions { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.sector-editor-dock-toggle { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0; border: 1px solid var(--company-border, #cbd5e1); border-radius: 8px; background: transparent; color: inherit; font-size: 1rem; font-weight: 700; line-height: 1; cursor: pointer; flex-shrink: 0; }
+.sector-editor-dock-toggle:hover, .sector-editor-dock-toggle:focus-visible { background: var(--company-soft, #eff6ff); border-color: var(--company-primary, #2563eb); }
+.sector-editor-dock-body[hidden] { display: none !important; }
+.sector-editor-dock[hidden], #sectorBrushTools[hidden], #sectorPolygonTools[hidden], #sectorFigureTools[hidden], #sectorEditShapeField[hidden] { display: none !important; }
 .sector-list { display: grid; gap: 8px; }
 .sector-row { display: flex; align-items: center; gap: 10px; overflow-wrap: anywhere; }
 .sector-swatch { width: 18px; height: 18px; border-radius: 4px; flex-shrink: 0; }

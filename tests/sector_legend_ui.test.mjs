@@ -126,7 +126,13 @@ function makeHarness() {
         walk(el);
         return out;
       },
-      querySelector(selector) { return el.querySelectorAll(selector)[0] || null; },
+      querySelector(selector) {
+        if (selector === '.sector-editor-dock-header') {
+          if (!el._dockHeader) { el._dockHeader = createEl('div'); el._dockHeader.className = 'sector-editor-dock-header'; el.append(el._dockHeader); }
+          return el._dockHeader;
+        }
+        return el.querySelectorAll(selector)[0] || null;
+      },
       addEventListener(type, fn) {
         if (!listeners.has(type)) listeners.set(type, []);
         listeners.get(type).push(fn);
@@ -175,6 +181,7 @@ function makeHarness() {
     'btnPdfCreateSector', 'btnCadCreateSector', 'fullscreenCreateSector',
     'btnPdfSectors', 'btnCadSectors', 'fullscreenSectors', 'btnPdfEditSectors', 'btnCadEditSectors',
     'btnSectorSave', 'btnSectorCancel', 'btnSectorUndoPoint', 'btnSectorPaint', 'btnSectorTransform',
+    'btnSectorDockToggle', 'sectorEditorDockBody', 'sectorPolygonTools', 'btnSectorEditVertices', 'btnSectorPolygonTransform',
     'btnSectorUndo', 'sectorBrushWidth', 'sectorEditShape', 'sectorEditColor', 'sectorKeepRatio',
     'sectorEditingName', 'sectorBrushTools', 'sectorFigureTools', 'sectorEditShapeField', 'sectorDrawingHint',
     'btnPlanFullscreenMenu', 'btnStartSectorDrawing', 'btnCreatePlanSector', 'btnSectorBack',
@@ -198,6 +205,8 @@ function makeHarness() {
     AbortController: class { constructor() { this.signal = {}; } abort() {} },
     ResizeObserver: class { observe() {} disconnect() {} },
     defaultPlanButtonColor: '#2563eb',
+    innerWidth: 1280, innerHeight: 900,
+    addEventListener() {},
     appState: { user: { id: 1, username: 'tester' } },
     bootstrap: { Modal: class { show() {} hide() {} } },
     csrfToken: () => 'tok',

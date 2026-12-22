@@ -194,7 +194,16 @@
         <label class="form-label" for="newButtonName">Nombre <small class="text-muted">(opcional)</small></label>
         <input id="newButtonName" class="form-control mb-3" maxlength="120" placeholder="Se usará el número del botón">
         <label class="form-label" for="newButtonColor">Color del botón</label>
-        <input type="color" id="newButtonColor" class="form-control form-control-color mb-3" value="${defaultPlanButtonColor}">
+        <div class="new-button-color-row mb-2">
+          <input type="color" id="newButtonColor" class="form-control form-control-color" value="${defaultPlanButtonColor}">
+          <button type="button" id="btnPickButtonColor" class="btn btn-outline-primary btn-sm">
+            <i class="bi bi-eyedropper" aria-hidden="true"></i> Copiar color del plano
+          </button>
+        </div>
+        <div id="newButtonCopiedColorsWrap" class="new-button-copied-colors mb-3" hidden>
+          <span class="small text-muted d-block mb-1">Colores copiados en este plano</span>
+          <div id="newButtonCopiedColors" class="new-button-color-swatches" role="group" aria-label="Colores copiados del plano"></div>
+        </div>
         <div class="form-check form-switch mb-2">
           <input type="checkbox" class="form-check-input" id="newButtonDescriptionEnabled">
           <label class="form-check-label" for="newButtonDescriptionEnabled">Añadir descripción al botón</label>
@@ -228,12 +237,228 @@
         <p class="small text-muted">Configura el botón aquí y después toca su posición en el plano.</p>
         <button type="button" id="btnConfirmNewButton" class="btn btn-success w-100">Colocar botón en el plano</button>`);
     newButtonModal.element.querySelector('.modal-dialog').classList.add('modal-dialog-scrollable');
+    const newButtonHeader = newButtonModal.element.querySelector('.modal-header');
+    const newButtonClose = newButtonHeader.querySelector('.btn-close');
+    const headerActions = document.createElement('div');
+    headerActions.className = 'modal-header-actions';
+    const minimizeBtn = document.createElement('button');
+    minimizeBtn.type = 'button';
+    minimizeBtn.id = 'btnMinimizeNewButton';
+    minimizeBtn.className = 'btn-modal-minimize';
+    minimizeBtn.title = 'Minimizar sin perder los datos';
+    minimizeBtn.setAttribute('aria-label', 'Minimizar');
+    minimizeBtn.innerHTML = '<i class="bi bi-dash-lg" aria-hidden="true"></i>';
+    headerActions.append(minimizeBtn);
+    newButtonClose.before(headerActions);
+    headerActions.append(newButtonClose);
+    const resumePill = document.createElement('div');
+    resumePill.id = 'newButtonResumePill';
+    resumePill.className = 'new-button-resume-pill';
+    resumePill.hidden = true;
+    resumePill.innerHTML = `<button type="button" id="btnResumeNewButton" class="new-button-resume-action">
+        <span class="new-button-resume-dot" aria-hidden="true"></span>
+        <span>Continuar creando botón</span>
+      </button>
+      <button type="button" id="btnDiscardMinimizedButton" class="new-button-resume-discard" aria-label="Descartar creación de botón" title="Descartar">×</button>`;
+    document.body.append(resumePill);
+    const colorPickBanner = document.createElement('div');
+    colorPickBanner.id = 'colorPickBanner';
+    colorPickBanner.className = 'color-pick-banner';
+    colorPickBanner.setAttribute('role', 'status');
+    colorPickBanner.setAttribute('aria-live', 'polite');
+    colorPickBanner.hidden = true;
+    colorPickBanner.innerHTML = `<span class="color-pick-banner-text"><i class="bi bi-eyedropper" aria-hidden="true"></i><span>Toca un botón del plano para copiar su color</span></span>
+      <button type="button" id="btnCancelColorPick" class="btn btn-outline-secondary btn-sm">Cancelar</button>`;
+    document.body.append(colorPickBanner);
     sheetModal.element.querySelector('.modal-dialog').classList.add('modal-dialog-scrollable');
     const newButtonMaintenance = maintenanceFields.connect('newButton');
     const newButtonAssignment = maintenanceFields.connectAssignment('newButton');
     const sheetCategoryMaintenance = maintenanceFields.connect('sheetCategory');
     listingsModal.element.querySelector('.modal-dialog').classList.add('modal-dialog-scrollable');
     let newButton = null;
+    let minimizedDraft = null;
+    let colorPickState = null;
+    let draftAssignmentReady = false;
+    const copiedColorsByPlan = new Map();
+    const MAX_COPIED_COLORS = 32;
+
+    function normalizeHexColor(raw) {
+        const value = String(raw || '').trim().toLowerCase();
+        if (/^#[0-9a-f]{6}$/.test(value)) return value;
+        const fallback = String(defaultPlanButtonColor || '#2563eb').trim().toLowerCase();
+        return /^#[0-9a-f]{6}$/.test(fallback) ? fallback : '#2563eb';
+    }
+    function planIdentityKey(plan) {
+        if (!plan) return '';
+        return plan.cloud_key || plan.cloud_origin || (plan.id != null ? String(plan.id) : '');
+    }
+    function copiedColorsStorageKey(plan) {
+        const key = planIdentityKey(plan);
+        return key ? `reloncavi.planCopiedColors.${key}` : '';
+    }
+    function readCopiedColors(plan) {
+        const key = copiedColorsStorageKey(plan);
+        if (!key) return [];
+        try {
+            const raw = localStorage.getItem(key);
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) {
+                    const clean = parsed
+                        .filter(item => item && /^#[0-9a-f]{6}$/i.test(String(item.color || '')))
+                        .map(item => ({ color: String(item.color).toLowerCase(), label: String(item.label || '').slice(0, 80) }));
+                    copiedColorsByPlan.set(key, clean);
+                    return clean;
+                }
+            }
+        } catch (_) {}
+        return copiedColorsByPlan.get(key) || [];
+    }
+    function rememberCopiedColor(plan, color, label = '') {
+        const key = copiedColorsStorageKey(plan);
+        if (!key) return;
+        const normalized = normalizeHexColor(color);
+        const existing = readCopiedColors(plan);
+        const next = [{ color: normalized, label: String(label || '').trim().slice(0, 80) },
+            ...existing.filter(item => item.color !== normalized)].slice(0, MAX_COPIED_COLORS);
+        copiedColorsByPlan.set(key, next);
+        try { localStorage.setItem(key, JSON.stringify(next)); } catch (_) {}
+    }
+    function syncCopiedColorSelection() {
+        const selected = normalizeHexColor(byId('newButtonColor').value);
+        for (const swatch of byId('newButtonCopiedColors').querySelectorAll('.new-button-color-swatch')) {
+            const match = swatch.dataset.copiedColor === selected;
+            swatch.classList.toggle('is-selected', match);
+            swatch.setAttribute('aria-pressed', String(match));
+        }
+        const dot = resumePill.querySelector('.new-button-resume-dot');
+        if (dot) dot.style.backgroundColor = selected;
+    }
+    function renderCopiedColors(plan) {
+        const wrap = byId('newButtonCopiedColorsWrap');
+        const list = byId('newButtonCopiedColors');
+        const colors = readCopiedColors(plan);
+        list.replaceChildren();
+        wrap.hidden = !colors.length;
+        for (const entry of colors) {
+            const swatch = document.createElement('button');
+            swatch.type = 'button';
+            swatch.className = 'new-button-color-swatch';
+            swatch.dataset.copiedColor = entry.color;
+            swatch.style.backgroundColor = entry.color;
+            const desc = entry.label ? `${entry.label} (${entry.color})` : entry.color;
+            swatch.title = `Usar color ${desc}`;
+            swatch.setAttribute('aria-label', `Usar color ${desc}`);
+            swatch.setAttribute('aria-pressed', 'false');
+            swatch.addEventListener('click', () => {
+                byId('newButtonColor').value = entry.color;
+                syncCopiedColorSelection();
+                message(newButtonModal, entry.label ? `Color seleccionado de «${entry.label}».` : `Color ${entry.color} seleccionado.`);
+            });
+            list.append(swatch);
+        }
+        syncCopiedColorSelection();
+    }
+    function matchesMinimized(context) {
+        if (!minimizedDraft || !context) return false;
+        if (minimizedDraft.userId !== context.user || minimizedDraft.kind !== context.kind) return false;
+        const planKey = planIdentityKey(context.plan);
+        return minimizedDraft.planKey ? minimizedDraft.planKey === planKey : minimizedDraft.planId === context.plan.id;
+    }
+    function syncResumePill() {
+        const current = active();
+        const inPlanView = (current?.kind === 'pdf' && Boolean(byId('viewImportPDF')?.classList.contains('active')))
+            || (current?.kind === 'dxf' && Boolean(byId('viewImportAutoCAD')?.classList.contains('active')));
+        const show = Boolean(
+            minimizedDraft && !newButton && !colorPickState
+            && current
+            && matchesMinimized({ kind: current.kind, plan: current.plan, user: appState.user?.id })
+            && inPlanView
+            && !window.projectWorkspace?.absolute
+        );
+        resumePill.hidden = !show;
+        if (show) {
+            const dot = resumePill.querySelector('.new-button-resume-dot');
+            if (dot) dot.style.backgroundColor = normalizeHexColor(byId('newButtonColor').value);
+        }
+    }
+    function clearMinimizedDraft() {
+        if (colorPickState) cancelColorPick({ reopen: false });
+        minimizedDraft = null;
+        draftAssignmentReady = false;
+        syncResumePill();
+    }
+    function stopColorPickUi() {
+        colorPickBanner.hidden = true;
+        active()?.viewport?.classList.remove('picking-button-color');
+        document.querySelectorAll('.pdf-plan-viewport.picking-button-color, .dxf-viewport.picking-button-color').forEach(node => node.classList.remove('picking-button-color'));
+    }
+    function cancelColorPick({ reopen = true } = {}) {
+        if (!colorPickState) return;
+        const { draft } = colorPickState;
+        colorPickState = null;
+        stopColorPickUi();
+        if (reopen && valid(draft.context)) {
+            draft.suspendReason = null;
+            newButtonModal.controller.show();
+            syncResumePill();
+        } else {
+            if (newButton === draft) {
+                newButton = null;
+                draft.resolve(null);
+            }
+            syncResumePill();
+        }
+    }
+    async function startColorPick() {
+        if (!newButton || newButton.copySource || !valid(newButton.context)) return;
+        const draft = newButton;
+        const items = (draft.context.kind === 'pdf' ? draft.context.plan.markers : draft.context.plan.motors) || [];
+        if (!items.length) {
+            message(newButtonModal, 'Este plano todavía no tiene botones para copiar su color.', true);
+            return;
+        }
+        colorPickState = { draft };
+        draft.suspendReason = 'pick-color';
+        await hide(newButtonModal);
+        if (colorPickState?.draft !== draft || !valid(draft.context)) {
+            stopColorPickUi();
+            return;
+        }
+        const viewport = active()?.viewport;
+        viewport?.classList.add('picking-button-color');
+        colorPickBanner.hidden = false;
+        syncResumePill();
+        if (!window.projectWorkspace?.full) {
+            viewport?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } else {
+            window.projectWorkspace.reportStatus('Toca un botón del plano para copiar su color.');
+        }
+    }
+    function handlePickedMarker(marker) {
+        if (!colorPickState) return false;
+        const { draft } = colorPickState;
+        colorPickState = null;
+        stopColorPickUi();
+        if (!valid(draft.context)) {
+            if (newButton === draft) {
+                newButton = null;
+                draft.resolve(null);
+            }
+            syncResumePill();
+            return true;
+        }
+        const color = normalizeHexColor(marker?.button_color || defaultPlanButtonColor);
+        const label = (marker?.label || marker?.name || '').trim();
+        rememberCopiedColor(draft.context.plan, color, label);
+        byId('newButtonColor').value = color;
+        renderCopiedColors(draft.context.plan);
+        draft.suspendReason = null;
+        message(newButtonModal, label ? `Color copiado de «${label}».` : 'Color copiado del plano.');
+        newButtonModal.controller.show();
+        syncResumePill();
+        return true;
+    }
 
     function message(dialog, text, error = false) {
         const node = dialog.element.querySelector('.excel-manager-status');
@@ -326,34 +551,46 @@
     }
 
     async function newButtonOptions(copySource = null, restore = null) {
+        if (colorPickState) {
+            cancelColorPick({ reopen: true });
+            return null;
+        }
         if (newButton || !(await window.workbookEditor.requestClose())) return null;
         const context = target();
         if (!context) return null;
         const sectors = context.plan.sectors || [];
-        const selection = new Promise(resolve => { newButton = { context, resolve, result: null, copySource, recoveredFile: restore?.file || null }; });
+        const restoring = !copySource && !restore && matchesMinimized(context);
+        const selection = new Promise(resolve => { newButton = { context, resolve, result: null, copySource, recoveredFile: restore?.file || null, suspendReason: null }; });
         byId('newPlanButtonTitle').textContent = copySource ? (sectors.length ? 'Opciones de la copia' : 'Mantención de la copia') : 'Añadir botón';
         byId('newButtonOptions').hidden = Boolean(copySource);
+        byId('btnMinimizeNewButton').hidden = Boolean(copySource);
         byId('newButtonSectorOptions').hidden = !sectors.length;
-        fillSectors(byId('newButtonSector'), context, copySource?.sector_id, !copySource);
-        byId('newButtonName').value = '';
-        byId('newButtonName').maxLength = context.kind === 'dxf' ? 255 : 120;
-        byId('newButtonColor').value = defaultPlanButtonColor;
-        newButtonMaintenance.set(null);
-        newButtonAssignment.set(null);
-        byId('newButtonDescriptionEnabled').checked = false;
-        byId('newButtonDescriptionOptions').hidden = true;
-        byId('newButtonDescriptions').replaceChildren();
-        byId('newButtonFile').value = '';
-        byId('newButtonOrigin').value = 'blank';
-        for (const id of ['UploadOptions', 'SheetOptions', 'PieceOptions']) byId('newButton' + id).hidden = true;
-        byId('newButtonCategory').replaceChildren(new Option('Elija una categoría', ''));
+        const prevSector = restoring ? byId('newButtonSector').value : copySource?.sector_id;
+        fillSectors(byId('newButtonSector'), context, prevSector, !copySource);
+        if (!restoring) {
+            if (!copySource) minimizedDraft = null;
+            draftAssignmentReady = false;
+            byId('newButtonName').value = '';
+            byId('newButtonName').maxLength = context.kind === 'dxf' ? 255 : 120;
+            byId('newButtonColor').value = normalizeHexColor(defaultPlanButtonColor);
+            newButtonMaintenance.set(null);
+            newButtonAssignment.set(null);
+            byId('newButtonDescriptionEnabled').checked = false;
+            byId('newButtonDescriptionOptions').hidden = true;
+            byId('newButtonDescriptions').replaceChildren();
+            byId('newButtonFile').value = '';
+            byId('newButtonOrigin').value = 'blank';
+            for (const id of ['UploadOptions', 'SheetOptions', 'PieceOptions']) byId('newButton' + id).hidden = true;
+            byId('newButtonCategory').replaceChildren(new Option('Elija una categoría', ''));
+        }
+        if (!copySource) renderCopiedColors(context.plan);
         updateNewButtonMaintenance();
-        message(newButtonModal, '');
+        message(newButtonModal, restoring ? 'Continuando con los datos guardados.' : '');
         const hasCachedPlan = !copySource && Array.isArray(context.plan.button_categories) && context.plan.button_categories.length > 0 && Array.isArray(context.plan.sheet_options);
         const userId = appState.user?.id || null;
         const canAdmin = Boolean(appState.user?.permissions?.can_administer);
         const hasCachedAssign = !canAdmin || (maintenanceAssignmentCache.userId === userId && (Date.now() - maintenanceAssignmentCache.at) < 60_000);
-        let appliedAssign = false;
+        let appliedAssign = restoring && draftAssignmentReady;
         const applyRestore = () => {
             if (restore?.form) {
                 const form = restore.form;
@@ -392,6 +629,7 @@
             if (assignmentData !== undefined && !appliedAssign) {
                 newButtonAssignment.set(assignmentData);
                 appliedAssign = true;
+                draftAssignmentReady = true;
             }
             if (!data) return;
             const prevCategory = byId('newButtonCategory').value;
@@ -400,6 +638,7 @@
             byId('newButtonSheet').replaceChildren(new Option('Elija una hoja', ''), ...data.sheet_options.filter(row => !row.is_listing).map(row => new Option(row.name, row.name)));
             if (prevCategory && [...byId('newButtonCategory').options].some(o => o.value === prevCategory)) byId('newButtonCategory').value = prevCategory;
             if (prevSheet && [...byId('newButtonSheet').options].some(o => o.value === prevSheet)) byId('newButtonSheet').value = prevSheet;
+            updateNewButtonMaintenance();
             if (!data.button_categories.length) message(newButtonModal, 'Cree una categoría para añadir botones.', true);
             else if (byId('newPlanButtonTitle').closest('.modal')?.querySelector('.excel-manager-status')?.textContent === 'Cree una categoría para añadir botones.') message(newButtonModal, '');
         };
@@ -410,8 +649,9 @@
         } else if (hasCachedAssign) {
             populateOptions(null, canAdmin ? maintenanceAssignmentCache.data : null);
         }
+        resumePill.hidden = true;
         newButtonModal.controller.show();
-        if (!hasCachedPlan && !copySource) busy(newButtonModal, true);
+        if (!hasCachedPlan && !copySource && !restoring) busy(newButtonModal, true);
         const loadPlanTask = copySource ? Promise.resolve(null) : load(context).catch(error => {
             if (hasCachedPlan || window.relOffline?.projectUnavailable?.(error)) {
                 return { button_categories: context.plan.button_categories || [], sheet_options: context.plan.sheet_options || [] };
@@ -794,9 +1034,47 @@
         if (id && [...category.options].some(option => option.value === id)) category.value = id;
         updateNewButtonMaintenance();
     };
+    byId('newButtonColor').addEventListener('input', syncCopiedColorSelection);
+    byId('newButtonColor').addEventListener('change', syncCopiedColorSelection);
+    byId('btnPickButtonColor').addEventListener('click', startColorPick);
+    byId('btnCancelColorPick').addEventListener('click', () => cancelColorPick({ reopen: true }));
+    minimizeBtn.addEventListener('click', () => {
+        if (!newButton || newButton.copySource || !valid(newButton.context)) return;
+        minimizedDraft = {
+            kind: newButton.context.kind,
+            planKey: planIdentityKey(newButton.context.plan),
+            planId: newButton.context.plan.id,
+            userId: newButton.context.user,
+        };
+        newButton.suspendReason = 'minimize';
+        newButtonModal.controller.hide();
+    });
+    byId('btnResumeNewButton').addEventListener('click', () => {
+        if (active()) active().setMode('add');
+    });
+    byId('btnDiscardMinimizedButton').addEventListener('click', () => {
+        clearMinimizedDraft();
+    });
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && colorPickState) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            cancelColorPick({ reopen: true });
+        }
+    }, true);
+    newButtonModal.element.addEventListener('shown.bs.modal', () => {
+        resumePill.hidden = true;
+        syncCopiedColorSelection();
+    });
     newButtonModal.element.addEventListener('hidden.bs.modal', () => {
+        if (newButton?.suspendReason === 'pick-color') return;
         const draft = newButton;
         newButton = null;
+        if (draft?.suspendReason !== 'minimize') {
+            minimizedDraft = null;
+            draftAssignmentReady = false;
+        }
+        syncResumePill();
         draft?.resolve(valid(draft.context) ? draft.result : null);
     });
     byId('newButtonDescriptionEnabled').onchange = event => {
@@ -1022,6 +1300,8 @@
     }
 
     window.planExcel = { manage, assign, listings, openListings, newButtonOptions, restorePicker, sourceSelected, copySelectedButton,
+        handlePickedMarker, clearMinimizedDraft, syncResumePill,
+        get pickingColor() { return Boolean(colorPickState); },
         createButton(url, position, { file, ...options }) {
             const values = Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined));
             return request(url, { ...position, ...values }, file);
@@ -1030,6 +1310,13 @@
             clearPickerContext();
             epoch++; bookTarget = assignment = listingTarget = null;
             maintenanceAssignmentCache = { userId: null, data: null, at: 0 };
+            if (colorPickState) {
+                colorPickState = null;
+                stopColorPickUi();
+            }
+            minimizedDraft = null;
+            draftAssignmentReady = false;
+            resumePill.hidden = true;
             newButton?.resolve(null);
             newButton = null;
             for (const dialog of [bookModal, sheetModal, listingsModal, newButtonModal]) dialog.controller.hide();

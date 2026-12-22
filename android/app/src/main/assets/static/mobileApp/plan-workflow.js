@@ -126,7 +126,10 @@
     }
 
     function activateMotor(id, center = false) {
-        if (busy || viewer.moving || !appState.currentPlan?.motors.some(item => item.id === id)) return;
+        if (busy || viewer.moving) return;
+        const motor = appState.currentPlan?.motors.find((item) => item.id === id);
+        if (!motor) return;
+        if (window.planExcel?.handlePickedMarker?.(motor)) return;
         const alreadySelected = appState.selectedMotorId === id;
         selectMotor(id, center);
         if (window.projectWorkspace?.absolute) {
@@ -208,6 +211,7 @@
     }
 
     function close() {
+        window.planExcel?.clearMinimizedDraft?.();
         window.projectWorkspace?.deactivate('dxf');
         revision += 1;
         appState.currentPlan = null;

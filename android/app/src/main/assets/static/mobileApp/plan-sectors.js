@@ -37,8 +37,16 @@
     }
     const dock=document.createElement('section');dock.className='sector-editor-dock';dock.hidden=true;
     dock.setAttribute('aria-label','Editar sector sobre el plano');
-    dock.innerHTML=`<div class="d-flex flex-wrap align-items-center gap-2"><strong id="sectorEditingName" class="text-break me-auto"></strong>
-      <button id="btnSectorSave" type="button" class="btn btn-success btn-sm">Guardar sector</button><button id="btnSectorCancel" type="button" class="btn btn-outline-secondary btn-sm">Cancelar</button></div>
+    dock.innerHTML=`<div class="sector-editor-dock-header" data-dock-drag title="Arrastra para mover el panel">
+      <i class="bi bi-grip-vertical sector-editor-dock-grip" aria-hidden="true"></i>
+      <strong id="sectorEditingName" class="text-break me-auto"></strong>
+      <div class="sector-editor-dock-actions">
+        <button id="btnSectorSave" type="button" class="btn btn-success btn-sm">Guardar sector</button>
+        <button id="btnSectorCancel" type="button" class="btn btn-outline-secondary btn-sm">Cancelar</button>
+        <button id="btnSectorDockToggle" type="button" class="sector-editor-dock-toggle" aria-expanded="true" aria-controls="sectorEditorDockBody" aria-label="Minimizar panel" title="Minimizar panel">−</button>
+      </div>
+    </div>
+    <div id="sectorEditorDockBody" class="sector-editor-dock-body">
       <div id="sectorFigureTools" class="d-flex flex-wrap align-items-center gap-2 mt-2">
         <label id="sectorEditShapeField" class="small d-flex align-items-center gap-2">Forma <select id="sectorEditShape" class="form-select form-select-sm">
           <option value="circle">Círculo / óvalo</option><option value="square">Cuadrado</option><option value="rectangle">Rectángulo</option><option value="triangle">Triángulo</option>
@@ -47,14 +55,80 @@
       </div>
       <p id="sectorDrawingHint" class="small my-2" role="status"></p>
       <button type="button" id="btnSectorUndoPoint" class="btn btn-outline-secondary btn-sm mb-2" hidden>Deshacer punto</button>
+      <div id="sectorPolygonTools" class="d-flex flex-wrap align-items-center gap-2 mb-2" hidden>
+        <button type="button" id="btnSectorEditVertices" class="btn btn-outline-primary btn-sm" aria-pressed="true">Editar puntos</button>
+        <button type="button" id="btnSectorPolygonTransform" class="btn btn-outline-primary btn-sm" aria-pressed="false">Mover / ajustar</button>
+      </div>
       <div id="sectorBrushTools" class="d-flex flex-wrap align-items-center gap-2 mb-2" hidden>
         <button type="button" id="btnSectorPaint" class="btn btn-outline-primary btn-sm" aria-pressed="true">Pintar</button>
         <button type="button" id="btnSectorTransform" class="btn btn-outline-primary btn-sm" aria-pressed="false">Mover / ajustar</button>
         <button type="button" id="btnSectorUndo" class="btn btn-outline-secondary btn-sm">Deshacer trazo</button>
         <label class="small">Pincel <input type="range" id="sectorBrushWidth" min="4" max="120" value="30" aria-label="Grosor del pincel"></label>
       </div>
-      <label class="small d-flex align-items-center gap-2">Color del sector <input type="color" id="sectorEditColor" class="form-control form-control-color"></label>`;
+      <label class="small d-flex align-items-center gap-2">Color del sector <input type="color" id="sectorEditColor" class="form-control form-control-color"></label>
+    </div>`;
     document.body.append(dock);
+    const dockHeader=dock.querySelector('.sector-editor-dock-header');
+    const dockBody=byId('sectorEditorDockBody');
+    const dockToggle=byId('btnSectorDockToggle');
+    let dockCollapsed=false,dockDrag=null,dockPosition=null;
+    function applyDockPosition(left,top) {
+        const rect=dock.getBoundingClientRect();
+        const pad=8;
+        const maxLeft=Math.max(pad,window.innerWidth-rect.width-pad);
+        const maxTop=Math.max(pad,window.innerHeight-rect.height-pad);
+        const clampedLeft=Math.round(Math.max(pad,Math.min(maxLeft,left)));
+        const clampedTop=Math.round(Math.max(pad,Math.min(maxTop,top)));
+        dockPosition={left:clampedLeft,top:clampedTop};
+        dock.classList.add('is-dragged');
+        dock.style.left=`${clampedLeft}px`;
+        dock.style.top=`${clampedTop}px`;
+        dock.style.right='auto';
+        dock.style.bottom='auto';
+    }
+    function clampDockPosition() {
+        if(dock.hidden||!dockPosition) return;
+        applyDockPosition(dockPosition.left,dockPosition.top);
+    }
+    function syncDockCollapsed() {
+        dock.classList.toggle('is-collapsed',dockCollapsed);
+        dockBody.hidden=dockCollapsed;
+        dockToggle.setAttribute('aria-expanded',String(!dockCollapsed));
+        dockToggle.setAttribute('aria-label',dockCollapsed?'Maximizar panel':'Minimizar panel');
+        dockToggle.title=dockCollapsed?'Mostrar opciones del sector':'Minimizar panel';
+        dockToggle.textContent=dockCollapsed?'+':'−';
+        clampDockPosition();
+    }
+    syncDockCollapsed();
+    dockToggle.addEventListener('click',()=>{
+        dockCollapsed=!dockCollapsed;
+        syncDockCollapsed();
+    });
+    dockHeader.addEventListener('pointerdown',event=>{
+        if(event.button!==0||!event.isPrimary||event.target.closest('button,input,select,label,a')) return;
+        const rect=dock.getBoundingClientRect();
+        event.preventDefault();
+        event.stopPropagation();
+        dockDrag={id:event.pointerId,offsetX:event.clientX-rect.left,offsetY:event.clientY-rect.top};
+        dock.classList.add('is-dragging');
+        dockHeader.setPointerCapture(event.pointerId);
+    });
+    dockHeader.addEventListener('pointermove',event=>{
+        if(!dockDrag||event.pointerId!==dockDrag.id) return;
+        event.preventDefault();
+        event.stopPropagation();
+        applyDockPosition(event.clientX-dockDrag.offsetX,event.clientY-dockDrag.offsetY);
+    });
+    const endDockDrag=event=>{
+        if(!dockDrag||event.pointerId!==dockDrag.id) return;
+        dockDrag=null;
+        dock.classList.remove('is-dragging');
+        if(dockHeader.hasPointerCapture(event.pointerId)) dockHeader.releasePointerCapture(event.pointerId);
+    };
+    dockHeader.addEventListener('pointerup',endDockDrag);
+    dockHeader.addEventListener('pointercancel',endDockDrag);
+    dockHeader.addEventListener('lostpointercapture',endDockDrag);
+    window.addEventListener('resize',clampDockPosition);
     const legend=document.createElement('section');
     legend.className='plan-sector-legend';legend.hidden=true;
     legend.setAttribute('aria-label','Leyenda de sectores');
@@ -72,7 +146,7 @@
     legendList.setAttribute('aria-label','Etiquetas de sectores');
     legendHeader.append(legendTitle,legendToggle);
     legend.append(legendHeader,legendList);
-    let current=null,layer=null,selecting=false,editing=null,gesture=null,vertexTap=null,saving=false,paint=false,memberSector=null,configTarget=null;
+    let current=null,layer=null,selecting=false,editing=null,gesture=null,vertexTap=null,saving=false,paint=false,polygonMode='vertices',memberSector=null,configTarget=null;
     let legendCollapsed=false,selectedLegendKey=null,drawnSignature='',legendSignature='',legendOutsidePress=null;
     const sectorGroupsByKey=new Map(),legendButtonsByKey=new Map(),legendSectorsByKey=new Map();
     const legendKeyOf=sector=>`${sector.name}\0${String(sector.color||'').toLowerCase()}`;
@@ -153,17 +227,38 @@
         }
         if(selected) {
             const width=sector.width,height=sector.height;
-            const rect=svgNode('rect',{x:-width/2,y:-height/2,width,height,'class':'sector-selection','data-sector-handle':'move'});
-            group.append(rect);
             const pixel=1/(layer.getScreenCTM()?.a?Math.hypot(layer.getScreenCTM().a,layer.getScreenCTM().b):1);
-            const handleSize=9*pixel;
-            for(const [id,x,y] of [['nw',-width/2,-height/2],['n',0,-height/2],['ne',width/2,-height/2],['e',width/2,0],
-                ['se',width/2,height/2],['s',0,height/2],['sw',-width/2,height/2],['w',-width/2,0]]) {
-                group.append(svgNode('rect',{x:x-handleSize,y:y-handleSize,width:handleSize*2,height:handleSize*2,'class':'sector-handle','data-sector-handle':id}));
+            if(sector.shape==='polygon' && polygonMode==='vertices' && sector.points?.length) {
+                const isValid=SectorGeometry.simplePolygon(sector.points);
+                const scaledPoints=sector.points.map(([u,v])=>[u*width,v*height]);
+                const outline=svgNode('polygon',{
+                    points:scaledPoints.map(pt=>pt.join(',')).join(' '),
+                    'class':`sector-selection sector-polygon-outline${isValid?'':' is-invalid'}`,
+                    'data-sector-handle':'move',
+                });
+                group.append(outline);
+                const handleRadius=9.5*pixel;
+                for(const [index,[vx,vy]] of scaledPoints.entries()) {
+                    const activeVertex=gesture?.handle==='vertex'&&gesture.vertexIndex===index;
+                    group.append(svgNode('circle',{
+                        cx:vx,cy:vy,r:handleRadius,
+                        'class':`sector-handle sector-vertex-handle${activeVertex?' is-active':''}`,
+                        'data-sector-vertex':String(index),
+                        'aria-label':`Punto ${index+1}`,
+                    }));
+                }
+            } else {
+                const rect=svgNode('rect',{x:-width/2,y:-height/2,width,height,'class':'sector-selection','data-sector-handle':'move'});
+                group.append(rect);
+                const handleSize=9*pixel;
+                for(const [id,x,y] of [['nw',-width/2,-height/2],['n',0,-height/2],['ne',width/2,-height/2],['e',width/2,0],
+                    ['se',width/2,height/2],['s',0,height/2],['sw',-width/2,height/2],['w',-width/2,0]]) {
+                    group.append(svgNode('rect',{x:x-handleSize,y:y-handleSize,width:handleSize*2,height:handleSize*2,'class':'sector-handle','data-sector-handle':id}));
+                }
+                const rotateY=-height/2-32*pixel;
+                group.append(svgNode('line',{x1:0,y1:-height/2,x2:0,y2:rotateY,class:'sector-rotation-guide','vector-effect':'non-scaling-stroke'}));
+                group.append(svgNode('circle',{cx:0,cy:rotateY,r:handleSize,'class':'sector-handle sector-rotation','data-sector-handle':'rotate'}));
             }
-            const rotateY=-height/2-32*pixel;
-            group.append(svgNode('line',{x1:0,y1:-height/2,x2:0,y2:rotateY,class:'sector-rotation-guide','vector-effect':'non-scaling-stroke'}));
-            group.append(svgNode('circle',{cx:0,cy:rotateY,r:handleSize,'class':'sector-handle sector-rotation','data-sector-handle':'rotate'}));
         }
         layer.append(group);
     }
@@ -367,37 +462,55 @@
     function syncFields() {
         if(!editing) return;
         const s=editing.draft;
+        const isExistingPolygon=s.shape==='polygon'&&!editing.vertices;
         byId('sectorEditColor').value=s.color;
         byId('sectorEditingName').textContent=s.name;
         byId('sectorBrushTools').hidden=s.shape!=='brush';
-        byId('sectorFigureTools').hidden=s.shape==='brush'||Boolean(editing.vertices);
+        byId('sectorPolygonTools').hidden=!isExistingPolygon;
+        byId('sectorFigureTools').hidden=s.shape==='brush'||Boolean(editing.vertices)||(isExistingPolygon&&polygonMode==='vertices');
         byId('sectorEditShapeField').hidden=s.shape==='polygon';
         if(s.shape!=='brush'&&s.shape!=='polygon') byId('sectorEditShape').value=s.shape;
         byId('btnSectorUndoPoint').hidden=!editing.vertices?.length;
         byId('btnSectorPaint').setAttribute('aria-pressed',String(paint));
         byId('btnSectorTransform').setAttribute('aria-pressed',String(!paint));
+        byId('btnSectorEditVertices').setAttribute('aria-pressed',String(polygonMode==='vertices'));
+        byId('btnSectorPolygonTransform').setAttribute('aria-pressed',String(polygonMode==='transform'));
         const hint=byId('sectorDrawingHint');
         if(editing.vertices) {
             const count=editing.vertices.length;
             hint.textContent=count<8? `Marca ocho puntos en orden sobre el contorno del sector. ${count} de 8 puntos.`
                 : tracedPolygon()?'8 de 8 puntos. Guarda el sector para confirmar el contorno.'
                 :'El contorno se cruza o no encierra un área. Deshaz los puntos necesarios y vuelve a marcarlos.';
+        } else if(isExistingPolygon) {
+            if(!SectorGeometry.simplePolygon(s.points)) {
+                hint.textContent='El contorno se cruza o no encierra un área. Ajusta los puntos sin cruzar los lados antes de guardar.';
+            } else if(polygonMode==='vertices') {
+                hint.textContent=`Arrastra cualquiera de los ${s.points.length} puntos para ajustar la forma sin mover los demás, o arrastra el interior para mover el sector.`;
+            } else {
+                hint.textContent='Arrastra la figura para moverla, sus bordes o esquinas para estirarla y el punto superior para girarla. Mayús mantiene las proporciones.';
+            }
         } else {
             hint.textContent=paint?'Dibuja sobre el plano. Puedes añadir varios trazos; «Mover / ajustar» permite transformar el sector.':'Arrastra la figura para moverla, sus bordes o esquinas para estirarla y el punto superior para girarla. Mayús mantiene las proporciones.';
         }
     }
-    function beginEditing(draft,previous,{transform=false}={}) {
+    function beginEditing(draft,previous,{transform=false,polygonTransform=false}={}) {
         selecting=false;
         setSelectedLegendKey(null);
         const vertices=draft.shape==='polygon'&&!draft.points?.length?[]:null;
+        polygonMode=draft.shape==='polygon'&&draft.points?.length?(polygonTransform?'transform':'vertices'):'vertices';
         editing={context:current,previous,draft,vertices};paint=!transform&&draft.shape==='brush';
         byId('sectorKeepRatio').checked=false;
-        current.viewport.classList.add('sector-editing');dock.hidden=false;syncFields();draw(true);
+        dockCollapsed=false;syncDockCollapsed();
+        current.viewport.classList.add('sector-editing');dock.hidden=false;syncFields();clampDockPosition();draw(true);
         window.projectWorkspace.update();
     }
     function stopEditing() {
         const pointer=gesture?.id;
-        selecting=false;gesture=null;vertexTap=null;editing=null;paint=false;dock.hidden=true;
+        if(dockDrag) {
+            if(dockHeader.hasPointerCapture(dockDrag.id)) dockHeader.releasePointerCapture(dockDrag.id);
+            dockDrag=null;dock.classList.remove('is-dragging');
+        }
+        selecting=false;gesture=null;vertexTap=null;editing=null;paint=false;polygonMode='vertices';dockCollapsed=false;syncDockCollapsed();dock.hidden=true;
         if(pointer!==undefined&&current?.viewport.hasPointerCapture(pointer)) current.viewport.releasePointerCapture(pointer);
         if(current) current.viewport.classList.remove('sector-editing');
         for(const id of ['fullscreenCreateSector','btnPdfCreateSector','btnCadCreateSector','fullscreenSectors','btnPdfSectors','btnCadSectors']) {
@@ -545,7 +658,7 @@
         draft.id=newId();draft.page=dims.page;
         draft.x=Math.max(0,Math.min(dims.width,sector.x+30));
         draft.y=Math.max(0,Math.min(dims.height,sector.y+30));
-        beginEditing(draft,null,{transform:true});
+        beginEditing(draft,null,{transform:true,polygonTransform:true});
         byId('sectorDrawingHint').textContent='Copia del sector: arrástrala hasta su nueva ubicación. Conserva el nombre, color y leyenda del original. Guardar sector confirma la copia; Cancelar la descarta.';
         byId('btnSectorSave').focus();
     }
@@ -591,6 +704,10 @@
         if(draft.draft.shape==='brush'&&!draft.draft.strokes?.length) {byId('sectorDrawingHint').textContent='Dibuja al menos un trazo antes de guardar.';return;}
         const sector=draft.vertices?tracedPolygon():draft.draft;
         if(!sector) {syncFields();return;}
+        if(sector.shape==='polygon'&&!SectorGeometry.simplePolygon(sector.points)) {
+            byId('sectorDrawingHint').textContent='El contorno se cruza o no encierra un área. Ajusta los puntos antes de guardar.';
+            return;
+        }
         saving=true;dock.querySelectorAll('button,input,select').forEach(node=>{node.disabled=true;});
         try {
             const tracker=finish ? window.projectWorkspace?.trackAutoSaveUpload : null;
@@ -607,6 +724,8 @@
     byId('btnSectorSave').onclick=()=>saveSector(true);
     byId('btnSectorPaint').onclick=()=>{paint=true;syncFields();draw();};
     byId('btnSectorTransform').onclick=()=>{paint=false;syncFields();draw();};
+    byId('btnSectorEditVertices').onclick=()=>{if(!editing||saving)return;polygonMode='vertices';syncFields();draw(true);};
+    byId('btnSectorPolygonTransform').onclick=()=>{if(!editing||saving)return;polygonMode='transform';syncFields();draw(true);};
     byId('btnSectorUndo').onclick=()=>{editing?.draft.strokes?.pop();draw();};
     byId('btnSectorUndoPoint').onclick=()=>{editing?.vertices?.pop();syncFields();draw();};
     byId('sectorEditShape').onchange=()=>{
@@ -627,6 +746,19 @@
             return;
         }
         if(gesture) {event.preventDefault();event.stopImmediatePropagation();return;}
+        const vertexEl=event.target.closest('[data-sector-vertex]');
+        if(vertexEl&&editing&&editing.draft.shape==='polygon'&&!editing.vertices&&polygonMode==='vertices') {
+            const vertexIndex=Number(vertexEl.dataset.sectorVertex);
+            if(Number.isInteger(vertexIndex)&&vertexIndex>=0&&vertexIndex<editing.draft.points.length) {
+                const p=point(event);if(!p) return;
+                event.preventDefault();event.stopImmediatePropagation();
+                current.viewport.setPointerCapture(event.pointerId);
+                const worldPoints=editing.draft.points.map(pt=>SectorGeometry.transform(editing.draft,pt));
+                gesture={id:event.pointerId,start:p,before:clone(editing.draft),handle:'vertex',vertexIndex,worldPoints};
+                draw(true);
+                return;
+            }
+        }
         let handle=event.target.closest('[data-sector-handle]')?.dataset.sectorHandle;
         if(!editing) {
             const id=event.target.closest('.sector-selectable')?.dataset.sectorId;
@@ -666,6 +798,12 @@
             if(Math.hypot(p.x-last[0],p.y-last[1])<1) return;
             if(g.points.length>=5000) return;
             g.points.push([Math.max(0,Math.min(d.width,p.x)),Math.max(0,Math.min(d.height,p.y))]);paintStroke();return;
+        }
+        if(g.handle==='vertex') {
+            const wx=Math.max(0,Math.min(d.width,p.x)),wy=Math.max(0,Math.min(d.height,p.y));
+            const nextWorld=g.worldPoints.map((pt,idx)=>idx===g.vertexIndex?[wx,wy]:[pt[0],pt[1]]);
+            Object.assign(s,SectorGeometry.fromWorldPolygon(g.before,nextWorld));
+            draw(true);syncFields();return;
         }
         if(g.handle==='move') {s.x=Math.max(0,Math.min(d.width,b.x+p.x-g.start.x));s.y=Math.max(0,Math.min(d.height,b.y+p.y-g.start.y));}
         else if(g.handle==='rotate') {

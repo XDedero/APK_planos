@@ -216,7 +216,8 @@ def activate(session):
             user.save()
             UserProfile.objects.filter(rut=identity['rut']).exclude(user=user).delete()
             UserProfile.objects.update_or_create(user=user, defaults={'rut': identity['rut'], 'role': identity['role'],
-                        'is_primary_administrator': bool(identity.get('primary_administrator', False))})
+                        'is_primary_administrator': bool(identity.get('primary_administrator', False)),
+                        'can_delete_plans': bool(identity.get('can_delete_plans', False) or identity.get('primary_administrator', False))})
             user_id = user.pk
             if user.is_staff:
                 from django.contrib.auth.models import Permission
@@ -258,7 +259,8 @@ def renew_session(session):
                 user.save(update_fields=['first_name','last_name','is_staff'])
                 UserProfile.objects.filter(rut=identity['rut']).exclude(user=user).delete()
                 UserProfile.objects.filter(user=user).update(rut=identity['rut'], role=identity['role'],
-                    is_primary_administrator=bool(identity.get('primary_administrator')))
+                    is_primary_administrator=bool(identity.get('primary_administrator')),
+                    can_delete_plans=bool(identity.get('can_delete_plans', False) or identity.get('primary_administrator')))
                 from django.contrib.auth.models import Permission
                 if user.is_staff:
                     user.user_permissions.add(Permission.objects.get(content_type__app_label='mobileApp', codename='administer_application'))

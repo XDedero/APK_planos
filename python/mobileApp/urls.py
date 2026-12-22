@@ -52,6 +52,7 @@ urlpatterns = [
     path('desperfectos/historial/', repair_views.repair_history, name='repair_history'),
     path('desperfectos/historial/<uuid:repair_id>/eliminar/', repair_views.delete_repair_history, name='delete_repair_history'),
     path('notificaciones/<int:notification_id>/eliminar/', notification_views.dismiss_notification, name='dismiss_notification'),
+    path('notificaciones/<int:notification_id>/confirmar-desperfecto/', repair_views.confirm_defect_notification, name='confirm_defect_notification'),
     path('api/notificaciones/dispositivo/', notification_views.push_subscription, name='push_subscription'),
     path('notificaciones/cambios/', maintenance_views.notification_changes, name='notification_changes'),
     path('notificaciones/<int:notification_id>/responder/', maintenance_views.reply_to_notification, name='reply_to_notification'),

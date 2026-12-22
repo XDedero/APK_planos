@@ -4,8 +4,8 @@
     const roles = {viewer: 'Espectador', worker: 'Trabajador', administrator: 'Administrador'};
     const roleDescriptions = {
         viewer: 'Puede consultar e importar planos para verlos. No puede modificarlos ni guardar un historial propio.',
-        worker: 'Puede crear y modificar planos, asociar Excel, guardar en Drive y crear categorías. Solo puede eliminar sus propios planos.',
-        administrator: 'Puede administrar categorías y todos los planos. Al recibir este rol debe volver a iniciar sesión.',
+        worker: 'Puede crear y modificar planos, asociar Excel, guardar en Drive y crear categorías. No puede eliminar planos salvo permiso del administrador principal.',
+        administrator: 'Puede administrar categorías y editar todos los planos. No puede eliminar planos salvo permiso del administrador principal. Al recibir este rol debe volver a iniciar sesión.',
     };
     const state = {users: [], categories: []};
     let userId = null, creatingUser = false, categoryId = null, busy = false, dataRevision = 0;
@@ -92,7 +92,8 @@
             const row = document.createElement('div'); row.className = `management-row${user.id === userId ? ' selected' : ''}`;
             const title = document.createElement('strong'); title.textContent = user.name || user.username;
             const badge = document.createElement('span'); badge.className = 'role-badge'; badge.textContent = user.primary_administrator ? 'Administrador principal' : roles[user.role] || 'Espectador';
-            const details = document.createElement('p'); details.textContent = `RUT ${user.rut || 'Sin asignar'}${user.rut_is_test ? ' (de prueba)' : ''}`;
+            const details = document.createElement('p');
+            details.textContent = `RUT ${user.rut || 'Sin asignar'}${user.rut_is_test ? ' (de prueba)' : ''}${user.can_delete_plans && !user.primary_administrator ? ' · Puede eliminar planos' : ''}`;
             row.append(title, badge, details);
             if (user.can_edit) row.append(action('Editar', () => { editUser(user); renderUsers(); $('userFormTitle').scrollIntoView({behavior: 'smooth', block: 'nearest'}); }));
             container.append(row);
@@ -109,6 +110,9 @@
         const user = state.users.find(item => item.id === userId);
         $('userRole').querySelector('[value="administrator"]').disabled = !state.can_manage_administrators && user?.role !== 'administrator';
         $('userRole').disabled = Boolean(user?.primary_administrator);
+        const showDeleteToggle = Boolean(state.can_manage_administrators);
+        $('userDeletePlansGroup').hidden = !showDeleteToggle;
+        $('userCanDeletePlans').disabled = !showDeleteToggle || Boolean(user?.primary_administrator);
     }
     function editUser(user, create = false) {
         if (user && !user.can_edit) user = null;
@@ -121,6 +125,12 @@
         $('userAccountName').textContent = 'La cuenta inicia sesión con su RUT y contraseña.';
         $('userFirstName').value = user?.first_name || ''; $('userLastName').value = user?.last_name || '';
         $('userRut').value = user?.rut || ''; $('userRole').value = user?.role || 'viewer'; roleHelp();
+        $('userCanDeletePlans').checked = creatingUser ? false : Boolean(user?.primary_administrator || user?.can_delete_plans);
+        $('userCanDeletePlansHelp').textContent = user?.primary_administrator
+            ? 'El administrador principal siempre puede eliminar planos.'
+            : creatingUser
+                ? 'Por defecto desactivado. Márcalo solo si deseas que este usuario pueda eliminar planos.'
+                : 'Si está marcado, este usuario podrá eliminar planos de forma permanente en la aplicación.';
         for (const id of ['userFirstName', 'userLastName', 'userPassword']) $(id).required = creatingUser;
         $('userPasswordLabel').textContent = creatingUser ? 'Contraseña inicial' : 'Nueva contraseña (opcional)';
         $('userPasswordHelp').textContent = creatingUser
@@ -177,6 +187,9 @@
             if (!await confirmAction('¿Seguro que desea otorgar el rol de administrador?', 'El usuario deberá cerrar sesión y volver a entrar para utilizar sus nuevos permisos.', 'Otorgar rol')) return;
         }
         const data = {id: userId, action: creatingUser ? 'create' : 'update', first_name: $('userFirstName').value.trim(), last_name: $('userLastName').value.trim(), rut: $('userRut').value.trim(), role: $('userRole').value};
+        if (state.can_manage_administrators && !current?.primary_administrator) {
+            data.can_delete_plans = Boolean($('userCanDeletePlans').checked);
+        }
         if ($('userPassword').value) data.password = $('userPassword').value;
         await mutate(() => request('/api/administration/users/', data));
     };

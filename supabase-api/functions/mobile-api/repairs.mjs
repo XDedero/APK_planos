@@ -864,18 +864,41 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       const inspectRows = await tx.unsafe(`SELECT recipient_id FROM ${notices} WHERE repair_id=$1::uuid AND kind='inspect'`, [task.id]);
       await tx.unsafe(`DELETE FROM ${notices} WHERE repair_id=$1::uuid AND kind='inspect'`, [task.id]);
       const today = await todaySantiago(tx);
-      const outcome = fixed ? 'confirmado' : 'rechazado';
       const reviewer = reviewers.find(r => String(r.id) === String(uid));
       const reviewerName = reviewer ? displayName(reviewer) : (user.first_name || user.last_name ? displayName(user) : task.assigner_name);
-      await tx.unsafe(`UPDATE ${notices} SET day=$2::date, message=$3, push_state='pending'
-        WHERE repair_id=$1::uuid AND kind='repair'`,
-        [task.id, today, `Arreglo de ${task.piece} ${outcome} por ${reviewerName}.`]);
-      await inbox.touch(user, [
+      const affectedIds = [
         task.assignee_id,
         task.assigned_by_id,
         ...reviewers.map(r => r.id),
         ...inspectRows.map(r => r.recipient_id),
-      ].filter(Boolean), tx);
+      ].filter(Boolean);
+      if (fixed) {
+        await tx.unsafe(`DELETE FROM ${notices} WHERE repair_id=$1::uuid AND kind='repair'`, [task.id]);
+        const defectRows = task.maintenance_key
+          ? await tx.unsafe(`DELETE FROM ${notices} WHERE kind='defect' AND NOT button_deleted
+              AND ((maintenance_key=$1::uuid AND title=$2) OR (plan_name=$3 AND button_name=$4 AND message LIKE $5))
+              RETURNING recipient_id`,
+              [task.maintenance_key, String(task.piece || '').slice(0, 120), task.plan_name, task.button_name, `%· ${task.piece} ·%`])
+          : await tx.unsafe(`DELETE FROM ${notices} WHERE kind='defect' AND NOT button_deleted
+              AND plan_name=$1 AND button_name=$2 AND message LIKE $3
+              RETURNING recipient_id`,
+              [task.plan_name, task.button_name, `%· ${task.piece} ·%`]);
+        if (task.assignee_id) {
+          await tx.unsafe(`INSERT INTO ${notices}
+            (kind, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
+             plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state)
+            VALUES ('general', $1, NULL, '', NULL, NULL, NULL, $2::date, '', '', '', $3, $4, 'Arreglo confirmado', '', false, 'pending')`,
+            [task.assignee_id, today, reviewerName, `Arreglo de ${task.piece} confirmado por ${reviewerName}.`]);
+        }
+        affectedIds.push(...defectRows.map(r => r.recipient_id).filter(Boolean));
+      } else {
+        const [hasCreatedAt] = await tx.unsafe("SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='mobileApp_maintenancenotification' AND column_name='created_at'", [tenant(user)]);
+        const createdAtSql = hasCreatedAt ? ', created_at=now()' : '';
+        await tx.unsafe(`UPDATE ${notices} SET day=$2::date, message=$3, push_state='pending'${createdAtSql}
+          WHERE repair_id=$1::uuid AND kind='repair'`,
+          [task.id, today, `Arreglo de ${task.piece} rechazado por ${reviewerName}.`]);
+      }
+      await inbox.touch(user, affectedIds, tx);
       return released;
     });
 

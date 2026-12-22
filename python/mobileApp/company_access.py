@@ -36,6 +36,7 @@ def company_user_data(account, *, can_manage=False):
         'name': f'{account.first_name} {account.last_name}',
         'first_name': account.first_name, 'last_name': account.last_name, 'rut': account.rut,
         'role': role, 'primary_administrator': owner, 'is_active': True,
+        'can_delete_plans': owner or bool(getattr(account, 'can_delete_plans', False)),
         'can_edit': can_manage, 'can_delete': can_manage and not owner,
     }
 

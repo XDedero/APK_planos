@@ -73,24 +73,29 @@ with tempfile.TemporaryDirectory(prefix='planos-android-smoke-', ignore_cleanup_
     assert pending['count'] == 1 and pending['rows'][0]['detail_url'] == plan['detail_url']
     assert call('/api/pdf/plans/'+str(plan['id'])+'/')['id']==plan['id']
     from android_runtime.inbox import delivery_events
-    def update_notice():
+    def defect_and_update_notice():
         return {'revision': 'r1', 'items': [
             {'pk': 1, 'kind': 'update', 'day': '2026-12-09', 'can_dismiss': True,
              'message': 'Hay una nueva versión de planimetry cl.'},
-        ], 'reviews': [], 'events': [{'id': '1:update', 'kind': 'update'}]}
+            {'pk': 2, 'kind': 'defect', 'day': '2026-12-09', 'button_deleted': False,
+             'can_dismiss': False, 'can_confirm_defect': True,
+             'sender_name': 'Operador', 'plan_name': 'Plano A', 'button_name': 'M1',
+             'message': 'Urgencia 9/10 · Rodamiento · M1', 'description': 'Ruido alto'},
+        ], 'reviews': [], 'events': [{'id': '1:update', 'kind': 'update'}, {'id': '2:defect', 'kind': 'defect'}]}
     with patch('android_runtime.cloud.request', side_effect=AssertionError('GET /notificaciones/ must not call cloud')):
         initial_inbox = call('/notificaciones/')
     assert 'Buzón de notificaciones' in initial_inbox['text']
     assert 'data-sync-url="/notificaciones/sincronizar/"' in initial_inbox['text']
     assert 'native/notifications.js' in initial_inbox['text'] and 'mobileApp/device-push.js' not in initial_inbox['text']
-    with patch('android_runtime.cloud.request', return_value=update_notice()):
+    with patch('android_runtime.cloud.request', return_value=defect_and_update_notice()):
         synced_inbox = call('/notificaciones/sincronizar/')
-    assert synced_inbox['changed'] is True and '?actualizar=1' in synced_inbox['html']
+    assert synced_inbox['changed'] is True and '?actualizar=1' not in synced_inbox['html']
+    assert 'Confirmar desperfecto' in synced_inbox['html'] and 'confirmar-desperfecto' in synced_inbox['html']
+    assert 'data-dismiss-form' not in synced_inbox['html']
     with patch('android_runtime.cloud.request', side_effect=AssertionError('Cached /notificaciones/ must not call cloud')):
         inbox = call('/notificaciones/')
-    notice, = delivery_events(update_notice())
-    assert notice['kind'] == 'update' and notice['title'] == 'Nueva actualización disponible'
-    assert 'nueva versión' in notice['body']
-    assert '?actualizar=1' in inbox['text']
+    events = list(delivery_events(defect_and_update_notice()))
+    assert any(ev['kind'] == 'defect' for ev in events)
+    assert '?actualizar=1' not in inbox['text']
     assert 'Buzón de notificaciones' in inbox['text']
-    print('PASS: PDF and project drafts, editing, local save, durable outbox and app update notice.')
+    print('PASS: PDF and project drafts, editing, local save, durable outbox, update notice removal and defect confirmation UI.')

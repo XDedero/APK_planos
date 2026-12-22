@@ -214,8 +214,7 @@ export function createPublications(d) {
     let op;
     if(prior.length) {op=await ownedOperation(user,value.operation_id);check(op.kind==='delete'&&op.payload.id===id,'La operación corresponde a otro proyecto.',409);if(op.state==='committed')return op.receipt;}
     const item=op?.payload.item||await project(user,id);
-    check((user.role==='administrator'||(user.role==='worker'&&item.owner_username===user.username))
-      && await canEdit(user,item.projectKey,item.owner_username),'Solo el creador o un administrador con edición total puede eliminar este proyecto.',403);
+    check(Boolean(user.primary_administrator || user.can_delete_plans),'Solo el administrador principal o los usuarios autorizados pueden eliminar planos.',403);
     if(!op) {
       check(!value.base_revision||value.base_revision===item.revision,'El proyecto cambió. Revisa la versión actual antes de eliminarlo.',409);
       // An explicit deletion may cancel this same account's unfinished save.
@@ -223,37 +222,57 @@ export function createPublications(d) {
       await q("UPDATE app_mobile.operations SET state='conflict' WHERE company_id=$1::uuid AND entity=$2 AND principal_id=$3 AND kind='project' AND state IN ('reserved','uploaded')",[user.company_id,item.projectKey,user.principal_id]);
       await reserve(user,value.operation_id,item.projectKey,'delete',item.revision,{id,item});op=await ownedOperation(user,value.operation_id);
     }
-    const ids=[item.source,item.workbook],completed=[];
-    try {
-      for(const fileId of ids) {
-        const r=await drive(user,'/files/'+fileId,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({trashed:true})});
-        check(r.ok,'No se pudo mover el proyecto completo a la papelera. Se conservará su registro.',503);completed.push(fileId);
+    const ids=[item.source,item.workbook].filter(Boolean);
+    for(const fileId of ids) {
+      try {
+        const meta=await metadata(user,fileId);
+        if(meta?.appProperties?.associationKey && meta.appProperties.associationKey!==item.projectKey) {
+          throw new PublicError('El archivo en Drive pertenece a otro proyecto.',409);
+        }
+      } catch(error) {
+        if(error?.status===404) continue;
+        throw error;
       }
-      await db.begin(async tx=>{
-        await tx.unsafe('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[user.company_id+'/'+item.projectKey]);
-        const schema=mirror(user);
-        const tenantSchema=tenant ? tenant(user) : schema;
-        const receipt={deleted:true,projectKey:item.projectKey,cloud_key:item.projectKey,cloud_origin:item.source};
-        await tx.unsafe(`DELETE FROM ${table(schema,'saved_projects')} WHERE pdf_drive_file_id=$1`,[item.source]);
-        await tx.unsafe(`DELETE FROM ${table(schema,'pdf_plans')} WHERE drive_file_id=$1`,[item.source]);
-        await tx.unsafe(`DELETE FROM ${table(schema,'workbook_documents')} WHERE drive_file_id=$1 AND NOT EXISTS(SELECT 1 FROM ${table(schema,'pdf_plans')} WHERE workbook_id=${table(schema,'workbook_documents')}.id OR listing_id=${table(schema,'workbook_documents')}.id)`,[item.workbook]);
-        const [hasPdfPlan]=await tx.unsafe("SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_pdfplan'",[tenantSchema]);
-        if(hasPdfPlan) {
-          await tx.unsafe(`DELETE FROM ${table(tenantSchema,'mobileApp_pdfplan')} WHERE (cloud_key=$1 OR cloud_origin=$2) AND COALESCE(source,'')='' AND draft_of_id IS NULL`,[item.projectKey,item.source]);
-        }
-        const [hasDeletedRecord]=await tx.unsafe("SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_deletedplanrecord'",[tenantSchema]);
-        if(hasDeletedRecord) {
-          await tx.unsafe(`INSERT INTO ${table(tenantSchema,'mobileApp_deletedplanrecord')}(cloud_key,cloud_origin,excel_id,plan_name,scope,deleted_at)
-            VALUES($1,$2,$3,$4,'global',now())`,[item.projectKey,item.source||'',item.workbook||'',String(item.name||'').slice(0,255)]);
-        }
-        await tx.unsafe('UPDATE app_mobile.projects SET deleted_at=now(),updated_at=now() WHERE company_id=$1::uuid AND project_key=$2',[user.company_id,item.projectKey]);
-        await tx.unsafe("UPDATE app_mobile.operations SET state='committed',receipt=$2::jsonb WHERE id=$1::uuid",[op.id,db.json(receipt)]);
-      });
-    } catch(error) {
-      for(const fileId of completed.reverse())await drive(user,'/files/'+fileId,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({trashed:false})});
-      throw error;
     }
-    return {deleted:true,projectKey:item.projectKey,cloud_key:item.projectKey,cloud_origin:item.source};
+    for(const fileId of ids) {
+      const r=await drive(user,'/files/'+fileId,{method:'DELETE'});
+      check(r.ok||r.status===404,'No se pudo eliminar permanentemente un archivo del proyecto en Drive. Se conservará su registro.',503);
+    }
+    const receipt={deleted:true,projectKey:item.projectKey,cloud_key:item.projectKey,cloud_origin:item.source};
+    await db.begin(async tx=>{
+      await tx.unsafe('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[user.company_id+'/'+item.projectKey]);
+      const schema=mirror(user);
+      const tenantSchema=tenant ? tenant(user) : schema;
+      await tx.unsafe(`DELETE FROM ${table(schema,'saved_projects')} WHERE pdf_drive_file_id=$1 OR association_key=$2`,[item.source,item.projectKey]);
+      await tx.unsafe(`DELETE FROM ${table(schema,'pdf_plans')} WHERE drive_file_id=$1 OR association_key=$2`,[item.source,item.projectKey]);
+      await tx.unsafe(`DELETE FROM ${table(schema,'workbook_documents')} WHERE (drive_file_id=$1 OR association_key=$2) AND NOT EXISTS(SELECT 1 FROM ${table(schema,'pdf_plans')} WHERE workbook_id=${table(schema,'workbook_documents')}.id OR listing_id=${table(schema,'workbook_documents')}.id) AND NOT EXISTS(SELECT 1 FROM ${table(schema,'pdf_markers')} WHERE workbook_id=${table(schema,'workbook_documents')}.id)`,[item.workbook,item.projectKey]);
+      const [hasPdfPlan]=await tx.unsafe("SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_pdfplan'",[tenantSchema]);
+      if(hasPdfPlan) {
+        const [hasMarker]=await tx.unsafe("SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_pdfmarker'",[tenantSchema]);
+        let maintKeys=[];
+        if(hasMarker) {
+          const rows=await tx.unsafe(`SELECT DISTINCT m.maintenance_key::text AS mk FROM ${table(tenantSchema,'mobileApp_pdfmarker')} m JOIN ${table(tenantSchema,'mobileApp_pdfplan')} p ON p.id=m.plan_id WHERE (p.cloud_key=$1 OR p.cloud_origin=$2) AND m.maintenance_key IS NOT NULL`,[item.projectKey,item.source]);
+          maintKeys=(rows||[]).map(r=>r.mk).filter(Boolean);
+        }
+        await tx.unsafe(`DELETE FROM ${table(tenantSchema,'mobileApp_pdfplan')} WHERE (cloud_key=$1 OR cloud_origin=$2) AND COALESCE(source,'')='' AND draft_of_id IS NULL`,[item.projectKey,item.source]);
+        const [hasGrants]=await tx.unsafe("SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_planeditgrant'",[tenantSchema]);
+        if(hasGrants) await tx.unsafe(`DELETE FROM ${table(tenantSchema,'mobileApp_planeditgrant')} WHERE cloud_key=$1`,[item.projectKey]);
+        if(maintKeys.length) {
+          for(const [tbl,col] of [['mobileApp_maintenancenotification','maintenance_key'],['mobileApp_defectrepair','maintenance_key'],['mobileApp_latestmaintenance','maintenance_key']]) {
+            const [exists]=await tx.unsafe("SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name=$2",[tenantSchema,tbl]);
+            if(exists) await tx.unsafe(`DELETE FROM ${table(tenantSchema,tbl)} WHERE ${col}=ANY($1::uuid[])`,[maintKeys]);
+          }
+        }
+      }
+      const [hasDeletedRecord]=await tx.unsafe("SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_deletedplanrecord'",[tenantSchema]);
+      if(hasDeletedRecord) {
+        await tx.unsafe(`DELETE FROM ${table(tenantSchema,'mobileApp_deletedplanrecord')} WHERE cloud_key=$1 OR cloud_origin=$2`,[item.projectKey,item.source||'']);
+      }
+      await tx.unsafe('DELETE FROM app_mobile.projects WHERE company_id=$1::uuid AND project_key=$2',[user.company_id,item.projectKey]);
+      await tx.unsafe("DELETE FROM app_mobile.operations WHERE company_id=$1::uuid AND entity=$2 AND id<>$3::uuid",[user.company_id,item.projectKey,op.id]);
+      await tx.unsafe("UPDATE app_mobile.operations SET state='committed',receipt=$2::jsonb WHERE id=$1::uuid",[op.id,db.json(receipt)]);
+    });
+    return receipt;
   }
   async function abort(user,id) {
     const op=await ownedOperation(user,id);

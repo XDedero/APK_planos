@@ -439,7 +439,13 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
       active = kept;
     }
     const catalog_revision = await catalogRevisionHash(active, deleted);
-    return { projects: active, deleted, catalog_revision };
+    const can_delete_plans = Boolean(user.primary_administrator || user.can_delete_plans);
+    return {
+      projects: active.map(item => ({ ...item, can_delete: can_delete_plans })),
+      deleted,
+      can_delete_plans,
+      catalog_revision,
+    };
   }
 
   return { projects, projectsWithMeta, project, liveState, setAutoSave, permittedFile };

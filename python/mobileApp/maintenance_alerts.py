@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from django.conf import settings
 from django.db import DatabaseError, close_old_connections, transaction
-from django.db.models import Exists, OuterRef
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from .device_push import deliver_push_notifications, push_worker_wakeup, reset_push
@@ -17,7 +17,57 @@ from .models import LatestMaintenance, MaintenanceInboxState, MaintenanceNotific
 
 logger = logging.getLogger(__name__)
 REMINDER_LEAD_TIME = timedelta(days=2)
+NOTIFICATION_TTL = timedelta(hours=24)
 ACTION_KINDS = MaintenanceNotification.ACTION_KINDS
+
+
+def exempt_from_expiration_q():
+    from .models import DefectRepair, MaintenanceSubmission
+    return (
+        Q(button_deleted=False)
+        & (
+            Q(kind__in=(
+                MaintenanceNotification.Kind.ALERT,
+                MaintenanceNotification.Kind.RETRY,
+                MaintenanceNotification.Kind.DEFECT,
+            ))
+            | Q(
+                kind=MaintenanceNotification.Kind.REVIEW,
+                review_report__status__in=(
+                    MaintenanceSubmission.Status.UPLOADING,
+                    MaintenanceSubmission.Status.PENDING,
+                ),
+            )
+            | Q(
+                kind__in=(
+                    MaintenanceNotification.Kind.REPAIR,
+                    MaintenanceNotification.Kind.INSPECT,
+                ),
+                repair__status__in=(
+                    DefectRepair.Status.OPEN,
+                    DefectRepair.Status.REVIEW,
+                ),
+            )
+        )
+    )
+
+
+def prune_expired_notifications(*, recipient=None, now=None):
+    cutoff = (now or timezone.now()) - NOTIFICATION_TTL
+    qs = MaintenanceNotification.objects.filter(
+        Q(kind=MaintenanceNotification.Kind.UPDATE)
+        | (Q(created_at__lte=cutoff) & ~exempt_from_expiration_q())
+    )
+    if recipient is not None:
+        qs = qs.filter(recipient=recipient)
+    expired = list(qs.values_list('pk', 'recipient_id'))
+    if not expired:
+        return 0
+    pks = [pk for pk, _ in expired]
+    affected = {recipient_id for _, recipient_id in expired}
+    MaintenanceNotification.objects.filter(pk__in=pks).delete()
+    touch_inboxes(affected)
+    return len(pks)
 
 
 def account_name(user):
@@ -131,6 +181,7 @@ def generate_all_workspaces(*, check_maintenance=True):
     from .maintenance_reports import cleanup_reports, restore_pending_review_notices
 
     if check_maintenance:
+        prune_expired_notifications()
         generate_alerts()
         restore_pending_review_notices()
         cleanup_reports()
@@ -158,6 +209,7 @@ def generate_all_workspaces(*, check_maintenance=True):
                 for account in accounts:
                     workspace_user(account)
                 if check_maintenance:
+                    prune_expired_notifications()
                     generate_alerts()
                     restore_pending_review_notices()
                 if drive:

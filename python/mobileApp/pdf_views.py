@@ -757,13 +757,11 @@ def _delete_stored_source(storage, name):
 @require_POST
 @api_permissions()
 def delete_pdf_plan(request, plan_id):
-    if not capabilities(request.user)['can_delete_pdf_plan']:
-        return error_response('No tiene permiso para eliminar este plano.', status=403)
+    from .authorization import can_delete_plan
+    from .project_views import permanently_delete_plan_records
     plan = get_object_or_404(PdfPlan, pk=plan_id)
-    storage, name = plan.source.storage, plan.source.name
+    if not can_delete_plan(request.user, plan):
+        return error_response('Solo el administrador principal o los usuarios autorizados pueden eliminar planos.', status=403)
     with transaction.atomic():
-        from .maintenance_reports import archive_plan_buttons
-        archive_plan_buttons(plan, plan.markers)
-        plan.delete()
-        transaction.on_commit(lambda s=storage, n=name: _delete_stored_source(s, n))
+        permanently_delete_plan_records([plan])
     return JsonResponse({'deleted': True})

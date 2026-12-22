@@ -26,6 +26,7 @@ urlpatterns=[
     path('notificaciones/<int:notification_id>/mantencion/',inbox.submit),
     path('notificaciones/<int:identifier>/responder/',inbox.action,{'action':'reply'}),
     path('notificaciones/<int:identifier>/eliminar/',inbox.action,{'action':'dismiss'}),
+    path('notificaciones/<int:notification_id>/confirmar-desperfecto/',inbox.confirm_defect,name='confirm_defect_notification'),
     path('notificaciones/mantenciones/<int:identifier>/revisar/',inbox.action,{'action':'decide'}),
     path('notificaciones/mantenciones/<int:report_id>/imagen/<int:image_number>/',inbox.evidence),
     path('api/native/state/',views.state),

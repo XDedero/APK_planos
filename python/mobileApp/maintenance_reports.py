@@ -212,7 +212,7 @@ def confirm_button_maintenance(button, performed_on, title, description, worker_
             defaults=dict(responsible_id=worker_id, responsible_name=responsible_name,
                           last_maintenance=performed_on, due_date=next_due, plan_name=plan_name,
                           button_name=button_label, day=timezone.localdate(), button_deleted=False,
-                          message=message),
+                          message=message, created_at=timezone.now()),
         )
         confirmations.append(item.pk)
     if confirmations:
@@ -262,7 +262,7 @@ def review_report(report, reviewer, *, accept):
                     responsible=report.submitted_by, responsible_name=(report.responsible_name or '')[:301],
                     last_maintenance=button.last_maintenance, due_date=button.next_maintenance,
                     plan_name=(button.plan.name or '')[:255], button_name=(report.button_name or 'Botón')[:255],
-                    day=timezone.localdate(), button_deleted=False,
+                    day=timezone.localdate(), button_deleted=False, created_at=timezone.now(),
                 ),
             )
             reset_push(MaintenanceNotification.objects.filter(pk=retry_notice.pk))

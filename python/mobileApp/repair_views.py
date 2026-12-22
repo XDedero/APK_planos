@@ -12,6 +12,7 @@ from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST
 
+from .accounts import is_primary_administrator
 from .authorization import is_administrator, visible_plans
 from .company_brand import brand_context
 from .device_push import push_worker_wakeup, reset_push
@@ -49,10 +50,57 @@ def current_attempt(request, task, status):
 
 def update_notice(task, message, *, extra_recipients=()):
     notices = task.notices.filter(kind=MaintenanceNotification.Kind.REPAIR)
-    notices.update(day=timezone.localdate(), message=message)
+    notices.update(day=timezone.localdate(), message=message, created_at=timezone.now())
     reset_push(notices)
     touch_inboxes({pk for pk in (task.assignee_id, task.assigned_by_id, *extra_recipients) if pk})
     transaction.on_commit(push_worker_wakeup.set)
+
+
+@require_POST
+@never_cache
+@transaction.atomic
+def confirm_defect_notification(request, notification_id):
+    if not is_administrator(request.user):
+        raise PermissionDenied
+    notice = get_object_or_404(
+        MaintenanceNotification.objects.select_for_update(),
+        pk=notification_id,
+        kind=MaintenanceNotification.Kind.DEFECT,
+        button_deleted=False,
+    )
+    if not is_primary_administrator(request.user):
+        button = published_button(notice.maintenance_key) if notice.maintenance_key else None
+        if button is not None:
+            if request.user not in button_users(button, sync=True)[1]:
+                raise PermissionDenied
+        elif notice.recipient_id != request.user.pk:
+            raise PermissionDenied
+    if notice.maintenance_key and notice.title:
+        siblings = MaintenanceNotification.objects.filter(
+            kind=MaintenanceNotification.Kind.DEFECT,
+            button_deleted=False,
+        ).filter(
+            Q(pk=notice.pk) | Q(maintenance_key=notice.maintenance_key, title=notice.title),
+        )
+    else:
+        siblings = MaintenanceNotification.objects.filter(
+            kind=MaintenanceNotification.Kind.DEFECT,
+            button_deleted=False,
+        ).filter(
+            Q(pk=notice.pk) | Q(
+                plan_name=notice.plan_name,
+                button_name=notice.button_name,
+                message=notice.message,
+                description=notice.description,
+            ),
+        )
+    affected = set(siblings.values_list('recipient_id', flat=True))
+    siblings.delete()
+    touch_inboxes(affected)
+    if request.headers.get('Accept') == 'application/json':
+        return HttpResponse(status=204)
+    messages.success(request, 'Desperfecto confirmado.')
+    return redirect('notifications')
 
 
 @require_POST
@@ -233,12 +281,43 @@ def review_repair(request, repair_id):
                 task.notices.filter(kind=MaintenanceNotification.Kind.INSPECT).values_list('recipient_id', flat=True)
             )
             task.notices.filter(kind=MaintenanceNotification.Kind.INSPECT).delete()
-            outcome = 'confirmado' if fixed else 'rechazado'
-            update_notice(
-                task,
-                f'Arreglo de {task.piece} {outcome} por {account_name(request.user)}.',
-                extra_recipients=inspect_recipients | reviewer_ids,
-            )
+            if fixed:
+                task.notices.filter(kind=MaintenanceNotification.Kind.REPAIR).delete()
+                defect_filter = Q(
+                    plan_name=task.plan_name,
+                    button_name=task.button_name,
+                    message__contains=f'· {task.piece} ·',
+                )
+                if task.maintenance_key:
+                    defect_filter = Q(maintenance_key=task.maintenance_key, title=task.piece[:120]) | defect_filter
+                defect_qs = MaintenanceNotification.objects.filter(
+                    kind=MaintenanceNotification.Kind.DEFECT,
+                    button_deleted=False,
+                ).filter(defect_filter)
+                defect_recipients = set(defect_qs.values_list('recipient_id', flat=True))
+                defect_qs.delete()
+                if task.assignee_id:
+                    MaintenanceNotification.objects.create(
+                        kind=MaintenanceNotification.Kind.GENERAL,
+                        recipient_id=task.assignee_id,
+                        day=timezone.localdate(),
+                        sender_name=account_name(request.user),
+                        title='Arreglo confirmado',
+                        message=f'Arreglo de {task.piece} confirmado por {account_name(request.user)}.',
+                    )
+                touch_inboxes({
+                    pk for pk in (
+                        task.assignee_id, task.assigned_by_id,
+                        *inspect_recipients, *reviewer_ids, *defect_recipients,
+                    ) if pk
+                })
+                transaction.on_commit(push_worker_wakeup.set)
+            else:
+                update_notice(
+                    task,
+                    f'Arreglo de {task.piece} rechazado por {account_name(request.user)}.',
+                    extra_recipients=inspect_recipients | reviewer_ids,
+                )
     except ValidationError as exc:
         messages.error(request, ' '.join(exc.messages))
     except IntegrityError:

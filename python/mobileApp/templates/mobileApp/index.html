@@ -327,19 +327,14 @@
 
                     </div>
 
-                    <div class="d-flex gap-2 mb-2">
-                        <button type="button" id="btnRenameCadPlan" class="btn btn-sm btn-outline-secondary" hidden>Cambiar nombre</button>
-                    </div>
                     <div id="cadProjectActions" class="project-actions mb-2" hidden>
-                        <div class="plan-primary-actions">
-                            <span id="cadSaveBadge" class="plan-save-badge" role="status"></span>
-                            <button type="button" id="btnDeleteCadPlan" class="btn btn-outline-danger" hidden><i class="bi bi-trash" aria-hidden="true"></i> Eliminar plano</button>
-                        </div>
                         <button type="button" id="btnCadExportProject" class="btn btn-outline-primary btn-sm">Exportar proyecto</button>
                         <button type="button" id="btnCadAssignListing" class="btn btn-outline-success btn-sm">Añadir listado</button>
                         <button type="button" id="btnCadOpenListing" class="btn btn-outline-success btn-sm" hidden>Ver listado</button>
+                        <button type="button" id="btnRenameCadPlan" class="btn btn-outline-secondary btn-sm" hidden>Cambiar nombre</button>
+                        <button type="button" id="btnDeleteCadPlan" class="btn btn-outline-danger btn-sm" hidden><i class="bi bi-trash" aria-hidden="true"></i> Eliminar plano</button>
                     </div>
-                    <p id="cadProjectSaveStatus" class="small text-secondary" role="status"></p>
+                    <p id="cadProjectSaveStatus" class="small plan-save-status mb-2" role="status"></p>
                     <p id="planStatus" class="small text-secondary" role="status" aria-live="polite"></p>
 
                     <section id="dxfViewerSection" class="card border-0 shadow-sm rounded-4 p-3 mb-3" hidden>
@@ -423,29 +418,14 @@
                         </div>
                         <p class="small text-break mb-3"><strong>Dueño del plano</strong> · <span id="pdfPlanOwner"></span></p>
                         <div class="project-actions mb-2">
-                            <div class="plan-primary-actions">
-                                <span id="pdfSaveBadge" class="plan-save-badge" role="status"></span>
-                                <button type="button" id="btnDeletePdfPlan" class="btn btn-outline-danger" hidden><i class="bi bi-trash" aria-hidden="true"></i> Eliminar plano</button>
-                            </div>
                             <button type="button" id="btnPdfExportProject" class="btn btn-outline-primary btn-sm">Exportar proyecto</button>
                             <button type="button" id="btnPdfAssignListing" class="btn btn-outline-success btn-sm">Asignar listado</button>
                             <button type="button" id="btnPdfOpenListing" class="btn btn-outline-success btn-sm" hidden>Ver listado</button>
                             <button type="button" id="btnPdfFullscreen" class="btn btn-dark btn-sm">Pantalla completa</button>
-                        </div>
-                        <p id="pdfProjectSaveStatus" class="small text-secondary" role="status"></p>
-                        <div class="d-flex gap-2 mb-2">
                             <button type="button" id="btnRenamePdfPlan" class="btn btn-sm btn-outline-secondary" hidden>Cambiar nombre</button>
+                            <button type="button" id="btnDeletePdfPlan" class="btn btn-outline-danger btn-sm" hidden><i class="bi bi-trash" aria-hidden="true"></i> Eliminar plano</button>
                         </div>
-                        <div class="pdf-view-controls mb-3">
-                            <div>
-                                <label for="pdfPageSelect" class="pdf-control-label">Página del plano</label>
-                                <div class="pdf-page-controls">
-                                    <button type="button" id="btnPdfPreviousPage" class="btn pdf-tool-action" aria-label="Página anterior"><i class="bi bi-chevron-left" aria-hidden="true"></i></button>
-                                    <select id="pdfPageSelect" class="form-select" aria-label="Página del PDF"></select>
-                                    <button type="button" id="btnPdfNextPage" class="btn pdf-tool-action" aria-label="Página siguiente"><i class="bi bi-chevron-right" aria-hidden="true"></i></button>
-                                </div>
-                            </div>
-                        </div>
+                        <p id="pdfProjectSaveStatus" class="small plan-save-status mb-2" role="status"></p>
                         <div class="pdf-mode-toolbar mb-3" role="group" aria-label="Modo del plano">
                             <button type="button" id="btnPdfAddMarker" class="btn pdf-mode-action" aria-pressed="false"><i class="bi bi-plus-circle" aria-hidden="true"></i><span>Añadir botón</span></button>
                             <button type="button" id="btnPdfMoveMarker" class="btn pdf-mode-action" aria-pressed="false"><i class="bi bi-arrows-move" aria-hidden="true"></i><span>Mover botones</span></button>

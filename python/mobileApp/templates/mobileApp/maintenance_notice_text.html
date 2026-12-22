@@ -11,9 +11,6 @@
     {% if item.title %}<p class="fw-semibold mb-1">{{ item.title }}</p>{% endif %}
     <p class="mb-2" style="white-space: pre-wrap">{{ item.message }}</p>
     {% if not notification %}<a class="btn btn-outline-primary btn-sm" href="{% url 'index' %}?inventario=1" data-open-spare-inventory>Ver inventario de repuestos</a>{% endif %}
-  {% elif item.kind == 'update' %}
-    <p class="mb-2">{{ item.message }}</p>
-    {% if not notification %}<a class="btn btn-primary btn-sm" href="{% url 'index' %}?actualizar=1">Actualizar</a>{% endif %}
   {% elif item.repair_id %}
     {% if notification %}
       <p>{{ item.repair.piece }} · {{ item.button_name }} · Plano {{ item.plan_name }}</p>

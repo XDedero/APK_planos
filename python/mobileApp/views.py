@@ -393,16 +393,13 @@ def update_plan(request, plan_id):
 @require_POST
 @api_permissions('mobileApp.delete_plan')
 def delete_plan(request, plan_id):
+    from .authorization import can_delete_plan
+    from .project_views import permanently_delete_plan_records
     plan = get_object_or_404(Plan, pk=plan_id)
-    files = [(plan.source.storage, plan.source.name)]
-    files.extend((motor.excel.storage, motor.excel.name) for motor in plan.motors.all() if motor.excel)
+    if not can_delete_plan(request.user, plan):
+        return JsonResponse({'error': 'Solo el administrador principal o los usuarios autorizados pueden eliminar planos.'}, status=403)
     with transaction.atomic():
-        from .maintenance_reports import archive_plan_buttons
-        archive_plan_buttons(plan, plan.motors)
-        plan.delete()
-        for storage, name in files:
-            transaction.on_commit(lambda storage=storage, name=name: storage.delete(name))
-    # WorkbookDocument objects remain in the library when a plan is removed.
+        permanently_delete_plan_records([plan])
     return JsonResponse({'deleted': True})
 
 

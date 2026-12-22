@@ -53,7 +53,7 @@
         date = '',
         markerCount = null,
         cloudKey = '',
-        scopeLabel = 'Se enviará a la Papelera de la nube y se eliminará de todos los dispositivos de la PWA (incluyendo copias guardadas localmente).',
+        scopeLabel = 'Se eliminará permanentemente de la aplicación, de la base de datos y de Google Drive (sin quedar en la papelera) en todos los dispositivos.',
         duplicateWarning = false,
         actionLabel = 'Sí, eliminar este plano',
     } = {}) => {

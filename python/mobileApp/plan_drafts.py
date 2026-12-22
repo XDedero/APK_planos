@@ -56,19 +56,22 @@ def copy_document(document, memo):
         return None
     if document.pk in memo:
         return memo[document.pk]
+    locked = WorkbookDocument.objects.select_for_update().filter(pk=document.pk).first()
+    if locked is None:
+        return None
     values = {}
     for field in WorkbookDocument._meta.concrete_fields:
         if field.primary_key or field.name == 'updated_at':
             continue
         if field.name == 'content':
-            values[field.attname] = (document.__dict__['content'] if 'content' in document.__dict__ else
-                                    WorkbookDocument.objects.filter(pk=document.pk).values_list('content', flat=True).get())
+            values[field.attname] = (locked.__dict__['content'] if 'content' in locked.__dict__ else
+                                    WorkbookDocument.objects.filter(pk=locked.pk).values_list('content', flat=True).get())
         else:
-            values[field.attname] = deepcopy(getattr(document, field.attname))
+            values[field.attname] = deepcopy(getattr(locked, field.attname))
     clone = WorkbookDocument.objects.create(**values)
     memo[document.pk] = clone
     sheets = []
-    for sheet in document.plan_sheets.all():
+    for sheet in locked.plan_sheets.all():
         data = {f.attname: deepcopy(getattr(sheet, f.attname)) for f in sheet._meta.concrete_fields
                 if not f.primary_key and f.name != 'workbook'}
         sheets.append(PlanWorkbookSheet(workbook=clone, **data))

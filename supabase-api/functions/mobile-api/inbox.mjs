@@ -153,7 +153,40 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     }
   }
 
+  const createdAtCache = new Map();
+  async function hasCreatedAtColumn(user, tx) {
+    const schema = tenant(user);
+    if (!createdAtCache.has(schema)) {
+      const rows = await query(tx, "SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='mobileApp_maintenancenotification' AND column_name='created_at'", [schema]);
+      createdAtCache.set(schema, Boolean(rows?.length));
+    }
+    return createdAtCache.get(schema);
+  }
+
+  async function pruneExpired(user, uid) {
+    const notices = model(user, 'maintenancenotification');
+    const createdAt = await hasCreatedAtColumn(user);
+    const repairTables = await hasRepairTables(user);
+    const exemptParts = [
+      "n.kind IN ('alert','retry','defect')",
+      `(n.kind='review' AND EXISTS (SELECT 1 FROM ${model(user,'maintenancesubmission')} s WHERE s.id=n.review_report_id AND s.status IN ('uploading','pending')))`,
+    ];
+    if (repairTables) {
+      exemptParts.push(`(n.kind IN ('repair','inspect') AND EXISTS (SELECT 1 FROM ${model(user,'defectrepair')} r WHERE r.id=n.repair_id AND r.status IN ('open','review')))`);
+    }
+    const whereClause = createdAt
+      ? `(n.kind='update' OR (n.created_at <= now() - interval '24 hours' AND NOT (NOT n.button_deleted AND (${exemptParts.join(' OR ')}))))`
+      : `n.kind='update'`;
+    const params = uid ? [uid] : [];
+    const recipientClause = uid ? ' AND n.recipient_id=$1' : '';
+    const removed = await q(`DELETE FROM ${notices} n WHERE ${whereClause}${recipientClause} RETURNING n.recipient_id`, params);
+    if (removed?.length) {
+      await touch(user, removed.map(r => r.recipient_id));
+    }
+  }
+
   async function revision(user, uid, {ensureAlerts = true} = {}) {
+    await pruneExpired(user, uid);
     if (ensureAlerts) {
       await ensureOwnAlerts(user, uid);
     }
@@ -169,7 +202,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
       l.performed_on::text AS latest_date, coalesce(to_jsonb(l)->'used_parts', '[]'::jsonb) AS latest_used_parts
       FROM ${model(user,'maintenancenotification')} n
       LEFT JOIN ${model(user,'latestmaintenance')} l ON l.maintenance_key=n.maintenance_key
-      WHERE n.recipient_id=$1 AND (n.button_deleted OR n.kind NOT IN ('alert','reminder','retry') OR n.responsible_id=$1)
+      WHERE n.recipient_id=$1 AND n.kind <> 'update' AND (n.button_deleted OR n.kind NOT IN ('alert','reminder','retry') OR n.responsible_id=$1)
       ORDER BY n.day DESC,n.id DESC LIMIT 250`, [uid]);
     const repairIds = [...new Set(rows.map(row => row.repair_id).filter(Boolean))];
     const repairMap = new Map();
@@ -274,7 +307,22 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
             item.button_category_name = currentBtn?.category_name || '';
           }
         } else {
-          item.can_dismiss = row.button_deleted || !actions.includes(row.kind);
+          item.can_dismiss = !(row.kind === 'defect' && !row.button_deleted) && (row.button_deleted || !actions.includes(row.kind));
+          if (row.kind === 'defect' && !row.button_deleted && user.role === 'administrator') {
+            if (user.primary_administrator) {
+              item.can_confirm_defect = true;
+            } else if (row.maintenance_key) {
+              const currentBtn = await getButton(row.maintenance_key);
+              if (currentBtn) {
+                const assigned = await getRoles(currentBtn);
+                item.can_confirm_defect = assigned.supervisors.some(member => String(member.id) === String(uid));
+              } else {
+                item.can_confirm_defect = true;
+              }
+            } else {
+              item.can_confirm_defect = true;
+            }
+          }
           if (row.kind === 'confirmed' && latest_date) {
             item.latest = {
               title: latest_title,
@@ -578,8 +626,9 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
         await tx.unsafe(`DELETE FROM ${notices} WHERE maintenance_key=$1 AND NOT button_deleted AND kind IN ('alert','reminder','retry')`,[report.maintenance_key]);
         for (const recipient of new Set(affected.filter(Boolean).map(String))) {
           const message=String(report.submitted_by_id)===recipient?'Tu mantención fue aceptada con éxito.':'';
+          const createdAtSql = await hasCreatedAtColumn(user, tx) ? ', created_at=now()' : '';
           const updated=await tx.unsafe(`UPDATE ${notices} SET responsible_id=$3,responsible_name=$4,last_maintenance=$5,
-            due_date=$6,day=(${dates})::date, plan_name=$7,button_name=$8,button_deleted=false,message=$9,push_state='pending'
+            due_date=$6,day=(${dates})::date, plan_name=$7,button_name=$8,button_deleted=false,message=$9,push_state='pending'${createdAtSql}
             WHERE kind='confirmed' AND maintenance_key=$1 AND recipient_id=$2 RETURNING id`,
             [report.maintenance_key,recipient,report.submitted_by_id,report.responsible_name,report.performed,next.due,current.plan_name,report.button_name,message]);
           if(!updated.length) await insertNotice(user,tx,'confirmed',recipient,
@@ -614,11 +663,38 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
         : 'true';
       const removed=await tx.unsafe(`DELETE FROM ${model(user,'maintenancenotification')} n
         WHERE n.id=$1 AND n.recipient_id=$2 AND ${condition}
-          AND (n.button_deleted OR n.kind NOT IN ('alert','reminder','retry','review')) RETURNING n.id`,[id,uid]);
+          AND (n.button_deleted OR n.kind NOT IN ('alert','reminder','retry','review','defect')) RETURNING n.id`,[id,uid]);
       check(removed.length,'Esta notificación no se puede quitar.',404);
       await touch(user,[uid],tx);
     });
     return {saved:true};
+  }
+
+  async function confirmDefect(user, uid, id) {
+    check(user.role === 'administrator', 'Solo los administradores pueden confirmar desperfectos.', 403);
+    const notices = model(user, 'maintenancenotification');
+    await db.begin(async tx => {
+      const [notice] = await tx.unsafe(`SELECT * FROM ${notices} WHERE id=$1 AND kind='defect' AND NOT button_deleted FOR UPDATE`, [id]);
+      check(notice, 'La alerta de desperfecto ya no está disponible.', 404);
+      if (!user.primary_administrator) {
+        if (notice.maintenance_key) {
+          const currentBtn = await button(user, notice.maintenance_key, tx);
+          if (currentBtn) {
+            const assigned = await roles(user, currentBtn, tx);
+            check(assigned.supervisors.some(member => String(member.id) === String(uid)), 'No tienes permiso para confirmar este desperfecto.', 403);
+          } else {
+            check(String(notice.recipient_id) === String(uid), 'No tienes permiso para confirmar este desperfecto.', 403);
+          }
+        } else {
+          check(String(notice.recipient_id) === String(uid), 'No tienes permiso para confirmar este desperfecto.', 403);
+        }
+      }
+      const deleted = (notice.maintenance_key && notice.title)
+        ? await tx.unsafe(`DELETE FROM ${notices} WHERE kind='defect' AND NOT button_deleted AND (id=$1 OR (maintenance_key=$2::uuid AND title=$3)) RETURNING recipient_id`, [notice.id, notice.maintenance_key, notice.title])
+        : await tx.unsafe(`DELETE FROM ${notices} WHERE kind='defect' AND NOT button_deleted AND (id=$1 OR (plan_name=$2 AND button_name=$3 AND message=$4 AND description=$5)) RETURNING recipient_id`, [notice.id, notice.plan_name, notice.button_name, notice.message, notice.description]);
+      await touch(user, deleted.map(r => r.recipient_id), tx);
+    });
+    return {confirmed: true};
   }
 
   async function reply(user, uid, id, input) {
@@ -661,5 +737,5 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     });
     return {count: ids.length};
   }
-  return {snapshot, revision, reserve, upload, confirm, decide, evidence, dismiss, reply, announce, cleanup, button, roles, repairReviewers, mayView, touch};
+  return {snapshot, revision, reserve, upload, confirm, decide, evidence, dismiss, confirmDefect, reply, announce, cleanup, button, roles, repairReviewers, mayView, touch};
 }

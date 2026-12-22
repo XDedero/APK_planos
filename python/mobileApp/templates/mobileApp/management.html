@@ -51,6 +51,11 @@
           <label for="userRole" class="form-label">Rol en la aplicación</label>
           <select id="userRole" class="form-select mb-2"><option value="viewer">Espectador</option><option value="worker">Trabajador</option><option value="administrator">Administrador</option></select>
           <p id="userRoleHelp" class="role-help small"></p>
+          <div id="userDeletePlansGroup" class="form-check mb-3" hidden>
+            <input id="userCanDeletePlans" class="form-check-input" type="checkbox">
+            <label for="userCanDeletePlans" class="form-check-label fw-semibold">Permitir eliminar planos</label>
+            <p id="userCanDeletePlansHelp" class="small text-secondary mb-0">Por defecto solo el administrador principal puede eliminar planos.</p>
+          </div>
           <label for="userPassword" class="form-label" id="userPasswordLabel">Nueva contraseña (opcional)</label><input id="userPassword" type="password" class="form-control mb-2" minlength="8" maxlength="256" autocomplete="new-password" aria-describedby="userPasswordHelp">
           <p id="userPasswordHelp" class="small text-secondary">Deja este campo vacío para conservar la contraseña. Si la cambias, usa al menos 8 caracteres, evita claves comunes, solo números o datos personales.</p>
           <div class="form-actions"><button id="saveUser" class="btn btn-primary" type="submit">Guardar cambios</button><button id="deleteUser" class="btn btn-outline-danger" type="button">Eliminar usuario</button><button id="cancelUser" class="btn btn-link" type="button">Cancelar</button></div>

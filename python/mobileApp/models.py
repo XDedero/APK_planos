@@ -4,6 +4,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models.functions import Lower
+from django.utils import timezone
 
 from .file_content import FileContentField
 
@@ -123,6 +124,7 @@ class UserProfile(models.Model):
     rut_is_test = models.BooleanField(default=False)
     role = models.CharField(max_length=20, choices=Role.choices, default=Role.VIEWER)
     is_primary_administrator = models.BooleanField(default=False, editable=False)
+    can_delete_plans = models.BooleanField(default=False)
 
     class Meta:
         constraints = [
@@ -150,6 +152,7 @@ class CompanyAccount(models.Model):
     last_name = models.CharField(max_length=150)
     password_hash = models.CharField(max_length=256)
     role = models.CharField(max_length=20, choices=UserProfile.Role.choices, default=UserProfile.Role.VIEWER)
+    can_delete_plans = models.BooleanField(default=False)
 
 
 class RegistrationRequest(models.Model):
@@ -437,11 +440,14 @@ class MaintenanceNotification(models.Model):
     description = models.TextField(blank=True)
     button_deleted = models.BooleanField(default=False)
     push_state = models.CharField(max_length=7, choices=PushState.choices, default=PushState.PENDING)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
 
     @property
     def can_dismiss(self):
         if self.repair_id:
             return self.repair.status == DefectRepair.Status.DONE
+        if self.kind == self.Kind.DEFECT and not self.button_deleted:
+            return False
         return self.button_deleted or self.kind not in (*self.ACTION_KINDS, self.Kind.REVIEW)
 
     @classmethod

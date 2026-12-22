@@ -136,4 +136,5 @@ def user_data(user):
             'username': user.username, 'first_name': user.first_name, 'last_name': user.last_name,
             'rut': profile.rut if profile else '', 'rut_is_test': bool(profile and profile.rut_is_test),
             'primary_administrator': bool(profile and profile.is_primary_administrator),
+            'can_delete_plans': bool(profile and (profile.is_primary_administrator or profile.can_delete_plans)),
             'role': role, 'administrator': role == 'administrator', 'is_active': user.is_active}

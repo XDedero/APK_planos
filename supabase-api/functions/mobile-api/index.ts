@@ -62,12 +62,13 @@ async function company(companyId: string) {
 }
 async function identity(source: string, key: string) {
   let rows: any[]=[];
-  if(source==="owner") rows=await q(`SELECT company_id::text,rut,first_name,last_name,password_hash,'administrator' AS role,'company_owner' AS username,true AS primary_administrator FROM ${central("companyadminsetup")} WHERE company_id=$1::uuid`,[key]);
-  else if(source==="member") rows=await q(`SELECT company_id::text,rut,first_name,last_name,password_hash,role,'company_member_'||id AS username,false AS primary_administrator FROM ${central("companyaccount")} WHERE id=$1::bigint`,[key]);
+  if(source==="owner") rows=await q(`SELECT company_id::text,rut,first_name,last_name,password_hash,'administrator' AS role,'company_owner' AS username,true AS primary_administrator,true AS can_delete_plans FROM ${central("companyadminsetup")} WHERE company_id=$1::uuid`,[key]);
+  else if(source==="member") rows=await q(`SELECT a.company_id::text,a.rut,a.first_name,a.last_name,a.password_hash,a.role,'company_member_'||a.id AS username,false AS primary_administrator,COALESCE((to_jsonb(a)->>'can_delete_plans')::boolean,false) AS can_delete_plans FROM ${central("companyaccount")} a WHERE a.id=$1::bigint`,[key]);
   else if(source==="legacy") rows=await q(`SELECT $2::text AS company_id,p.rut,u.first_name,u.last_name,u.password AS password_hash,
-      COALESCE(p.role,CASE WHEN u.is_staff THEN 'administrator' ELSE 'viewer' END) AS role,u.username,COALESCE(p.is_primary_administrator,false) AS primary_administrator,u.id AS tenant_user_id,p.cloud_id
+      COALESCE(p.role,CASE WHEN u.is_staff THEN 'administrator' ELSE 'viewer' END) AS role,u.username,COALESCE(p.is_primary_administrator,false) AS primary_administrator,
+      (COALESCE(p.is_primary_administrator,false) OR COALESCE((to_jsonb(p)->>'can_delete_plans')::boolean,false)) AS can_delete_plans,u.id AS tenant_user_id,p.cloud_id
       FROM ${table(CENTRAL,"auth_user")} u LEFT JOIN ${central("userprofile")} p ON p.user_id=u.id WHERE u.id=$1::bigint AND u.is_active`,[key,LEGACY]);
-  else if(source==="shared") rows=await q(`SELECT $2::text AS company_id,rut,first_name,last_name,password_hash,role,username,false AS primary_administrator FROM app_identity.accounts WHERE id=$1::uuid AND is_active`,[key,LEGACY]);
+  else if(source==="shared") rows=await q(`SELECT $2::text AS company_id,rut,first_name,last_name,password_hash,role,username,false AS primary_administrator,false AS can_delete_plans FROM app_identity.accounts WHERE id=$1::uuid AND is_active`,[key,LEGACY]);
   requireValue(rows.length===1,"La cuenta ya no está habilitada.",401);
   const user:any=rows[0];
   if(source==="legacy" && user.cloud_id) {
@@ -152,6 +153,8 @@ async function createUser(user:any,value:any) {
   const last_name = typeof value.last_name==='string' ? value.last_name.trim() : '';
   requireValue(first_name.length>0 && first_name.length<=150 && last_name.length>0 && last_name.length<=150 &&
     ['administrator','worker','viewer'].includes(value.role),'Completa el nombre, apellido y rol.');
+  const canDeletePlans = value.can_delete_plans ?? false;
+  requireValue(typeof canDeletePlans === 'boolean','El permiso para eliminar planos no es válido.');
   passwordValid(value.password,{rut:normalized,first_name,last_name});
   const hash=await passwordHash(value.password);
   await db.begin(async tx=>{
@@ -164,16 +167,27 @@ async function createUser(user:any,value:any) {
       await tx.unsafe('INSERT INTO app_identity.accounts(id,username,rut,first_name,last_name,password_hash,role) VALUES($1,$2,$3,$4,$5,$6,$7)',
         [id,username,normalized,first_name,last_name,hash,value.role]);
     } else {
-      const [account]=await tx.unsafe(`INSERT INTO ${central('companyaccount')}(company_id,rut,first_name,last_name,password_hash,role)
-        VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,[user.company_id,normalized,first_name,last_name,hash,value.role]);
+      const [hasCompanyCol]=await tx.unsafe("SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='mobileApp_companyaccount' AND column_name='can_delete_plans'",[CENTRAL]);
+      const [account]=hasCompanyCol
+        ? await tx.unsafe(`INSERT INTO ${central('companyaccount')}(company_id,rut,first_name,last_name,password_hash,role,can_delete_plans)
+            VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,[user.company_id,normalized,first_name,last_name,hash,value.role,canDeletePlans])
+        : await tx.unsafe(`INSERT INTO ${central('companyaccount')}(company_id,rut,first_name,last_name,password_hash,role)
+            VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,[user.company_id,normalized,first_name,last_name,hash,value.role]);
       username='company_member_'+account.id;
     }
     const [local]=await tx.unsafe(`INSERT INTO ${table(companySchema,'auth_user')}
       (password,username,first_name,last_name,email,is_staff,is_superuser,is_active,date_joined)
       VALUES ($1,$2,$3,$4,'',$5,false,true,now()) RETURNING id`,[registryId?hash:'!'+randomToken(),username,first_name,last_name,value.role==='administrator']);
-    await tx.unsafe(`INSERT INTO ${table(companySchema,'mobileApp_userprofile')}
-      (user_id,rut,role,is_primary_administrator,cloud_id,cloud_revision,rut_is_test)
-      VALUES ($1,$2,$3,false,$4,$5,false)`,[local.id,normalized,value.role,registryId,registryId?1:0]);
+    const [hasProfileCol]=await tx.unsafe("SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='mobileApp_userprofile' AND column_name='can_delete_plans'",[companySchema]);
+    if(hasProfileCol) {
+      await tx.unsafe(`INSERT INTO ${table(companySchema,'mobileApp_userprofile')}
+        (user_id,rut,role,is_primary_administrator,can_delete_plans,cloud_id,cloud_revision,rut_is_test)
+        VALUES ($1,$2,$3,false,$4,$5,$6,false)`,[local.id,normalized,value.role,canDeletePlans,registryId,registryId?1:0]);
+    } else {
+      await tx.unsafe(`INSERT INTO ${table(companySchema,'mobileApp_userprofile')}
+        (user_id,rut,role,is_primary_administrator,cloud_id,cloud_revision,rut_is_test)
+        VALUES ($1,$2,$3,false,$4,$5,false)`,[local.id,normalized,value.role,registryId,registryId?1:0]);
+    }
     if(value.role==='administrator') await tx.unsafe(`INSERT INTO ${table(companySchema,'auth_user_user_permissions')}(user_id,permission_id)
       SELECT $1,p.id FROM ${table(companySchema,'auth_permission')} p JOIN ${table(companySchema,'django_content_type')} c ON c.id=p.content_type_id
       WHERE c.app_label='mobileApp' AND p.codename='administer_application' ON CONFLICT DO NOTHING`,[local.id]);
@@ -683,6 +697,8 @@ Deno.serve(async(req:Request)=>{
           if(action[1]==='reply') return response(await inbox.reply(user,uid,action[2],value.message));
           return response(await inbox.dismiss(user,uid,action[2]));
         }
+        const confirmDefect=/^\/inbox\/confirm-defect\/(\d+)$/.exec(pathname);
+        if(confirmDefect) return response(await inbox.confirmDefect(user,uid,confirmDefect[1]));
         const confirm=/^\/inbox\/confirm\/([0-9a-f-]+)$/.exec(pathname);
         if(confirm) return response(await inbox.confirm(user,uid,confirm[1]));
       }

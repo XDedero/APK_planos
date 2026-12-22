@@ -9,9 +9,12 @@ from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST
 
+from .accounts import is_primary_administrator
 from .authorization import is_administrator
 from .company_brand import brand_context
-from .maintenance_alerts import ACTION_KINDS, account_name, current_buttons, generate_alerts, touch_inboxes
+from .maintenance_alerts import (
+    ACTION_KINDS, account_name, current_buttons, generate_alerts, prune_expired_notifications, touch_inboxes,
+)
 from .maintenance_assignments import assigned_buttons, can_report, eligible_users, repair_reviewers, roles_for_button
 from .maintenance_reports import (
     OPEN_STATUSES, button_users, cleanup_report, matches_cycle, published_button, reserve_report,
@@ -34,11 +37,20 @@ def inbox_revision(user):
     return f'{company.company_id if company else "main"}:{user.pk}:{roles}:{revision or ""}:{timezone.localdate()}'
 
 
+def _prune_safely(user):
+    try:
+        prune_expired_notifications(recipient=user)
+    except OperationalError as exc:
+        if connection.vendor != 'sqlite' or 'locked' not in str(exc).lower():
+            raise
+
+
 @require_GET
 @never_cache
 def notification_changes(request):
     if not request.user.is_authenticated or not request.user.is_active:
         return HttpResponse(status=401)
+    _prune_safely(request.user)
     return JsonResponse({'changed': request.GET.get('revision') != inbox_revision(request.user)})
 
 
@@ -48,6 +60,7 @@ def notifications(request):
     if not request.user.is_authenticated or not request.user.is_active:
         return redirect('index')
     admin = is_administrator(request.user)
+    _prune_safely(request.user)
     try:
         generate_alerts(recipient=request.user)
     except OperationalError as exc:
@@ -57,7 +70,7 @@ def notifications(request):
     revision = inbox_revision(request.user)
     items = MaintenanceNotification.objects.filter(MaintenanceNotification.inbox_visibility(), recipient=request.user)
     # The pending review cards below render these notices together with their evidence and actions.
-    items = items.exclude(kind=MaintenanceNotification.Kind.REVIEW).select_related(
+    items = items.exclude(kind__in=(MaintenanceNotification.Kind.REVIEW, MaintenanceNotification.Kind.UPDATE)).select_related(
         'repair', 'spare_part', 'spare_part__category',
     ).prefetch_related(
         Prefetch('repair__photos', queryset=RepairEvidence.objects.only('id', 'repair_id', 'maintenance'), to_attr='evidence'),
@@ -85,15 +98,20 @@ def notifications(request):
         if admin and item.repair_id and item.kind == MaintenanceNotification.Kind.INSPECT
         and item.repair.status == DefectRepair.Status.REVIEW and item.repair.maintenance_key
     }
+    defect_keys = {
+        item.maintenance_key for item in page
+        if admin and item.kind == MaintenanceNotification.Kind.DEFECT
+        and not item.button_deleted and item.maintenance_key
+    }
     users = (eligible_users(sync=bool(workspace.get()))
-             if (own_keys or review_keys or inspect_repair_keys) else [])
+             if (own_keys or review_keys or inspect_repair_keys or defect_keys) else [])
     buttons, authorized_keys = {}, set()
-    query_keys = own_keys | review_keys | inspect_repair_keys
+    query_keys = own_keys | review_keys | inspect_repair_keys | defect_keys
     button_categories = {}
     for model in (Motor, PdfMarker):
         candidates = (current_buttons(model).filter(maintenance_key__in=query_keys).select_related('plan', 'category')
                       if query_keys else current_buttons(model).none())
-        if not own_keys and not inspect_repair_keys and admin:
+        if not own_keys and not inspect_repair_keys and not defect_keys and admin:
             candidates = assigned_buttons(candidates, request.user)
         for button in candidates:
             responsible, supervisors = roles_for_button(button, users)
@@ -129,6 +147,11 @@ def notifications(request):
             item.can_review_repair = bool(
                 admin and item.repair.status == DefectRepair.Status.REVIEW
                 and request.user in repair_reviewers(item.repair, button=button, users=users)
+            )
+        if item.kind == MaintenanceNotification.Kind.DEFECT and not item.button_deleted:
+            item.can_confirm_defect = bool(
+                is_primary_administrator(request.user)
+                or (admin and (item.maintenance_key in authorized_keys or item.maintenance_key not in buttons))
             )
     review_page = None
     if admin:

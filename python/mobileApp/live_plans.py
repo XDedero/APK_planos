@@ -106,7 +106,6 @@ def resume_backups():
         transaction.on_commit(lambda pk=pk: queue_backup(pk))
 
 
-@transaction.atomic
 def edit(request, view, args, kwargs):
     from .authorization import _target, can_access_plan, workbook_plans
     from .project_service import plan_model
@@ -116,64 +115,65 @@ def edit(request, view, args, kwargs):
             and request.FILES.get('file') and request.POST.get('action') == 'inspect'):
         return view(request, *args, **kwargs)
 
-    header = request.headers.get('X-Live-Plan')
-    if header:
-        # Bind queued operations to the original object, even when a numeric ID was reused.
-        kind, _, key = header.partition('/')
-        if kind not in ('pdf', 'dxf'):
-            return JsonResponse({'error': 'Plano no válido.'}, status=400)
-        plan = get_object_or_404(plan_model(kind).objects.select_for_update().defer(
-            *(['svg'] if kind == 'dxf' else [])), cloud_key=key, draft_of__isnull=True)
-        if not can_access_plan(request.user, plan):
-            transaction.set_rollback(True)
-            return JsonResponse({'error': 'No tiene acceso al plano.'}, status=403)
-        try:
-            receipt, new = project_sync_receipt(request.user, request.headers.get('X-Live-Token'))
-        except ValidationError:
-            transaction.set_rollback(True)
-            return JsonResponse({'error': 'Identificador de operación no válido.'}, status=400)
-        if not new:
-            if receipt.kind != kind or receipt.plan_id != plan.pk:
+    with transaction.atomic():
+        header = request.headers.get('X-Live-Plan')
+        if header:
+            # Bind queued operations to the original object, even when a numeric ID was reused.
+            kind, _, key = header.partition('/')
+            if kind not in ('pdf', 'dxf'):
+                return JsonResponse({'error': 'Plano no válido.'}, status=400)
+            plan = get_object_or_404(plan_model(kind).objects.select_for_update().defer(
+                *(['svg'] if kind == 'dxf' else [])), cloud_key=key, draft_of__isnull=True)
+            if not can_access_plan(request.user, plan):
                 transaction.set_rollback(True)
-                return JsonResponse({'error': 'La operación pertenece a otro plano.'}, status=409)
-            rev = LivePlanState.objects.filter(**target(plan)).values_list('revision', flat=True).first() or 0
-            headers = {'X-Live-Applied': str(receipt.token)}
-            if rev:
-                headers['X-Live-Revision'] = str(rev)
-            return JsonResponse({'already_applied': True}, headers=headers)
-        if not plan.auto_save:
+                return JsonResponse({'error': 'No tiene acceso al plano.'}, status=403)
+            try:
+                receipt, new = project_sync_receipt(request.user, request.headers.get('X-Live-Token'))
+            except ValidationError:
+                transaction.set_rollback(True)
+                return JsonResponse({'error': 'Identificador de operación no válido.'}, status=400)
+            if not new:
+                if receipt.kind != kind or receipt.plan_id != plan.pk:
+                    transaction.set_rollback(True)
+                    return JsonResponse({'error': 'La operación pertenece a otro plano.'}, status=409)
+                rev = LivePlanState.objects.filter(**target(plan)).values_list('revision', flat=True).first() or 0
+                headers = {'X-Live-Applied': str(receipt.token)}
+                if rev:
+                    headers['X-Live-Revision'] = str(rev)
+                return JsonResponse({'already_applied': True}, headers=headers)
+            if not plan.auto_save:
+                transaction.set_rollback(True)
+                return JsonResponse(
+                    {'error': 'El auto guardado de este plano fue desactivado. Recarga el plano para continuar.'},
+                    status=409,
+                )
+        obj, book = _target(view.__name__, kwargs)
+        if any(k in kwargs for k in ('motor_id', 'marker_id', 'button_id')):
+            obj = obj.plan
+        related = [obj] if obj else workbook_plans(book) if book else []
+        if header and plan not in related:
             transaction.set_rollback(True)
-            return JsonResponse(
-                {'error': 'El auto guardado de este plano fue desactivado. Recarga el plano para continuar.'},
-                status=409,
-            )
-    obj, book = _target(view.__name__, kwargs)
-    if any(k in kwargs for k in ('motor_id', 'marker_id', 'button_id')):
-        obj = obj.plan
-    related = [obj] if obj else workbook_plans(book) if book else []
-    if header and plan not in related:
-        transaction.set_rollback(True)
-        return JsonResponse({'error': 'El elemento ya no pertenece al plano.'}, status=409)
-    if not header:
+            return JsonResponse({'error': 'El elemento ya no pertenece al plano.'}, status=409)
+        if not header:
+            for related_plan in related:
+                if not related_plan.draft_of_id and related_plan.auto_save:
+                    get_object_or_404(type(related_plan).objects.select_for_update().only('pk'), pk=related_plan.pk)
+        response = view(request, *args, **kwargs)
+        if response.status_code >= 300:
+            transaction.set_rollback(True)
+            return response
+        if header:
+            receipt.kind, receipt.plan_id = kind, plan.pk
+            receipt.save(update_fields=['kind', 'plan_id'])
+            response['X-Live-Applied'] = str(receipt.token)
+        latest_revision = 0
+        immediate = view.__name__ in IMMEDIATE_BACKUP_VIEWS
         for related_plan in related:
             if not related_plan.draft_of_id and related_plan.auto_save:
-                get_object_or_404(type(related_plan).objects.select_for_update().only('pk'), pk=related_plan.pk)
-    response = view(request, *args, **kwargs)
-    if response.status_code >= 300:
-        transaction.set_rollback(True)
+                latest_revision = max(latest_revision, changed(related_plan, request.user, immediate=immediate))
+        if latest_revision:
+            response['X-Live-Revision'] = str(latest_revision)
         return response
-    if header:
-        receipt.kind, receipt.plan_id = kind, plan.pk
-        receipt.save(update_fields=['kind', 'plan_id'])
-        response['X-Live-Applied'] = str(receipt.token)
-    latest_revision = 0
-    immediate = view.__name__ in IMMEDIATE_BACKUP_VIEWS
-    for related_plan in related:
-        if not related_plan.draft_of_id and related_plan.auto_save:
-            latest_revision = max(latest_revision, changed(related_plan, request.user, immediate=immediate))
-    if latest_revision:
-        response['X-Live-Revision'] = str(latest_revision)
-    return response
 
 
 def revision_token(user, plan, state=None):

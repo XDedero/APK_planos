@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from .accounts import is_primary_administrator
@@ -100,12 +101,16 @@ def restore_defects(raw, *, restore, maintenance_key=None):
 
 def notify_defects(changes, sender, *, catalog=None):
     pending = []
+    removed_defects = []
     for button, before in changes:
         previous = {row['key'].casefold(): row for row in before}
         after = {row['key'].casefold(): row for row in button.maintenance_defects}
         replaced_ids = [old['repair_id'] for key, old in previous.items() if old.get('repair_id') and old != after.get(key)]
         if DefectRepair.objects.filter(pk__in=replaced_ids).exclude(status=DefectRepair.Status.DONE).exists():
             raise ValidationError('El arreglo de este botón cambió. Vuelve a abrir el plano.')
+        for key, old in previous.items():
+            if key not in after and not old.get('repair_id'):
+                removed_defects.append((button, old))
         for row in button.maintenance_defects:
             old = previous.get(row['key'].casefold(), {})
             updated = any(row[field] != old.get(field) for field in ('key', 'value', 'urgency'))
@@ -116,6 +121,21 @@ def notify_defects(changes, sender, *, catalog=None):
             selected = row['recipient'] if assigning or updated or row['recipient'] != old.get('recipient') else ''
             if primary or selected:
                 pending.append((button, row, primary, selected, assigning))
+    if removed_defects:
+        removed_recipients = set()
+        for button, old in removed_defects:
+            piece_name = old['key']
+            label = button_name(button)
+            match_q = Q(plan_name=button.plan.name, button_name=label, message__contains=f'· {piece_name} ·')
+            if button.maintenance_key:
+                match_q = Q(maintenance_key=button.maintenance_key, title=piece_name[:120]) | match_q
+            stale_qs = MaintenanceNotification.objects.filter(
+                kind=MaintenanceNotification.Kind.DEFECT, button_deleted=False,
+            ).filter(match_q)
+            removed_recipients.update(stale_qs.values_list('recipient_id', flat=True))
+            stale_qs.delete()
+        if removed_recipients:
+            touch_inboxes(removed_recipients)
     if not pending:
         return
     new_ids = [row['repair_id'] for _, row, _, _, assigning in pending if assigning]
@@ -158,6 +178,8 @@ def notify_defects(changes, sender, *, catalog=None):
             notices.append(MaintenanceNotification(
                 kind=MaintenanceNotification.Kind.REPAIR if repair else MaintenanceNotification.Kind.DEFECT,
                 repair=repair, recipient_id=recipients[key], day=day,
+                maintenance_key=button.maintenance_key,
+                title='' if repair else row['key'][:120],
                 sender_name=sender_name, plan_name=button.plan.name, button_name=name,
                 message=f"Urgencia {urgency}/10 · {row['key']} · {name}", description=row['value'],
             ))

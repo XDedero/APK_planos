@@ -63,16 +63,34 @@ test('a publication keeps its authorized sector across reservation and upload',a
  await assert.rejects(api.commit(user,{operation_id:id}),e=>e.status===403);
  assert.deepEqual(changes,[]);
 });
-test('delete restores Drive files if database registration fails',async()=>{
+test('delete permanently removes Drive files and fails if Drive refuses',async()=>{
  const item={id:'pdf',projectKey:'project_test',source:'pdf',workbook:'book',revision:'v1',owner_username:'owner'};
- const {api,changes}=fixture({project:async()=>item});
- await assert.rejects(api.remove(user,'pdf',{operation_id:id,base_revision:'v1'}),/simulated database failure/);
- assert.deepEqual(changes.map(([,opts])=>JSON.parse(opts.body).trashed),[true,true,false,false]);
+ const {api,changes}=fixture({
+  project:async()=>item,
+  drive:async(_u,path,opts)=>{changes.push([path,opts]);if(opts?.method==='DELETE')return new Response('{}',{status:503});return JSON.stringify?new Response(JSON.stringify({id:path.split('/')[2],appProperties:{associationKey:'project_test'}}),{status:200}):new Response('{}',{status:200});},
+ });
+ await assert.rejects(api.remove({...user,primary_administrator:true},'pdf',{operation_id:id,base_revision:'v1'}),e=>e.status===503);
+ assert.deepEqual(changes.filter(([,opts])=>opts?.method==='DELETE').map(([p])=>p),['/files/pdf']);
 });
-test('unassigned workers cannot delete another owner project',async()=>{
- const {api,changes}=fixture({project:async()=>({owner_username:'other'})});
+test('non-primary administrator and unassigned workers without can_delete_plans cannot delete',async()=>{
+ const {api,changes}=fixture({project:async()=>({id:'pdf',projectKey:'project_test',source:'pdf',workbook:'book',revision:'v1',owner_username:'owner'})});
  await assert.rejects(api.remove({...user,role:'worker'},'pdf',{operation_id:id}),e=>e.status===403);
+ await assert.rejects(api.remove({...user,role:'administrator',primary_administrator:false,can_delete_plans:false},'pdf',{operation_id:id}),e=>e.status===403);
  assert.equal(changes.length,0);
+});
+test('delegated user with can_delete_plans can permanently delete project',async()=>{
+ const executed=[];
+ const item={id:'pdf_del_ok',projectKey:'project_del_ok',name:'Plano D',source:'pdf_del_ok',workbook:'wb_del_ok',revision:'v1',owner_username:'owner'};
+ const tx={unsafe:async(sql,args=[])=>{executed.push({sql,args});return [];}};
+ const {api,changes}=fixture({
+  tenant:()=>'tenant_a',
+  project:async()=>item,
+  db:{json:v=>v,begin:async cb=>cb(tx)},
+  drive:async(_u,path,opts)=>{changes.push([path,opts]);if(opts?.method==='DELETE'&&path==='/files/wb_del_ok')return new Response('{}',{status:404});return new Response('{}',{status:200});},
+ });
+ const receipt=await api.remove({...user,role:'worker',primary_administrator:false,can_delete_plans:true},'pdf_del_ok',{operation_id:id,base_revision:'v1'});
+ assert.deepEqual(receipt,{deleted:true,projectKey:'project_del_ok',cloud_key:'project_del_ok',cloud_origin:'pdf_del_ok'});
+ assert.deepEqual(changes.filter(([,opts])=>opts?.method==='DELETE').map(([p])=>p),['/files/pdf_del_ok','/files/wb_del_ok']);
 });
 test('Drive metadata-only revisions do not invalidate identical project content',async()=>{
  const {api}=fixture();const source={id:'pdf',version:'1',md5Checksum:'a'.repeat(32)},book={id:'book',version:'1',md5Checksum:'b'.repeat(32)};
@@ -81,7 +99,7 @@ test('Drive metadata-only revisions do not invalidate identical project content'
  assert.notEqual(await api.pairRevision('project_test',source,{...book,md5Checksum:'c'.repeat(32)}),first);
 });
 
-test('delete records tombstone in mobileApp_deletedplanrecord and returns full identity',async()=>{
+test('delete permanently removes project and tombstones without inserting into mobileApp_deletedplanrecord',async()=>{
  const executed=[];
  const item={id:'pdf_del_1',projectKey:'project_del_1',name:'Plano A',source:'pdf_del_1',workbook:'wb_del_1',revision:'v1',owner_username:'owner'};
  const tx={unsafe:async(sql,args=[])=>{
@@ -90,16 +108,20 @@ test('delete records tombstone in mobileApp_deletedplanrecord and returns full i
   if(sql.includes("table_name='mobileApp_deletedplanrecord'"))return [{ok:1}];
   return [];
  }};
- const {api}=fixture({
+ const {api,changes}=fixture({
   tenant:()=>'tenant_a',
   project:async()=>item,
   db:{json:v=>v,begin:async cb=>cb(tx)},
  });
- const receipt=await api.remove(user,'pdf_del_1',{operation_id:id,base_revision:'v1'});
+ const receipt=await api.remove({...user,primary_administrator:true},'pdf_del_1',{operation_id:id,base_revision:'v1'});
  assert.deepEqual(receipt,{deleted:true,projectKey:'project_del_1',cloud_key:'project_del_1',cloud_origin:'pdf_del_1'});
+ assert.deepEqual(changes.filter(([,opts])=>opts?.method==='DELETE').map(([p])=>p),['/files/pdf_del_1','/files/wb_del_1']);
  const tombInsert=executed.find(e=>e.sql.includes('INSERT INTO "tenant_a"."mobileApp_deletedplanrecord"'));
- assert.ok(tombInsert);
- assert.deepEqual(tombInsert.args,['project_del_1','pdf_del_1','wb_del_1','Plano A']);
+ assert.equal(tombInsert,undefined);
+ const tombDelete=executed.find(e=>e.sql.includes('DELETE FROM "tenant_a"."mobileApp_deletedplanrecord"'));
+ assert.ok(tombDelete);
+ const mobileDelete=executed.find(e=>e.sql.includes('DELETE FROM app_mobile.projects'));
+ assert.ok(mobileDelete);
  const stubDelete=executed.find(e=>e.sql.includes('DELETE FROM "tenant_a"."mobileApp_pdfplan"'));
  assert.ok(stubDelete);
  assert.ok(stubDelete.sql.includes("COALESCE(source,'')=''"));

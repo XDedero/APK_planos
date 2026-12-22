@@ -116,7 +116,8 @@ test('cloud-only saved plans modal removes device filter/buttons and keeps admin
 
   assert.ok(wf.includes('Sin conexión con la nube. Conéctate para ver los planos guardados en la nube.'));
   assert.ok(wf.includes('Sin conexión con la nube. Conéctate para abrir el plano.'));
-  assert.ok(wf.includes('const canDeleteEntry = Boolean(appState.user?.permissions?.can_administer)'));
+  assert.ok(wf.includes('const canDeleteEntry = local'));
+  assert.ok(wf.includes('cloud?.can_delete ?? appState.user?.permissions?.can_delete_pdf_plan'));
   assert.ok(wf.includes('cloudLoaded = true;'));
   assert.ok(wf.includes('window.confirmPlanDeletion'));
   assert.ok(wf.includes('purgeByTombstones'));

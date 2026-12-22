@@ -53,6 +53,12 @@
       </div>
     </div>
     {% include 'mobileApp/maintenance_notice_text.html' %}
+    {% if item.kind == 'defect' and item.can_confirm_defect %}
+      <form method="post" action="{% url 'confirm_defect_notification' item.pk %}" class="mt-2">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-primary btn-sm">Confirmar desperfecto</button>
+      </form>
+    {% endif %}
     {% if not item.button_deleted and not item.repair_id and item.kind != 'defect' and item.kind != 'general' and item.kind != 'confirmed' and item.kind != 'reply' and item.kind != 'update' and item.kind != 'low_stock' %}
       {% if item.responsible_id == request.user.pk %}
         {% if item.awaiting_review %}

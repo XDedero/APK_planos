@@ -63,6 +63,9 @@ def prepare_item(item, user_pk=None):
         repair['assigned_by_id'] = user_pk if repair.get('assigned_by_me') else None
         repair.setdefault('active_parts', [])
         item['can_review_repair'] = bool(repair.get('can_review_me') or repair.get('assigned_by_me'))
+    if item.get('kind') == 'defect' and not item.get('button_deleted'):
+        item['can_dismiss'] = False
+    item['can_confirm_defect'] = bool(item.get('can_confirm_defect'))
     try:
         item['get_kind_display'] = MaintenanceNotification.Kind(item['kind']).label
     except ValueError:
@@ -172,12 +175,16 @@ def _filter_snapshot_locked(data, *, directory=None, epoch_before=None, extra_ex
     if extra_excluded:
         excluded |= {str(item) for item in extra_excluded}
     filtered = copy.deepcopy(data)
-    if excluded:
-        filtered['items'] = [item for item in filtered.get('items', []) if str(item.get('pk')) not in excluded]
-        filtered['events'] = [
-            ev for ev in filtered.get('events', [])
-            if ev.get('kind') == 'review' or str(ev.get('id', '')).split(':', 1)[0] not in excluded
-        ]
+    filtered['items'] = [
+        item for item in filtered.get('items', [])
+        if item.get('kind') != 'update' and (not excluded or str(item.get('pk')) not in excluded)
+    ]
+    filtered['events'] = [
+        ev for ev in filtered.get('events', [])
+        if ev.get('kind') != 'update' and (
+            ev.get('kind') == 'review' or not excluded or str(ev.get('id', '')).split(':', 1)[0] not in excluded
+        )
+    ]
     return filtered
 
 
@@ -444,7 +451,10 @@ def dismiss(request, identifier):
     target_id = str(identifier)
     cached = read_local_inbox()
     for item in cached.get('items', []):
-        if str(item.get('pk')) == target_id and item.get('can_dismiss') is False:
+        if str(item.get('pk')) == target_id and (
+            item.get('can_dismiss') is False
+            or (item.get('kind') == 'defect' and not item.get('button_deleted'))
+        ):
             return JsonResponse({'error': 'Esta notificación no se puede quitar.'}, status=404)
     remove_local_notice(identifier)
     entity = 'dismiss:' + target_id
@@ -458,6 +468,30 @@ def dismiss(request, identifier):
         from .publication import schedule
         transaction.on_commit(schedule)
     return JsonResponse({'dismissed': True, 'id': int(identifier), 'url': reverse('notifications')})
+
+
+@require_POST
+def confirm_defect(request, notification_id):
+    if not request.user.is_authenticated:
+        return JsonResponse({'error': 'Inicia sesión.'}, status=401)
+    if not is_administrator(request.user):
+        return JsonResponse({'error': 'Solo los administradores pueden confirmar desperfectos.'}, status=403)
+    try:
+        cloud.request(f'/inbox/confirm-defect/{notification_id}', {})
+    except cloud.CloudError as exc:
+        return JsonResponse({'error': str(exc)}, status=exc.status)
+    cached = read_local_inbox()
+    target = next((item for item in cached.get('items', []) if str(item.get('pk')) == str(notification_id)), None)
+    if target and target.get('maintenance_key') and target.get('title'):
+        for item in list(cached.get('items', [])):
+            if (item.get('kind') == 'defect' and not item.get('button_deleted')
+                    and item.get('maintenance_key') == target.get('maintenance_key')
+                    and item.get('title') == target.get('title')):
+                remove_local_notice(item.get('pk'))
+    else:
+        remove_local_notice(notification_id)
+    messages.success(request, 'Desperfecto confirmado.')
+    return JsonResponse({'url': reverse('notifications')})
 
 
 @require_POST

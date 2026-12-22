@@ -81,6 +81,8 @@ def session_data(request):
         identity=engine.principal['user']
         data['user']['id']=str(identity['company_id'])+':'+str(identity['principal_id'])
         data['user']['company_id']=identity['company_id']
+        can_del = bool(data['user'].get('can_delete_plans') or identity.get('can_delete_plans') or identity.get('primary_administrator'))
+        data['user']['can_delete_plans']=can_del
     return data
 
 @require_GET
@@ -408,13 +410,14 @@ def copies(request):
 
 @require_POST
 def clear_copy(request,kind,plan_id):
-    from mobileApp.project_views import get_plan
+    from mobileApp.project_views import clear_plan_files, get_plan
+    from mobileApp.project_service import plan_model
     with transaction.atomic():
-        plan=get_plan(kind,plan_id)
+        initial = get_plan(kind, plan_id)
+        plan = plan_model(kind).objects.select_for_update().get(pk=initial.pk)
         if _has_unsynced_project_changes(plan.draft_of or plan):
             return JsonResponse({'error':'Esta copia tiene cambios pendientes. Sincronízala antes de retirarla.'},status=409)
-        plan._keep_cloud=True
-        plan.delete()
+        clear_plan_files(kind, plan)
     return JsonResponse({'deleted':True,'local_only':True})
 
 @require_POST
@@ -475,8 +478,28 @@ def _purge_tombstoned_local_plans(deleted):
     return purged_ids
 
 
+def _sync_local_delete_permission(request, value):
+    from . import engine
+    from mobileApp.models import UserProfile
+    if type(value) is not bool or not request.user.is_authenticated:
+        return
+    profile = getattr(request.user, 'app_profile', None)
+    if profile is not None and profile.can_delete_plans != value:
+        UserProfile.objects.filter(pk=profile.pk).update(can_delete_plans=value)
+        profile.can_delete_plans = value
+    if engine.principal and isinstance(engine.principal.get('user'), dict):
+        if engine.principal['user'].get('can_delete_plans') != value:
+            updated = {**engine.principal, 'user': {**engine.principal['user'], 'can_delete_plans': value}}
+            engine.principal = updated
+            try:
+                engine.secret_store(updated)
+            except Exception:
+                pass
+
+
 def cloud_projects(request):
     from .cloud import request as remote
+    from mobileApp.authorization import user_can_delete_plans
     from mobileApp.cloud_projects import project_title
 
     force = request.GET.get('refresh') == '1'
@@ -487,6 +510,7 @@ def cloud_projects(request):
     projects = None
     deleted = []
     catalog_revision = ''
+    remote_can_delete = None
     purged_local_ids = []
     if not force and cache_path and cache_path.is_file():
         try:
@@ -497,6 +521,8 @@ def cloud_projects(request):
                 projects = cached['projects']
                 deleted = cached.get('deleted') or []
                 catalog_revision = cached.get('catalog_revision') or ''
+                if type(cached.get('can_delete_plans')) is bool:
+                    remote_can_delete = cached['can_delete_plans']
         except (OSError, ValueError, TypeError):
             projects = None
     try:
@@ -505,26 +531,37 @@ def cloud_projects(request):
             projects = _deduplicate_cloud_projects(result.get('projects') or [])
             deleted = result.get('deleted') if isinstance(result.get('deleted'), list) else []
             catalog_revision = str(result.get('catalog_revision') or '')
+            if type(result.get('can_delete_plans')) is bool:
+                remote_can_delete = result['can_delete_plans']
+                _sync_local_delete_permission(request, remote_can_delete)
             if deleted:
                 purged_local_ids = _purge_tombstoned_local_plans(deleted)
             if cache_path:
                 try:
-                    cache_path.write_text(json.dumps({
+                    cache_payload = {
                         'at': time.time(),
                         'principal': principal_key,
                         'projects': projects,
                         'deleted': deleted,
                         'catalog_revision': catalog_revision,
-                    }), encoding='utf-8')
+                    }
+                    if remote_can_delete is not None:
+                        cache_payload['can_delete_plans'] = remote_can_delete
+                    cache_path.write_text(json.dumps(cache_payload), encoding='utf-8')
                 except OSError:
                     pass
+        elif remote_can_delete is not None:
+            _sync_local_delete_permission(request, remote_can_delete)
+        can_delete = remote_can_delete if remote_can_delete is not None else user_can_delete_plans(request.user)
         return JsonResponse({
             'plans': [{
                 **item, 'title': project_title(item['name']), 'cloud_key': item.get('projectKey'),
                 'open_url': reverse('open_cloud_project', args=[item['id']]),
                 'delete_url': reverse('delete_cloud_project', args=[item['id']]),
+                'can_delete': bool(item['can_delete']) if type(item.get('can_delete')) is bool else bool(can_delete),
             } for item in projects],
             'deleted': deleted,
+            'can_delete_plans': bool(can_delete),
             'catalog_revision': catalog_revision,
             'purged_local_ids': purged_local_ids,
         })
@@ -828,7 +865,9 @@ def open_project(request,pdf_id):
 
 @require_POST
 def delete_project(request,pdf_id):
-    from .cloud import request as remote
+    from mobileApp.authorization import user_can_delete_plans
+    if not user_can_delete_plans(request.user):
+        return JsonResponse({'error':'Solo el administrador principal o los usuarios autorizados pueden eliminar planos.'},status=403)
     try:
         return JsonResponse(remove_cloud_project(pdf_id))
     except CloudError as exc:
@@ -838,7 +877,7 @@ def remove_cloud_project(cloud_id):
     from .cloud import request as remote
     from .models import RemoteReference,PendingOperation
     from mobileApp.models import PdfPlan
-    from mobileApp.project_views import clear_plan_files
+    from mobileApp.project_views import permanently_delete_plan_records
     from django.db.models import Q
     local=list(PdfPlan.objects.filter(cloud_origin=cloud_id,draft_of__isnull=True))
     reference=RemoteReference.objects.filter(project_key__in=[p.cloud_key for p in local]).first()
@@ -855,9 +894,9 @@ def remove_cloud_project(cloud_id):
     receipt=remote('/projects/'+cloud_id,{'operation_id':operation_id,'base_revision':item['revision']},method='DELETE')
     if not receipt.get('deleted'):
         raise CloudError('El servidor no confirmó la eliminación. La copia local se conserva.')
-    removed=[]
-    for plan in PdfPlan.objects.filter(Q(cloud_origin=cloud_id)|Q(cloud_key=receipt['projectKey']),draft_of__isnull=True):
-        removed.append(plan.pk);clear_plan_files('pdf',plan)
+    with transaction.atomic():
+        copies = list(PdfPlan.objects.filter(Q(cloud_origin=cloud_id)|Q(cloud_key=receipt['projectKey']),draft_of__isnull=True))
+        removed = permanently_delete_plan_records(copies, keep_cloud=True)
     from . import engine, pdf_cache
     company_id = ((engine.principal or {}).get('user') or {}).get('company_id')
     if company_id:
@@ -869,12 +908,12 @@ def remove_cloud_project(cloud_id):
 @require_POST
 @api_permissions()
 def delete_local_plan(request,plan_id,kind='pdf'):
-    from mobileApp.project_views import get_plan,clear_plan_files
+    from mobileApp.project_views import get_plan
     from mobileApp.authorization import can_delete_plan
     from .models import RemoteReference,PendingOperation
     plan=get_plan(kind,plan_id)
     if not can_delete_plan(request.user,plan):
-        return JsonResponse({'error':'Solo el creador o un administrador puede eliminar este plano.'},status=403)
+        return JsonResponse({'error':'Solo el administrador principal o los usuarios autorizados pueden eliminar planos.'},status=403)
     if plan.draft_of_id:
         plan=plan.draft_of
     reference=RemoteReference.objects.filter(pk=plan.cloud_key).first()

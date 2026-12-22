@@ -40,8 +40,22 @@ def plan_owner_username(plan):
     return ''
 
 
+def user_can_delete_plans(user):
+    from .accounts import is_primary_administrator
+    if not user.is_authenticated or not user.is_active:
+        return False
+    if is_primary_administrator(user):
+        return True
+    profile = application_profile(user)
+    return bool(profile and profile.can_delete_plans)
+
+
 def can_delete_plan(user, plan):
-    return can_edit_plan_fully(user, plan) and (is_administrator(user) or owns_plan(user, plan))
+    if not user_can_delete_plans(user):
+        return False
+    if getattr(plan, 'draft_of_id', None):
+        return plan.draft_user_id == user.pk or can_delete_plan(user, plan.draft_of)
+    return can_access_plan(user, plan)
 
 
 def can_toggle_auto_save(user, plan):
@@ -240,7 +254,7 @@ def capabilities(user, plan=None):
         'can_assign', 'can_change_excel', 'can_save_plan', 'can_save_pdf_plan',
         'can_change_plan', 'can_delete_plan', 'can_change_pdf_plan', 'can_delete_pdf_plan',
         'can_delete_cad_marker', 'can_delete_pdf_marker')}
-    delete = active and (edit if plan is None else can_delete_plan(user, plan))
+    delete = user_can_delete_plans(user) if plan is None else can_delete_plan(user, plan)
     result.update(can_assign=add, can_save_plan=add, can_save_pdf_plan=add, can_edit_sectors=edit,
                   can_create_sectors=bool(create_sectors),
                   can_delete_plan=delete, can_delete_pdf_plan=delete,
@@ -297,11 +311,13 @@ def api_permissions(*permissions, allow_add=False):
             local_action = view.__name__ in ('clear_local_project', 'refresh_project')
             profile = application_profile(request.user)
             if mutation and profile is not None and profile.role == 'viewer' and view.__name__ not in (
-                    'import_pdf', 'upload_project', 'open_cloud_project', 'refresh_project', 'clear_local_project'):
+                    'import_pdf', 'upload_project', 'open_cloud_project', 'refresh_project', 'clear_local_project') and not (
+                    view.__name__ in ('delete_plan', 'delete_pdf_plan', 'delete_cloud_project') and user_can_delete_plans(request.user)):
                 return JsonResponse({'error': 'El espectador solo puede consultar e importar planos.'}, status=403)
-            if mutation and plan is not None and view.__name__ in ('delete_plan', 'delete_pdf_plan') and not can_delete_plan(request.user, plan):
-                return JsonResponse({'error': 'Solo puede eliminar sus propios planos. Un administrador puede eliminar cualquier plano.'}, status=403)
-            if mutation and plan is not None and not local_action:
+            if mutation and plan is not None and view.__name__ in ('delete_plan', 'delete_pdf_plan'):
+                if not can_delete_plan(request.user, plan):
+                    return JsonResponse({'error': 'Solo el administrador principal o los usuarios autorizados pueden eliminar planos.'}, status=403)
+            elif mutation and plan is not None and not local_action:
                 allowed = can_edit_plan if allow_add else can_edit_plan_fully
                 if not allowed(request.user, plan):
                     return JsonResponse({'error': 'Tu permiso sobre este plano no incluye esta acción.'}, status=403)

@@ -238,9 +238,10 @@ function createHarness() {
             plan_name: args[3], button_name: args[4], message: args[5], description: '', sender_name: '', button_deleted: false,
           });
         } else if (s.includes("VALUES ('general'")) {
+          const title = s.includes("'Arreglo confirmado'") ? 'Arreglo confirmado' : 'Solicitud de arreglo eliminada';
           state.notifications.push({
             id: ++state.nextId, kind: 'general', repair_id: null, recipient_id: args[0], day: args[1],
-            plan_name: '', button_name: '', sender_name: args[2], message: args[3], title: 'Solicitud de arreglo eliminada', description: '', button_deleted: false,
+            plan_name: '', button_name: '', sender_name: args[2], message: args[3], title, description: '', button_deleted: false,
           });
         } else if (s.includes("VALUES ('confirmed'")) {
           state.notifications.push({
@@ -271,6 +272,20 @@ function createHarness() {
       if (s.startsWith('DELETE FROM')) {
         if (s.includes("kind='inspect'")) {
           state.notifications = state.notifications.filter(n => !(n.repair_id === args[0] && n.kind === 'inspect'));
+        } else if (s.includes("kind='repair'")) {
+          state.notifications = state.notifications.filter(n => !(n.repair_id === args[0] && n.kind === 'repair'));
+        } else if (s.includes("kind='defect'")) {
+          const removed = state.notifications.filter(n => {
+            if (n.kind !== 'defect' || n.button_deleted) return false;
+            if (s.includes('id=$1')) return n.id === args[0] || (n.maintenance_key === args[1] && n.title === args[2]);
+            return (args.length >= 5 && n.maintenance_key === args[0] && n.title === args[1]);
+          });
+          state.notifications = state.notifications.filter(n => !removed.includes(n));
+          return removed.map(n => ({recipient_id: n.recipient_id}));
+        } else if (s.includes("WHERE n.kind='update'")) {
+          const removed = state.notifications.filter(n => n.kind === 'update' && (!args.length || n.recipient_id === args[0]));
+          state.notifications = state.notifications.filter(n => !removed.includes(n));
+          return removed.map(n => ({recipient_id: n.recipient_id}));
         } else if (s.includes('WHERE repair_id=$1::uuid')) {
           state.notifications = state.notifications.filter(n => n.repair_id !== args[0]);
         } else if (s.includes('WHERE n.id=$1 AND n.recipient_id=$2')) {
@@ -280,7 +295,7 @@ function createHarness() {
               const r = state.repairs.find(rep => rep.id === n.repair_id);
               return r && r.status === 'done';
             }
-            return n.button_deleted || !['alert', 'reminder', 'retry', 'review'].includes(n.kind);
+            return n.button_deleted || !['alert', 'reminder', 'retry', 'review', 'defect'].includes(n.kind);
           });
           if (idx < 0) return [];
           const [removed] = state.notifications.splice(idx, 1);
@@ -295,9 +310,12 @@ function createHarness() {
           .filter(n => n.repair_id === args[0] && n.kind === 'inspect')
           .map(n => ({recipient_id: n.recipient_id}));
       }
+      if (s.startsWith('SELECT * FROM') && s.includes("kind='defect'")) {
+        return state.notifications.filter(n => n.id === args[0] && n.kind === 'defect' && !n.button_deleted);
+      }
       if (s.startsWith('SELECT n.*, n.id AS pk')) {
         return state.notifications
-          .filter(n => n.recipient_id === args[0])
+          .filter(n => n.recipient_id === args[0] && n.kind !== 'update')
           .map(n => ({...n, pk: n.id, due_date: n.due_date || null, last_maintenance: n.last_maintenance || null, push_state: 'pending'}));
       }
     }
@@ -491,7 +509,9 @@ test('defect alerts, repair lifecycle, independent validation, and history delet
   assert.equal(state.evidences.length, 0);
 
   snap2 = await inbox.snapshot(adminTwo, 2);
-  const doneNotice = snap2.items.find(i => i.kind === 'repair');
+  assert.equal(snap2.items.find(i => i.kind === 'repair'), undefined);
+  const doneNotice = snap2.items.find(i => i.kind === 'general' && i.title === 'Arreglo confirmado');
+  assert.ok(doneNotice);
   assert.equal(doneNotice.can_dismiss, true);
   await inbox.dismiss(adminTwo, 2, doneNotice.pk);
 
@@ -502,6 +522,22 @@ test('defect alerts, repair lifecycle, independent validation, and history delet
   await repairs.deleteHistory(ownerUser, 1, REPAIR_ID, {confirm: 'yes'});
   assert.equal(state.repairs.length, 0);
   assert.ok(state.resolved.has(REPAIR_ID));
+
+  // Verify active defect cannot be dismissed, update notices are pruned/excluded, and confirmDefect removes siblings
+  state.notifications.push(
+    {id: 901, kind: 'update', recipient_id: 1, day: '2026-12-09', message: 'old update', button_deleted: false},
+    {id: 902, kind: 'defect', recipient_id: 1, day: '2026-12-09', maintenance_key: MAINT_KEY, title: 'Eje', message: 'Urgencia 9/10 · Eje · B1', description: 'Desgaste', button_deleted: false},
+    {id: 903, kind: 'defect', recipient_id: 2, day: '2026-12-09', maintenance_key: MAINT_KEY, title: 'Eje', message: 'Urgencia 9/10 · Eje · B1', description: 'Desgaste', button_deleted: false},
+  );
+  const snapDefect = await inbox.snapshot(ownerUser, 1);
+  assert.equal(snapDefect.items.find(i => i.kind === 'update'), undefined);
+  const dItem = snapDefect.items.find(i => i.pk === 902);
+  assert.ok(dItem);
+  assert.equal(dItem.can_dismiss, false);
+  assert.equal(dItem.can_confirm_defect, true);
+  await assert.rejects(inbox.dismiss(ownerUser, 1, 902), e => e.status === 404);
+  await inbox.confirmDefect(ownerUser, 1, 902);
+  assert.equal(state.notifications.some(n => n.id === 902 || n.id === 903), false);
 });
 
 test('declining assigned repair unlocks defect and notifies assigner', async () => {

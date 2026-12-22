@@ -25,13 +25,26 @@
     }
     if (!deletedKeys.size && !deletedOrigins.size) return 0;
     const rows = await window.relOffline.downloadedPlans().catch(() => []);
+    const matchedRows = (rows || []).filter(row => (row.cloud_key && deletedKeys.has(row.cloud_key))
+      || (row.cloud_origin && deletedOrigins.has(row.cloud_origin)));
+    if (!matchedRows.length) return 0;
+    const pendingState = await window.relOffline.state().catch(() => null);
+    const pendingRows = Array.isArray(pendingState?.rows) ? pendingState.rows : [];
     let removed = 0;
-    for (const row of rows || []) {
-      const matched = (row.cloud_key && deletedKeys.has(row.cloud_key))
-        || (row.cloud_origin && deletedOrigins.has(row.cloud_origin));
-      if (!matched) continue;
-      await window.relOffline.clearDownloadedPlan(row).catch(() => {});
-      removed += 1;
+    for (const row of matchedRows) {
+      if (row.has_pending_changes === true
+        || ['pending', 'uploaded', 'partial', 'error'].includes(row.cloud_status)
+        || pendingRows.some(op => op && op.state !== 'done' && (
+          (row.cloud_key && op.entity === row.cloud_key)
+          || (row.plan_id != null && op.plan_id === row.plan_id)
+          || (row.detail_url && (op.detail_url === row.detail_url || op.detail === row.detail_url))
+        ))) {
+        continue;
+      }
+      try {
+        await window.relOffline.clearDownloadedPlan(row);
+        removed += 1;
+      } catch (_) {}
     }
     if (removed) window.dispatchEvent(new Event('pwa-downloads-changed'));
     return removed;

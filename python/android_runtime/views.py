@@ -404,6 +404,7 @@ def copies(request):
             for plan in qs:
                 row=local_copy_data(kind,plan,user)
                 row.update(kind=kind,plan_id=plan.pk,id=plan.pk,downloaded_at=plan.imported_at.isoformat(),size=plan.size)
+                row['has_pending_changes'] = bool(_has_unsynced_project_changes(plan, include_saved_status=True))
                 row['clear_url']=f'/api/native/copies/{kind}/{plan.pk}/clear/'
                 rows.append(row)
     return JsonResponse({'plans':rows})
@@ -415,7 +416,7 @@ def clear_copy(request,kind,plan_id):
     with transaction.atomic():
         initial = get_plan(kind, plan_id)
         plan = plan_model(kind).objects.select_for_update().get(pk=initial.pk)
-        if _has_unsynced_project_changes(plan.draft_of or plan):
+        if _has_unsynced_project_changes(plan.draft_of or plan, include_saved_status=True):
             return JsonResponse({'error':'Esta copia tiene cambios pendientes. Sincronízala antes de retirarla.'},status=409)
         clear_plan_files(kind, plan)
     return JsonResponse({'deleted':True,'local_only':True})
@@ -456,24 +457,33 @@ def _purge_tombstoned_local_plans(deleted):
     company_id = ((engine.principal or {}).get('user') or {}).get('company_id')
     purged_ids = []
     evict_origins = set(deleted_origins)
-    for plan in list(PdfPlan.objects.filter(query, draft_of__isnull=True)):
-        has_active_upload = PendingOperation.objects.filter(
-            entity=plan.cloud_key,
-            state__in=['pending', 'uploading'],
-        ).exists() if plan.cloud_key else False
-        if has_active_upload:
-            continue
-        if plan.cloud_origin:
-            evict_origins.add(plan.cloud_origin)
-        purged_ids.append(plan.pk)
-        clear_plan_files('pdf', plan)
+    protected_keys = set()
+    protected_origins = set()
+    plan_ids = list(PdfPlan.objects.filter(query, draft_of__isnull=True).values_list('pk', flat=True))
+    for plan_id in plan_ids:
+        with transaction.atomic():
+            locked = PdfPlan.objects.select_for_update().filter(pk=plan_id, draft_of__isnull=True).first()
+            if locked is None:
+                continue
+            if _has_unsynced_project_changes(locked, include_saved_status=True):
+                if locked.cloud_key:
+                    protected_keys.add(locked.cloud_key)
+                if locked.cloud_origin:
+                    protected_origins.add(locked.cloud_origin)
+                continue
+            if locked.cloud_origin:
+                evict_origins.add(locked.cloud_origin)
+            purged_ids.append(locked.pk)
+            clear_plan_files('pdf', locked)
 
     if deleted_keys:
         for key in deleted_keys:
-            if not PendingOperation.objects.filter(entity=key, state__in=['pending', 'uploading']).exists():
+            if key in protected_keys:
+                continue
+            if not PendingOperation.objects.filter(entity=key).exclude(state='done').exists():
                 RemoteReference.objects.filter(pk=key).delete()
     if company_id:
-        for origin in evict_origins:
+        for origin in evict_origins - protected_origins:
             pdf_cache.evict_cached_pdf(company_id, origin)
     return purged_ids
 
@@ -667,16 +677,23 @@ def sync_project_repair_state(item, plan=None):
                     marker.save(update_fields=changed_fields)
 
 
-def _has_unsynced_project_changes(plan):
+def _has_unsynced_project_changes(plan, *, include_saved_status=False):
     from mobileApp.live_plans import target
-    from mobileApp.models import LivePlanState
+    from mobileApp.models import LivePlanState, PdfPlan, SavedProject
     from .models import PendingOperation
 
-    return (
+    unsynced = (
         plan.drafts.filter(draft_dirty=True).exists()
         or LivePlanState.objects.filter(**target(plan), revision__gt=F('archived_revision')).exists()
-        or PendingOperation.objects.filter(entity=plan.cloud_key).exclude(state='done').exists()
+        or (bool(plan.cloud_key) and PendingOperation.objects.filter(entity=plan.cloud_key).exclude(state='done').exists())
     )
+    if unsynced or not include_saved_status:
+        return unsynced
+    saved_filter = {
+        'pdf_plan' if isinstance(plan, PdfPlan) else 'cad_plan': plan,
+        'cloud_status__in': ('pending', 'uploaded', 'partial', 'error'),
+    }
+    return SavedProject.objects.filter(**saved_filter).exists()
 
 
 def _same_remote_state(reference, item, *, allow_legacy=False):

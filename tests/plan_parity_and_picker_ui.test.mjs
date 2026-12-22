@@ -97,8 +97,20 @@ test('confirmPlanDeletion renders PWA metadata, duplicate warning, and red confi
 test('offline.js exposes strict samePlanIdentity, purgeByTombstones, and notifyCatalogChanged', async () => {
   const cleared = [];
   const events = [];
+  let rejectClear = false;
   const windowObj = {
     fetch: async (url) => {
+      if (url === '/api/native/state/') {
+        return {
+          ok: true,
+          json: async () => ({
+            rows: [
+              { entity: 'key_conflict', plan_id: 5, state: 'conflict' },
+              { entity: 'key_error_op', plan_id: 6, state: 'error' },
+            ],
+          }),
+        };
+      }
       if (url === '/api/native/copies/') {
         return {
           ok: true,
@@ -106,10 +118,15 @@ test('offline.js exposes strict samePlanIdentity, purgeByTombstones, and notifyC
             plans: [
               { plan_id: 1, kind: 'pdf', cloud_key: 'key_a', cloud_origin: 'orig_a', clear_url: '/clear/1' },
               { plan_id: 2, kind: 'pdf', cloud_key: 'key_b', cloud_origin: 'orig_b', clear_url: '/clear/2' },
+              { plan_id: 3, kind: 'pdf', cloud_key: 'key_dirty', cloud_origin: 'orig_dirty', has_pending_changes: true, clear_url: '/clear/3' },
+              { plan_id: 4, kind: 'pdf', cloud_key: 'key_err_status', cloud_origin: 'orig_err_status', cloud_status: 'error', clear_url: '/clear/4' },
+              { plan_id: 5, kind: 'pdf', cloud_key: 'key_conflict', cloud_origin: 'orig_conflict', clear_url: '/clear/5' },
+              { plan_id: 6, kind: 'pdf', cloud_key: 'key_error_op', cloud_origin: 'orig_error_op', clear_url: '/clear/6' },
             ],
           }),
         };
       }
+      if (rejectClear) return { ok: false, json: async () => ({ error: 'Pendiente' }) };
       cleared.push(url);
       return { ok: true, json: async () => ({}) };
     },
@@ -145,13 +162,45 @@ test('offline.js exposes strict samePlanIdentity, purgeByTombstones, and notifyC
   assert.equal(samePlanIdentity({ kind: 'pdf', plan_id: 1, cloud_origin: 'orig_a' }, { kind: 'pdf', plan_id: 2, cloud_origin: 'orig_b' }), false);
   assert.equal(samePlanIdentity({ kind: 'pdf', plan_id: 5 }, { kind: 'pdf', plan_id: 5 }), true);
 
-  const removed = await purgeByTombstones([{ cloud_key: 'key_a', cloud_origin: 'orig_a' }]);
+  const removed = await purgeByTombstones([
+    { cloud_key: 'key_a', cloud_origin: 'orig_a' },
+    { cloud_key: 'key_dirty', cloud_origin: 'orig_dirty' },
+    { cloud_key: 'key_err_status', cloud_origin: 'orig_err_status' },
+    { cloud_key: 'key_conflict', cloud_origin: 'orig_conflict' },
+    { cloud_key: 'key_error_op', cloud_origin: 'orig_error_op' },
+  ]);
   assert.equal(removed, 1);
   assert.deepEqual(cleared, ['/clear/1']);
   assert.ok(events.some(e => e.type === 'pwa-downloads-changed'));
 
+  // Rejected clear (e.g. HTTP 409) must not increment removed count.
+  rejectClear = true;
+  const rejectedRemoved = await purgeByTombstones([{ cloud_key: 'key_b', cloud_origin: 'orig_b' }]);
+  assert.equal(rejectedRemoved, 0);
+
   notifyCatalogChanged({ action: 'deleted', cloud_key: 'key_b' });
   assert.ok(events.some(e => e.type === 'pwa-catalog-changed' && e.detail.cloud_key === 'key_b'));
+});
+
+test('project-workflow.js protects open plans in listSaved missing and showCloudProjects tombstones', () => {
+  const wf = read(path.join(STATIC, 'project-workflow.js'));
+  const missingStart = wf.indexOf('const missing = Object.entries(data.availability');
+  const missingSlice = wf.slice(missingStart, wf.indexOf('if (!statusOnly)', missingStart));
+  assert.match(missingSlice, /\['pending', 'error'\]\.includes\(currentPlan\.cloud_status\)/);
+  assert.match(missingSlice, /currentPlan\._projectDirty/);
+  assert.match(missingSlice, /currentPlan\._fromOfflineCache/);
+  assert.match(missingSlice, /window\.relOffline\?\.liveSending/);
+  assert.match(missingSlice, /row\.state !== 'done'/);
+  assert.match(missingSlice, /row\.entity === currentPlan\.cloud_key/);
+
+  const tombStart = wf.indexOf('const tombstones = Array.isArray(deleted)');
+  const tombSlice = wf.slice(tombStart, wf.indexOf('const revChanged =', tombStart));
+  assert.match(tombSlice, /\['pending', 'error'\]\.includes\(openPlanRef\.cloud_status\)/);
+  assert.match(tombSlice, /openPlanRef\._projectDirty/);
+  assert.match(tombSlice, /openPlanRef\._fromOfflineCache/);
+  assert.match(tombSlice, /window\.relOffline\?\.liveSending/);
+  assert.match(tombSlice, /row\.entity === openPlanRef\.cloud_key/);
+  assert.match(tombSlice, /if \(!openPlanProtected\)/);
 });
 
 test('CSS, pdf-viewer, pdf-workflow, project-workflow, transport, and MainActivity implement all parity invariants', () => {

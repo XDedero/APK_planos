@@ -116,7 +116,8 @@ with tempfile.TemporaryDirectory(prefix='apk-parity-smoke-', ignore_cleanup_erro
                 pass
         print('[OK] open_plan_source uses shared cache, Drive fallback, and maps 404/503 properly')
 
-        # 3. _purge_tombstoned_local_plans deletes only tombstoned plan, protects active uploads, and evicts cache.
+        # 3. _purge_tombstoned_local_plans deletes only clean tombstoned plans, protects uploading/conflict/error/dirty/live/saved-error, and preserves their cache.
+        from mobileApp.models import LivePlanState
         pdf_cache.put_cached_pdf(comp_a, drive_id, sample_pdf, md5=sample_md5, size=len(sample_pdf))
         keep_plan = PdfPlan.objects.create(
             name='Plano Vivo.pdf',
@@ -138,24 +139,110 @@ with tempfile.TemporaryDirectory(prefix='apk-parity-smoke-', ignore_cleanup_erro
             cloud_key='project_busy_003',
             cloud_origin='drive_busy_003',
         )
+        conflict_plan = PdfPlan.objects.create(
+            name='Plano Conflicto.pdf',
+            source='',
+            size=len(sample_pdf),
+            imported_by=user_a,
+            owner_username='owner_a',
+            pages=[{'width': 600, 'height': 800}],
+            cloud_key='project_conflict_004',
+            cloud_origin='drive_conflict_004',
+        )
+        error_op_plan = PdfPlan.objects.create(
+            name='Plano ErrorOp.pdf',
+            source='',
+            size=len(sample_pdf),
+            imported_by=user_a,
+            owner_username='owner_a',
+            pages=[{'width': 600, 'height': 800}],
+            cloud_key='project_error_005',
+            cloud_origin='drive_error_005',
+        )
+        dirty_parent = PdfPlan.objects.create(
+            name='Plano Borrador.pdf',
+            source='',
+            size=10,
+            imported_by=user_a,
+            owner_username='owner_a',
+            pages=[{'width': 600, 'height': 800}],
+            cloud_key='project_dirty_006',
+            cloud_origin='drive_dirty_006',
+        )
+        PdfPlan.objects.create(
+            name='Plano Borrador.pdf',
+            source='',
+            size=10,
+            imported_by=user_a,
+            owner_username='owner_a',
+            pages=[{'width': 600, 'height': 800}],
+            cloud_key='project_dirty_006_draft',
+            draft_of=dirty_parent,
+            draft_user=user_a,
+            draft_dirty=True,
+        )
+        live_plan = PdfPlan.objects.create(
+            name='Plano Live.pdf',
+            source='',
+            size=10,
+            imported_by=user_a,
+            owner_username='owner_a',
+            pages=[{'width': 600, 'height': 800}],
+            cloud_key='project_live_007',
+            cloud_origin='drive_live_007',
+        )
+        LivePlanState.objects.create(pdf_plan=live_plan, revision=2, archived_revision=1, editor=user_a)
+        saved_err_plan = PdfPlan.objects.create(
+            name='Plano SavedErr.pdf',
+            source='',
+            size=10,
+            imported_by=user_a,
+            owner_username='owner_a',
+            pages=[{'width': 600, 'height': 800}],
+            cloud_key='project_savederr_008',
+            cloud_origin='drive_savederr_008',
+        )
+        SavedProject.objects.create(
+            name='Plano SavedErr.pdf',
+            pdf_plan=saved_err_plan,
+            content=b'zip',
+            saved_by=user_a,
+            cloud_status='error',
+        )
+        pdf_cache.put_cached_pdf(comp_a, 'drive_conflict_004', sample_pdf, md5=sample_md5, size=len(sample_pdf))
+        pdf_cache.put_cached_pdf(comp_a, 'drive_error_005', sample_pdf, md5=sample_md5, size=len(sample_pdf))
         PendingOperation.objects.create(entity='project_busy_003', kind='project', state='uploading', payload={})
+        PendingOperation.objects.create(entity='project_conflict_004', kind='project', state='conflict', payload={})
+        PendingOperation.objects.create(entity='project_error_005', kind='project', state='error', payload={})
         RemoteReference.objects.create(project_key='project_shared_001', revision='r1', metadata={})
         RemoteReference.objects.create(project_key='project_keep_002', revision='r2', metadata={})
         RemoteReference.objects.create(project_key='project_busy_003', revision='r3', metadata={})
+        RemoteReference.objects.create(project_key='project_conflict_004', revision='r4', metadata={})
+        RemoteReference.objects.create(project_key='project_error_005', revision='r5', metadata={})
+        RemoteReference.objects.create(project_key='project_dirty_006', revision='r6', metadata={})
+        RemoteReference.objects.create(project_key='project_live_007', revision='r7', metadata={})
+        RemoteReference.objects.create(project_key='project_savederr_008', revision='r8', metadata={})
 
         purged = views._purge_tombstoned_local_plans([
             {'cloud_key': 'project_shared_001', 'cloud_origin': drive_id},
             {'cloud_key': 'project_busy_003', 'cloud_origin': 'drive_busy_003'},
+            {'cloud_key': 'project_conflict_004', 'cloud_origin': 'drive_conflict_004'},
+            {'cloud_key': 'project_error_005', 'cloud_origin': 'drive_error_005'},
+            {'cloud_key': 'project_dirty_006', 'cloud_origin': 'drive_dirty_006'},
+            {'cloud_key': 'project_live_007', 'cloud_origin': 'drive_live_007'},
+            {'cloud_key': 'project_savederr_008', 'cloud_origin': 'drive_savederr_008'},
         ])
         assert purged == [plan.pk]
         assert not PdfPlan.objects.filter(pk=plan.pk).exists()
-        assert PdfPlan.objects.filter(pk=keep_plan.pk).exists()
-        assert PdfPlan.objects.filter(pk=busy_plan.pk).exists()
+        for surviving in (keep_plan, busy_plan, conflict_plan, error_op_plan, dirty_parent, live_plan, saved_err_plan):
+            assert PdfPlan.objects.filter(pk=surviving.pk).exists()
         assert not RemoteReference.objects.filter(pk='project_shared_001').exists()
-        assert RemoteReference.objects.filter(pk='project_keep_002').exists()
-        assert RemoteReference.objects.filter(pk='project_busy_003').exists()
+        for surviving_key in ('project_keep_002', 'project_busy_003', 'project_conflict_004', 'project_error_005', 'project_dirty_006', 'project_live_007', 'project_savederr_008'):
+            assert RemoteReference.objects.filter(pk=surviving_key).exists()
         assert pdf_cache.get_cached_pdf(comp_a, drive_id) is None
-        print('[OK] _purge_tombstoned_local_plans removes tombstoned rows safely & protects active uploads')
+        assert pdf_cache.get_cached_pdf(comp_a, 'drive_conflict_004') is not None
+        assert pdf_cache.get_cached_pdf(comp_a, 'drive_error_005') is not None
+        print('[OK] _purge_tombstoned_local_plans removes only clean tombstoned rows & protects uploading/conflict/error/dirty/live/saved-error plans and cache')
 
         # Switch to session B and confirm separate SQLite while sharing PDF cache.
         pdf_cache.put_cached_pdf(comp_a, 'drive_cross_004', sample_pdf, md5=sample_md5, size=len(sample_pdf))

@@ -1411,9 +1411,21 @@
                     const workflow = kind === 'pdf' ? window.pdfWorkflow : window.planWorkflow;
                     const currentPlan = workflow?.currentPlan;
                     if (!currentPlan || (currentPlan.original_plan_id || currentPlan.id) !== state.id) continue;
-                    if ((!currentPlan.saved_at && !currentPlan.cloud_origin) ||
-                        pendingRows.some(row => row.detail === currentPlan.detail_url || row.projectDetail === currentPlan.detail_url)) continue;
-                    workflow.removeDeleted(state.id);
+                    if ((!currentPlan.saved_at && !currentPlan.cloud_origin)
+                        || ['pending', 'error'].includes(currentPlan.cloud_status)
+                        || currentPlan._projectDirty
+                        || currentPlan._fromOfflineCache
+                        || window.relOffline?.liveSending
+                        || pendingRows.some(row => row && row.state !== 'done' && (
+                            row.detail === currentPlan.detail_url
+                            || row.projectDetail === currentPlan.detail_url
+                            || (currentPlan.cloud_key && row.entity === currentPlan.cloud_key)
+                            || (currentPlan.id != null && row.plan_id === (currentPlan.original_plan_id || currentPlan.id))
+                        ))) continue;
+                    workflow.removeDeleted(state.id, {
+                        cloud_key: currentPlan.cloud_key,
+                        cloud_origin: currentPlan.cloud_origin,
+                    });
                     window.planExcel?.reset();
                     status('Este plano fue eliminado de la aplicación.', false, kind);
                 }
@@ -1776,12 +1788,24 @@
                 deviceRows = deviceRows.filter(item => !isDeletedItem(item));
                 const openPlanRef = window.pdfWorkflow?.currentPlan;
                 if (openPlanRef && !deleting && isDeletedItem(openPlanRef)) {
-                    window.pdfWorkflow.removeDeleted(openPlanRef.original_plan_id || openPlanRef.id, {
-                        cloud_key: openPlanRef.cloud_key,
-                        cloud_origin: openPlanRef.cloud_origin,
-                    });
-                    window.planExcel?.reset();
-                    status('Este plano fue eliminado desde otro dispositivo.', false);
+                    const pendingRows = (await window.relOffline?.state().catch(() => null))?.rows || [];
+                    const openPlanId = openPlanRef.original_plan_id || openPlanRef.id;
+                    const openPlanProtected = ['pending', 'error'].includes(openPlanRef.cloud_status)
+                        || Boolean(openPlanRef._projectDirty)
+                        || Boolean(openPlanRef._fromOfflineCache)
+                        || Boolean(window.relOffline?.liveSending)
+                        || pendingRows.some(row => row && row.state !== 'done' && (
+                            (openPlanRef.cloud_key && row.entity === openPlanRef.cloud_key)
+                            || (openPlanId != null && row.plan_id === openPlanId)
+                        ));
+                    if (!openPlanProtected) {
+                        window.pdfWorkflow.removeDeleted(openPlanId, {
+                            cloud_key: openPlanRef.cloud_key,
+                            cloud_origin: openPlanRef.cloud_origin,
+                        });
+                        window.planExcel?.reset();
+                        status('Este plano fue eliminado desde otro dispositivo.', false);
+                    }
                 }
             }
             const revChanged = Boolean(catalog_revision && catalog_revision !== lastCatalogRevision);

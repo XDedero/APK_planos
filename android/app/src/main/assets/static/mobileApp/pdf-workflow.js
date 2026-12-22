@@ -592,14 +592,30 @@
     });
     byId('btnPdfBack').addEventListener('click', () => { hideDialog(); switchView(viewMainMenu); });
     byId('btnPdfSaved').addEventListener('click', () => window.projectWorkspace?.showSaved());
-    byId('btnImportPdf').addEventListener('click', () => { if (!busy) byId('pdfFileInput').click(); });
-    byId('pdfFileInput').addEventListener('change', async (event) => {
-        const file = event.target.files[0];
-        event.target.value = '';
-        if (!file || busy || !appState.user) return;
-        if (!file.name.toLowerCase().endsWith('.pdf')) { showError('Solo se admiten archivos .pdf.'); return; }
-        if (!file.size || file.size > 20 * 1024 * 1024) { showError('Seleccione un PDF con contenido y de hasta 20 MB.'); return; }
-        if (!navigator.onLine) { showError('Sin conexión con la nube. Necesitas conexión para importar y guardar un plano en la nube.'); return; }
+    const PICKER_CONTEXT_KEY = 'planos.android.pickerContext';
+    function clearPdfPickerContext() {
+        try {
+            const raw = localStorage.getItem(PICKER_CONTEXT_KEY);
+            if (!raw) return;
+            const parsed = JSON.parse(raw);
+            if (parsed?.pickerKind === 'pdf-import') localStorage.removeItem(PICKER_CONTEXT_KEY);
+        } catch (_) {}
+    }
+    function isPdfFile(file) {
+        if (!file) return false;
+        return String(file.name || '').toLowerCase().endsWith('.pdf') || String(file.type || '').toLowerCase() === 'application/pdf';
+    }
+    function normalizePdfFile(file) {
+        if (String(file.name || '').toLowerCase().endsWith('.pdf')) return file;
+        const base = String(file.name || 'plano').replace(/\.+$/, '') || 'plano';
+        return new File([file], `${base}.pdf`, { type: 'application/pdf' });
+    }
+    async function importPdfFile(rawFile) {
+        if (!rawFile || busy || !appState.user) return false;
+        if (!isPdfFile(rawFile)) { showError('Solo se admiten archivos .pdf.'); return false; }
+        const file = normalizePdfFile(rawFile);
+        if (!file.size || file.size > 20 * 1024 * 1024) { showError('Seleccione un PDF con contenido y de hasta 20 MB.'); return false; }
+        if (!navigator.onLine) { showError('Sin conexión con la nube. Necesitas conexión para importar y guardar un plano en la nube.'); return false; }
         const currentRevision = ++revision;
         setBusy(true);
         status('Importando y dibujando el PDF…');
@@ -615,10 +631,29 @@
                 }
                 throw error;
             }
-            await openPlan(imported, currentRevision);
+            return await openPlan(imported, currentRevision);
         }
-        catch (error) { if (currentRevision === revision) { showError(error); status(''); } }
+        catch (error) { if (currentRevision === revision) { showError(error); status(''); } return false; }
         finally { setBusy(false); }
+    }
+    byId('btnImportPdf').addEventListener('click', () => {
+        if (busy) return;
+        if (appState.user?.id) {
+            try {
+                localStorage.setItem(PICKER_CONTEXT_KEY, JSON.stringify({
+                    userId: appState.user.id,
+                    pickerKind: 'pdf-import',
+                    savedAt: Date.now(),
+                }));
+            } catch (_) {}
+        }
+        byId('pdfFileInput').click();
+    });
+    byId('pdfFileInput').addEventListener('change', async (event) => {
+        clearPdfPickerContext();
+        const file = event.target.files[0];
+        event.target.value = '';
+        await importPdfFile(file);
     });
     byId('btnPdfClosePlan').addEventListener('click', reset);
     byId('btnPdfAddMarker').addEventListener('click', () => setMode('add'));
@@ -787,8 +822,22 @@
         select(id) { return selectMarker(id, false); },
         deselect: deselectMarker,
         editButtonDetails(marker, mode = 'description') { return showButtonDetails(marker, mode); },
-        removeDeleted(id) {
-            if (plan?.id !== id && plan?.original_plan_id !== id) return;
+        async restorePicker(_context, file) {
+            if (!appState.user) return false;
+            switchView(view);
+            activateProject();
+            return importPdfFile(file);
+        },
+        removeDeleted(id, identity = null) {
+            if (!plan) return;
+            const keyA = identity?.cloud_key || '', keyB = plan.cloud_key || '';
+            const origA = identity?.cloud_origin || '', origB = plan.cloud_origin || '';
+            if (keyA && keyB && keyA !== keyB) return;
+            if (origA && origB && origA !== origB) return;
+            const matchById = plan.id === id || plan.original_plan_id === id;
+            const matchByKey = Boolean(keyA && keyB && keyA === keyB);
+            const matchByOrigin = Boolean(origA && origB && origA === origB);
+            if (!matchById && !matchByKey && !matchByOrigin) return;
             const documentId = editor.metadata?.id;
             const closeEditor = Boolean(documentId && (plan.workbook?.id === documentId || plan.listing?.id === documentId || plan.markers.some(marker => marker.workbook?.id === documentId)));
             reset({ closeEditor });

@@ -347,5 +347,100 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
     return { auto_save: enabled, id: row.drive_file_id, projectKey: row.association_key, revision: nextRevision };
   }
 
-  return { projects, project, liveState, setAutoSave, permittedFile };
+  async function recentTombstones(user) {
+    const tenantSchema = tenant(user);
+    const [activeRows, mobileDeleted, deletedTable] = await Promise.all([
+      q("SELECT project_key, updated_at::text AS updated_at FROM app_mobile.projects WHERE company_id=$1::uuid AND deleted_at IS NULL", [user.company_id]),
+      q("SELECT project_key AS cloud_key, COALESCE(files->'source'->>'id', '') AS cloud_origin, deleted_at::text AS deleted_at FROM app_mobile.projects WHERE company_id=$1::uuid AND deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT 200", [user.company_id]),
+      q("SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_deletedplanrecord'", [tenantSchema]),
+    ]);
+    const activeUpdated = new Map((activeRows || []).map(r => [r.project_key, Date.parse(r.updated_at || '') || 0]));
+    let recordDeleted = [];
+    if (deletedTable?.length) {
+      recordDeleted = await q(
+        `SELECT COALESCE(cloud_key, '') AS cloud_key, COALESCE(cloud_origin, '') AS cloud_origin, deleted_at::text AS deleted_at
+         FROM ${table(tenantSchema, 'mobileApp_deletedplanrecord')}
+         ORDER BY deleted_at DESC, id DESC LIMIT 200`,
+      );
+    }
+    const seen = new Set();
+    const deleted = [];
+    for (const row of [...(mobileDeleted || []), ...(recordDeleted || [])]) {
+      const cloud_key = row?.cloud_key || '';
+      const cloud_origin = row?.cloud_origin || '';
+      const deleted_at = row?.deleted_at || '';
+      if (!cloud_key && !cloud_origin) continue;
+      if (cloud_key && activeUpdated.has(cloud_key)) {
+        const activeTs = activeUpdated.get(cloud_key);
+        const delTs = Date.parse(deleted_at) || 0;
+        if (activeTs > delTs) continue;
+      }
+      const dedupeKey = `${cloud_key}|${cloud_origin}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      deleted.push({ cloud_key, cloud_origin, deleted_at });
+    }
+    return deleted;
+  }
+
+  async function catalogRevisionHash(activeProjects, deleted) {
+    const payload = JSON.stringify([
+      activeProjects.map(p => [p.projectKey || '', p.id || '', p.revision || '']).sort((a, b) => (a[0] + a[1]).localeCompare(b[0] + b[1])),
+      deleted.map(d => [d.cloud_key || '', d.cloud_origin || '', d.deleted_at || '']).sort((a, b) => (a[0] + a[1]).localeCompare(b[0] + b[1])),
+    ]);
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(payload));
+    return Array.from(new Uint8Array(buf)).map(n => n.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function projectsWithMeta(user, { verifyDrive = false } = {}) {
+    const [rawProjects, tombstones] = await Promise.all([
+      projects(user),
+      recentTombstones(user),
+    ]);
+    const deleted = [...tombstones];
+    const deletedKeys = new Set(deleted.map(d => d.cloud_key).filter(Boolean));
+    const deletedOrigins = new Set(deleted.map(d => d.cloud_origin).filter(Boolean));
+    let active = rawProjects.filter(item =>
+      !(item.projectKey && deletedKeys.has(item.projectKey))
+      && !(item.id && deletedOrigins.has(item.id)),
+    );
+    if (verifyDrive && active.length) {
+      const publications = getPublications();
+      const kept = [];
+      const concurrency = 4;
+      for (let i = 0; i < active.length; i += concurrency) {
+        const batch = active.slice(i, i + concurrency);
+        const checks = await Promise.all(batch.map(async item => {
+          try {
+            const [src, wb] = await Promise.all([
+              publications.metadata(user, item.id),
+              item.workbook ? publications.metadata(user, item.workbook) : Promise.resolve({ trashed: false }),
+            ]);
+            if (src?.trashed || wb?.trashed) return { item, trashed: true };
+            return { item, trashed: false };
+          } catch (err) {
+            if (err?.status === 404) return { item, trashed: true };
+            // Transient network/503 errors never hide active plans.
+            return { item, trashed: false };
+          }
+        }));
+        for (const check of checks) {
+          if (check.trashed) {
+            deleted.push({
+              cloud_key: check.item.projectKey || '',
+              cloud_origin: check.item.id || '',
+              deleted_at: new Date().toISOString(),
+            });
+          } else {
+            kept.push(check.item);
+          }
+        }
+      }
+      active = kept;
+    }
+    const catalog_revision = await catalogRevisionHash(active, deleted);
+    return { projects: active, deleted, catalog_revision };
+  }
+
+  return { projects, projectsWithMeta, project, liveState, setAutoSave, permittedFile };
 }

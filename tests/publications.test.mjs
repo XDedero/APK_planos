@@ -80,3 +80,27 @@ test('Drive metadata-only revisions do not invalidate identical project content'
  assert.equal(await api.pairRevision('project_test',{...source,version:'9'},{...book,version:'8'}),first);
  assert.notEqual(await api.pairRevision('project_test',source,{...book,md5Checksum:'c'.repeat(32)}),first);
 });
+
+test('delete records tombstone in mobileApp_deletedplanrecord and returns full identity',async()=>{
+ const executed=[];
+ const item={id:'pdf_del_1',projectKey:'project_del_1',name:'Plano A',source:'pdf_del_1',workbook:'wb_del_1',revision:'v1',owner_username:'owner'};
+ const tx={unsafe:async(sql,args=[])=>{
+  executed.push({sql,args});
+  if(sql.includes("table_name='mobileApp_pdfplan'"))return [{ok:1}];
+  if(sql.includes("table_name='mobileApp_deletedplanrecord'"))return [{ok:1}];
+  return [];
+ }};
+ const {api}=fixture({
+  tenant:()=>'tenant_a',
+  project:async()=>item,
+  db:{json:v=>v,begin:async cb=>cb(tx)},
+ });
+ const receipt=await api.remove(user,'pdf_del_1',{operation_id:id,base_revision:'v1'});
+ assert.deepEqual(receipt,{deleted:true,projectKey:'project_del_1',cloud_key:'project_del_1',cloud_origin:'pdf_del_1'});
+ const tombInsert=executed.find(e=>e.sql.includes('INSERT INTO "tenant_a"."mobileApp_deletedplanrecord"'));
+ assert.ok(tombInsert);
+ assert.deepEqual(tombInsert.args,['project_del_1','pdf_del_1','wb_del_1','Plano A']);
+ const stubDelete=executed.find(e=>e.sql.includes('DELETE FROM "tenant_a"."mobileApp_pdfplan"'));
+ assert.ok(stubDelete);
+ assert.ok(stubDelete.sql.includes("COALESCE(source,'')=''"));
+});

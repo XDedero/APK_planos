@@ -64,6 +64,36 @@ def open_plan_source(kind, plan):
                 return BytesIO(source)
         except (BadZipFile, KeyError, ValueError, TypeError, OSError, RuntimeError, NotImplementedError, EOFError, ZlibError):
             pass
+    if kind == 'pdf' and getattr(plan, 'cloud_origin', ''):
+        try:
+            from android_runtime import cloud as remote_cloud, engine as android_engine, pdf_cache
+        except ImportError:
+            remote_cloud = android_engine = pdf_cache = None
+        if remote_cloud is not None and android_engine is not None and pdf_cache is not None:
+            company_id = ((android_engine.principal or {}).get('user') or {}).get('company_id')
+            cached = pdf_cache.get_cached_pdf(company_id, plan.cloud_origin) if company_id else None
+            if cached is not None:
+                return cached.open('rb')
+            if android_engine.principal:
+                from tempfile import NamedTemporaryFile
+                tmp_path = None
+                try:
+                    with NamedTemporaryFile(suffix='.pdf', delete=False) as tmp:
+                        tmp_path = Path(tmp.name)
+                    remote_cloud.request('/files/' + plan.cloud_origin, output=tmp_path)
+                    data = tmp_path.read_bytes()
+                    if not data.startswith(b'%PDF-'):
+                        raise OSError('El archivo recibido no es un PDF válido.')
+                    if company_id:
+                        pdf_cache.put_cached_pdf(company_id, plan.cloud_origin, data)
+                    return BytesIO(data)
+                except remote_cloud.CloudError as exc:
+                    if getattr(exc, 'status', 0) == 404:
+                        raise ValidationError('El archivo original del plano fue eliminado de la nube.', code='plan_source_missing') from exc
+                    raise OSError(str(exc)) from exc
+                finally:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
     raise ValidationError('El archivo original del plano no está disponible y no hay una copia válida en el proyecto guardado. Vuelva a importar el plano.', code='plan_source_missing')
 
 

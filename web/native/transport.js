@@ -35,7 +35,7 @@
     const request = input instanceof Request ? input : null;
     const url = new URL(request ? request.url : String(input), location.href);
     if(url.origin !== location.origin) throw new Error('Esta aplicación utiliza únicamente sus servicios autorizados.');
-    if(url.pathname.startsWith('/static/') || url.pathname.startsWith('/__local_file/') || url.pathname.startsWith('/native/')) return originalFetch(input,options);
+    if(url.pathname.startsWith('/static/') || url.pathname.startsWith('/__local_file/') || url.pathname.startsWith('/__picked_file/') || url.pathname.startsWith('/native/')) return originalFetch(input,options);
     if(options.signal?.aborted) throw new DOMException('Operación cancelada','AbortError');
     const headers = Object.fromEntries(new Headers(options.headers || request?.headers));
     const auth=url.pathname.startsWith('/api/auth/');

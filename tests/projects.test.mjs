@@ -322,3 +322,51 @@ test('project() and liveState() propagate metadata_revision without exceeding qu
   assert.ok(queries.some(sql => sql.includes('ORDER BY (p.cloud_key=$2) DESC, p.id DESC LIMIT 1')));
   assert.ok(queries.some(sql => sql.includes("'defects', to_jsonb(m)->'maintenance_defects'") && sql.includes("'id', m.id")));
 });
+
+test('projectsWithMeta filters tombstones, returns catalog_revision, and detects trashed Drive files', async () => {
+  const { pdfRows } = makeHarness();
+  const deletedRows = [
+    { cloud_key: pdfRows[1].association_key, cloud_origin: pdfRows[1].drive_file_id, deleted_at: '2026-12-20T12:00:00Z' },
+  ];
+  const recordRows = [
+    { cloud_key: pdfRows[2].association_key, cloud_origin: pdfRows[2].drive_file_id, deleted_at: '2026-12-21T12:00:00Z' },
+  ];
+  const makeApi = (hasDeletedTable, trashedIds = new Set()) => createProjects({
+    q: async (sql) => {
+      if (sql.includes('FROM "public"."pdf_plans" p') && sql.includes('ORDER BY p.imported_at DESC LIMIT 300')) return pdfRows.slice(0, 5);
+      if (sql.includes('deleted_at IS NULL') && sql.includes('updated_at::text')) return [];
+      if (sql.includes('deleted_at IS NOT NULL')) return deletedRows;
+      if (sql.includes("table_name='mobileApp_deletedplanrecord'")) return hasDeletedTable ? [{ '?column?': 1 }] : [];
+      if (sql.includes('FROM "tenant_a"."mobileApp_deletedplanrecord"')) return recordRows;
+      if (sql.includes('SELECT project_key, owner_username')) return [];
+      if (sql.includes('mobileApp_pdfplan')) return [];
+      if (sql.includes('auth_user')) return [];
+      return [];
+    },
+    table: (s, t) => `"${s}"."${t}"`,
+    tenant: () => 'tenant_a',
+    mirror: () => 'public',
+    requireValue: (cond, msg, status = 400) => { if (!cond) { const e = new Error(msg); e.status = status; throw e; } },
+    getPublications: () => ({
+      metadata: async (_user, id) => ({ id, trashed: trashedIds.has(id) }),
+      pairRevision: async (key) => `rev:${key}`,
+    }),
+    getRepairs: () => ({ projectState: async () => ({}) }),
+    userId: async () => 7,
+  });
+
+  const admin = { company_id: 'comp-1', username: 'owner', role: 'administrator', primary_administrator: true };
+  const first = await makeApi(true).projectsWithMeta(admin);
+  assert.equal(first.projects.length, 3);
+  assert.equal(first.deleted.length, 2);
+  assert.match(first.catalog_revision, /^[a-f0-9]{64}$/);
+
+  const withoutDeletedTable = await makeApi(false).projectsWithMeta(admin);
+  assert.equal(withoutDeletedTable.projects.length, 4);
+  assert.equal(withoutDeletedTable.deleted.length, 1);
+
+  const verified = await makeApi(true, new Set([pdfRows[3].drive_file_id])).projectsWithMeta(admin, { verifyDrive: true });
+  assert.equal(verified.projects.length, 2);
+  assert.equal(verified.deleted.length, 3);
+  assert.notEqual(verified.catalog_revision, first.catalog_revision);
+});

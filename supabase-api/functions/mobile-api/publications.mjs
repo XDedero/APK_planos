@@ -1,6 +1,6 @@
 /* Canonical PDF/XLSX publication. OAuth credentials and upload URLs stay here. */
 export function createPublications(d) {
-  const {q,db,table,mirror,project,projects,canEdit,drive,credentials,requireValue:check,PublicError,digest,repairs}=d;
+  const {q,db,table,mirror,tenant,project,projects,canEdit,drive,credentials,requireValue:check,PublicError,digest,repairs}=d;
   const fields='id,name,size,md5Checksum,sha256Checksum,parents,modifiedTime,version,trashed,appProperties';
   const uuid=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
   async function metadata(user,id) {
@@ -232,17 +232,28 @@ export function createPublications(d) {
       await db.begin(async tx=>{
         await tx.unsafe('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[user.company_id+'/'+item.projectKey]);
         const schema=mirror(user);
+        const tenantSchema=tenant ? tenant(user) : schema;
+        const receipt={deleted:true,projectKey:item.projectKey,cloud_key:item.projectKey,cloud_origin:item.source};
         await tx.unsafe(`DELETE FROM ${table(schema,'saved_projects')} WHERE pdf_drive_file_id=$1`,[item.source]);
         await tx.unsafe(`DELETE FROM ${table(schema,'pdf_plans')} WHERE drive_file_id=$1`,[item.source]);
         await tx.unsafe(`DELETE FROM ${table(schema,'workbook_documents')} WHERE drive_file_id=$1 AND NOT EXISTS(SELECT 1 FROM ${table(schema,'pdf_plans')} WHERE workbook_id=${table(schema,'workbook_documents')}.id OR listing_id=${table(schema,'workbook_documents')}.id)`,[item.workbook]);
+        const [hasPdfPlan]=await tx.unsafe("SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_pdfplan'",[tenantSchema]);
+        if(hasPdfPlan) {
+          await tx.unsafe(`DELETE FROM ${table(tenantSchema,'mobileApp_pdfplan')} WHERE (cloud_key=$1 OR cloud_origin=$2) AND COALESCE(source,'')='' AND draft_of_id IS NULL`,[item.projectKey,item.source]);
+        }
+        const [hasDeletedRecord]=await tx.unsafe("SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_deletedplanrecord'",[tenantSchema]);
+        if(hasDeletedRecord) {
+          await tx.unsafe(`INSERT INTO ${table(tenantSchema,'mobileApp_deletedplanrecord')}(cloud_key,cloud_origin,excel_id,plan_name,scope,deleted_at)
+            VALUES($1,$2,$3,$4,'global',now())`,[item.projectKey,item.source||'',item.workbook||'',String(item.name||'').slice(0,255)]);
+        }
         await tx.unsafe('UPDATE app_mobile.projects SET deleted_at=now(),updated_at=now() WHERE company_id=$1::uuid AND project_key=$2',[user.company_id,item.projectKey]);
-        await tx.unsafe("UPDATE app_mobile.operations SET state='committed',receipt=$2::jsonb WHERE id=$1::uuid",[op.id,db.json({deleted:true,projectKey:item.projectKey})]);
+        await tx.unsafe("UPDATE app_mobile.operations SET state='committed',receipt=$2::jsonb WHERE id=$1::uuid",[op.id,db.json(receipt)]);
       });
     } catch(error) {
       for(const fileId of completed.reverse())await drive(user,'/files/'+fileId,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({trashed:false})});
       throw error;
     }
-    return {deleted:true,projectKey:item.projectKey};
+    return {deleted:true,projectKey:item.projectKey,cloud_key:item.projectKey,cloud_origin:item.source};
   }
   async function abort(user,id) {
     const op=await ownedOperation(user,id);

@@ -151,6 +151,13 @@
 .app-confirm p { margin: 0; color: var(--company-muted, #475569); overflow-wrap: anywhere; }
 .app-confirm-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; margin-top: 1.1rem; }
 .app-confirm-actions .btn { min-height: 44px; }
+.app-confirm--plan-delete { width: min(480px, calc(100% - 2rem)); }
+.app-confirm-summary { display: grid; gap: .45rem; padding: .85rem; border: 1px solid var(--company-border, #dce4ef); border-radius: 12px; background: #f8fafc; }
+.app-confirm-meta { display: grid; grid-template-columns: minmax(110px, 145px) 1fr; gap: .25rem .65rem; font-size: .88rem; line-height: 1.35; }
+.app-confirm-meta-label { color: var(--company-muted, #64748b); font-weight: 600; }
+.app-confirm-meta-value { color: var(--company-ink, #17324d); overflow-wrap: anywhere; }
+.app-confirm-warning { margin-top: .75rem; padding: .7rem .85rem; border: 1px solid #f0a9b1; border-radius: 10px; background: #fff0f2; color: #9f1239; font-size: .86rem; font-weight: 600; line-height: 1.35; }
+@media (max-width: 440px) { .app-confirm-meta { grid-template-columns: 1fr; gap: .1rem; } }
 .plan-display-dock { position: relative; z-index: 8; display: flex; flex-wrap: wrap; gap: .4rem; justify-content: flex-end; padding: .4rem 0; }
 .plan-display-dock[hidden] { display: none; }
 .plan-opacity-control { margin: 0; width: 220px; max-width: 100%; padding: .5rem .65rem; border-radius: 10px; background: var(--company-surface, #fffffff2); color: var(--company-ink, #17324d); font-size: .85rem; }

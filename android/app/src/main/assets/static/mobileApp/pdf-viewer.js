@@ -132,7 +132,12 @@ class PdfPlanViewer {
             const assetBase = new URL('.', new URL(this.options.pdfjsUrl || '/static/mobileApp/vendor/pdfjs/pdf-entry.mjs', location.href)).href;
             let source={url:sourceUrl};
             if(localSource) {
-                source={data:new Uint8Array(await localSource.arrayBuffer())};
+                try {
+                    source={data:new Uint8Array(await localSource.arrayBuffer())};
+                } catch (_) {
+                    if(!sourceUrl) throw _;
+                    source={url:sourceUrl};
+                }
             } else if(window.relOffline?.offline) {
                 const saved=await fetch(sourceUrl,{credentials:'same-origin'});
                 if(!saved.ok) throw new Error('No se puede abrir la copia descargada de este PDF.');

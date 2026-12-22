@@ -4,6 +4,41 @@
     if (!response.ok) throw new Error('No se pudo consultar el trabajo de este dispositivo.');
     return response.json();
   }
+  function samePlanIdentity(a, b) {
+    if (!a || !b) return false;
+    if (a.kind && b.kind && a.kind !== b.kind) return false;
+    const keyA = a.cloud_key || '', keyB = b.cloud_key || '';
+    const origA = a.cloud_origin || '', origB = b.cloud_origin || '';
+    if (keyA && keyB) return keyA === keyB;
+    if (origA && origB) return origA === origB;
+    if (keyA || origA || keyB || origB) return false;
+    return a.plan_id != null && b.plan_id != null && a.plan_id === b.plan_id;
+  }
+  async function purgeByTombstones(tombstones) {
+    if (!Array.isArray(tombstones) || !tombstones.length) return 0;
+    const deletedKeys = new Set();
+    const deletedOrigins = new Set();
+    for (const item of tombstones) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.cloud_key) deletedKeys.add(item.cloud_key);
+      if (item.cloud_origin) deletedOrigins.add(item.cloud_origin);
+    }
+    if (!deletedKeys.size && !deletedOrigins.size) return 0;
+    const rows = await window.relOffline.downloadedPlans().catch(() => []);
+    let removed = 0;
+    for (const row of rows || []) {
+      const matched = (row.cloud_key && deletedKeys.has(row.cloud_key))
+        || (row.cloud_origin && deletedOrigins.has(row.cloud_origin));
+      if (!matched) continue;
+      await window.relOffline.clearDownloadedPlan(row).catch(() => {});
+      removed += 1;
+    }
+    if (removed) window.dispatchEvent(new Event('pwa-downloads-changed'));
+    return removed;
+  }
+  function notifyCatalogChanged(detail = {}) {
+    window.dispatchEvent(new CustomEvent('pwa-catalog-changed', { detail: { type: 'catalog-changed', ...detail } }));
+  }
   window.relOffline={
     nativeFetch:window.fetch.bind(window),
     // The local engine remains reachable when the Internet connection is lost.
@@ -21,6 +56,9 @@
     keepPlan:async()=>{},
     downloadedPlans:async()=>{const r=await fetch('/api/native/copies/');return (await r.json()).plans;},
     clearDownloadedPlan:async copy=>{const r=await fetch(copy.clear_url,{method:'POST'});if(!r.ok)throw new Error((await r.json()).error);},
+    samePlanIdentity,
+    purgeByTombstones,
+    notifyCatalogChanged,
     sync:async()=>{busy=true;try{return await window.planosNative.bridge('sync');}finally{busy=false;refresh();refreshMenuNotice();}},
     exportDrafts:async()=>JSON.stringify(await state(),null,2),
     discard:async()=>{throw new Error('Los documentos locales se conservan. Retira una copia desde el listado de planos.');},

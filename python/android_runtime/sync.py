@@ -223,7 +223,7 @@ def _client_sheet_hashes(workbook, ref_meta):
     }
 
 
-def download_project_files(item, temporary, *, client=None, local_source_path=None, local_book_bytes=None):
+def download_project_files(item, temporary, *, client=None, local_source_path=None, local_book_bytes=None, need_source_bytes=False):
     remote = client or request
     source = Path(local_source_path) if local_source_path else Path(temporary) / 'source.pdf'
     book = Path(temporary) / 'book.xlsx'
@@ -231,6 +231,7 @@ def download_project_files(item, temporary, *, client=None, local_source_path=No
     use_local_book = local_book_bytes is not None
     fetch_metadata = (bool(metadata_rev) or use_local_book) and not item.get('archive')
     need_pdf = local_source_path is None
+    return_pdf_bytes = need_pdf or need_source_bytes
     need_book = not use_local_book
     metadata_future = None
     pdf_future = None
@@ -246,6 +247,18 @@ def download_project_files(item, temporary, *, client=None, local_source_path=No
                 metadata_future = pool.submit(remote, '/projects/' + item['id'] + '/metadata')
             if pdf_future is not None:
                 pdf_future.result()
+                try:
+                    from . import engine as _engine, pdf_cache as _pdf_cache
+                    _company_id = ((_engine.principal or {}).get('user') or {}).get('company_id')
+                    if _company_id and item.get('source'):
+                        _src_meta = item.get('sourceMetadata') or {}
+                        _pdf_cache.put_cached_pdf(
+                            _company_id, item['source'], source,
+                            md5=str(item.get('source_md5') or _src_meta.get('md5Checksum') or '').lower(),
+                            size=int(item.get('source_size') or _src_meta.get('size') or 0),
+                        )
+                except Exception:
+                    pass
             if book_future is not None:
                 book_future.result()
     remote_metadata = metadata_future.result() if metadata_future is not None else None
@@ -261,11 +274,11 @@ def download_project_files(item, temporary, *, client=None, local_source_path=No
     book_bytes = local_book_bytes if use_local_book else book.read_bytes()
     if use_local_book:
         manifest = _overlay_remote_metadata(manifest, remote_metadata, book_bytes) if manifest else _legacy_manifest_from_metadata(item, remote_metadata, book_bytes)
-        return manifest, None if not need_pdf else source.read_bytes(), None
+        return manifest, source.read_bytes() if return_pdf_bytes else None, None
     if not manifest:
         from .portable import read_manifest
         manifest = read_manifest(book, source=source, project_key=item['projectKey'])
-    source_bytes = None if not need_pdf else source.read_bytes()
+    source_bytes = source.read_bytes() if return_pdf_bytes else None
     if manifest:
         if remote_metadata is not None:
             manifest = _overlay_remote_metadata(manifest, remote_metadata, book_bytes)
@@ -294,6 +307,20 @@ def fetch_project_update(item, temporary, *, previous=None, reference=None, clie
     remote_wb_md5 = str(item.get('workbook_md5') or wb_meta.get('md5Checksum') or '').lower()
 
     local_source_path = _local_source_match(previous, ref_meta, remote_source_md5, remote_source_size, temporary)
+    company_id = None
+    try:
+        from . import engine as _engine, pdf_cache as _pdf_cache
+        company_id = ((_engine.principal or {}).get('user') or {}).get('company_id')
+        if local_source_path is None and company_id and item.get('source'):
+            cached_pdf = _pdf_cache.get_cached_pdf(
+                company_id, item['source'],
+                expected_md5=remote_source_md5,
+                expected_size=remote_source_size,
+            )
+            if cached_pdf is not None:
+                local_source_path = cached_pdf
+    except Exception:
+        company_id = None
     local_book_bytes = None
     if (previous is not None and previous.workbook_id and remote_wb_md5
             and str(ref_meta.get('workbook_md5') or '').lower() == remote_wb_md5
@@ -331,6 +358,12 @@ def fetch_project_update(item, temporary, *, previous=None, reference=None, clie
                             src_path = Path(temporary) / 'source.pdf'
                             remote('/files/' + item['source'], output=src_path)
                             source_bytes = src_path.read_bytes()
+                            if company_id:
+                                try:
+                                    from . import pdf_cache as _pdf_cache
+                                    _pdf_cache.put_cached_pdf(company_id, item['source'], source_bytes, md5=remote_source_md5, size=remote_source_size)
+                                except Exception:
+                                    pass
                         return {
                             'manifest': manifest, 'source_bytes': source_bytes, 'book_bytes': None,
                             'edge_sheet_hashes': edge_sheet_hashes,
@@ -364,6 +397,12 @@ def fetch_project_update(item, temporary, *, previous=None, reference=None, clie
                             src_path = Path(temporary) / 'source.pdf'
                             remote('/files/' + item['source'], output=src_path)
                             source_bytes = src_path.read_bytes()
+                            if company_id:
+                                try:
+                                    from . import pdf_cache as _pdf_cache
+                                    _pdf_cache.put_cached_pdf(company_id, item['source'], source_bytes, md5=remote_source_md5, size=remote_source_size)
+                                except Exception:
+                                    pass
                         return {
                             'manifest': manifest, 'source_bytes': source_bytes, 'book_bytes': merged,
                             'edge_sheet_hashes': edge_sheet_hashes,
@@ -376,6 +415,7 @@ def fetch_project_update(item, temporary, *, previous=None, reference=None, clie
     manifest, source_bytes, book_bytes = download_project_files(
         item, temporary, client=client,
         local_source_path=local_source_path, local_book_bytes=local_book_bytes,
+        need_source_bytes=previous is None,
     )
     if not edge_sheet_hashes and isinstance(item.get('sheet_hashes'), dict):
         edge_sheet_hashes = item['sheet_hashes']

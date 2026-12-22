@@ -174,7 +174,12 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
     const autoSave = true;
     const tablesReady = await hasTables(user, tx);
 
-    const [existingPlan] = await tx.unsafe(`SELECT id, cloud_key, workbook_id FROM ${model(user, 'pdfplan')}
+    const hasSavedTable = await hasTable(user, 'mobileApp_savedproject', tx);
+    const [existingPlan] = await tx.unsafe(`SELECT id, cloud_key, workbook_id, COALESCE(source, '') AS source${
+      hasSavedTable
+        ? `, EXISTS(SELECT 1 FROM ${model(user, 'savedproject')} sp WHERE sp.pdf_plan_id = p.id) AS has_saved`
+        : ', false AS has_saved'
+    } FROM ${model(user, 'pdfplan')} p
       WHERE cloud_key=$1 OR (cloud_origin=$2 AND draft_of_id IS NULL)
       ORDER BY (cloud_key=$1) DESC, id DESC LIMIT 1 FOR UPDATE`, [op.entity, files.source.id]);
 
@@ -204,19 +209,23 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
     });
     let planId;
     if (existingPlan) {
+      // Preserve cloud_origin only when this row actually has a local PDF source
+      // or a SavedProject archive. Empty-source stubs must keep cloud_origin=''
+      // so the PWA restores the real PDF from Drive instead of serving HTTP 404.
+      const effectiveOrigin = (existingPlan.source || existingPlan.has_saved) ? files.source.id : '';
       if (hasAutoSave) {
         await tx.unsafe(`UPDATE ${model(user, 'pdfplan')}
           SET cloud_key=$2, cloud_origin=$3, cloud_workbook_version=$4, name=$5, owner_username=$6, size=$7,
               pages=$8::jsonb, sectors=$9::jsonb, display_settings=$10::jsonb, auto_save=$11, cloud_base_state=$12::jsonb, cloud_snapshot=NULL
           WHERE id=$1`,
-          [existingPlan.id, op.entity, files.source.id, workbookVersion, op.payload.name, op.payload.owner_username || '',
+          [existingPlan.id, op.entity, effectiveOrigin, workbookVersion, op.payload.name, op.payload.owner_username || '',
            op.payload.files.source.size, db.json(op.payload.pages), db.json(m.sectors || []), db.json(m.display_settings || {}), autoSave, mobileBaseState]);
       } else {
         await tx.unsafe(`UPDATE ${model(user, 'pdfplan')}
           SET cloud_key=$2, cloud_origin=$3, cloud_workbook_version=$4, name=$5, owner_username=$6, size=$7,
               pages=$8::jsonb, sectors=$9::jsonb, display_settings=$10::jsonb, cloud_base_state=$11::jsonb, cloud_snapshot=NULL
           WHERE id=$1`,
-          [existingPlan.id, op.entity, files.source.id, workbookVersion, op.payload.name, op.payload.owner_username || '',
+          [existingPlan.id, op.entity, effectiveOrigin, workbookVersion, op.payload.name, op.payload.owner_username || '',
            op.payload.files.source.size, db.json(op.payload.pages), db.json(m.sectors || []), db.json(m.display_settings || {}), mobileBaseState]);
       }
       planId = existingPlan.id;
@@ -226,9 +235,9 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
           (name, source, size, imported_at, pages, imported_by_id, listing_id, workbook_id, cloud_snapshot,
            cloud_key, cloud_origin, cloud_workbook_version, owner_username, cloud_base_state, display_settings, sectors, auto_save,
            draft_dirty, draft_markers, draft_of_id, draft_user_id, draft_version)
-          VALUES ($1, '', $2, now(), $3::jsonb, $4, NULL, NULL, NULL, $5, $6, $7, $8, $12::jsonb, $9::jsonb, $10::jsonb, $11,
+          VALUES ($1, '', $2, now(), $3::jsonb, $4, NULL, NULL, NULL, $5, '', $6, $7, $11::jsonb, $8::jsonb, $9::jsonb, $10,
                   false, '{}'::jsonb, NULL, NULL, '') RETURNING id`,
-          [op.payload.name, op.payload.files.source.size, db.json(op.payload.pages), ownerUid, op.entity, files.source.id,
+          [op.payload.name, op.payload.files.source.size, db.json(op.payload.pages), ownerUid, op.entity,
            workbookVersion, op.payload.owner_username || '', db.json(m.display_settings || {}), db.json(m.sectors || []), autoSave, mobileBaseState]);
         planId = inserted.id;
       } else {
@@ -236,9 +245,9 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
           (name, source, size, imported_at, pages, imported_by_id, listing_id, workbook_id, cloud_snapshot,
            cloud_key, cloud_origin, cloud_workbook_version, owner_username, cloud_base_state, display_settings, sectors,
            draft_dirty, draft_markers, draft_of_id, draft_user_id, draft_version)
-          VALUES ($1, '', $2, now(), $3::jsonb, $4, NULL, NULL, NULL, $5, $6, $7, $8, $11::jsonb, $9::jsonb, $10::jsonb,
+          VALUES ($1, '', $2, now(), $3::jsonb, $4, NULL, NULL, NULL, $5, '', $6, $7, $10::jsonb, $8::jsonb, $9::jsonb,
                   false, '{}'::jsonb, NULL, NULL, '') RETURNING id`,
-          [op.payload.name, op.payload.files.source.size, db.json(op.payload.pages), ownerUid, op.entity, files.source.id,
+          [op.payload.name, op.payload.files.source.size, db.json(op.payload.pages), ownerUid, op.entity,
            workbookVersion, op.payload.owner_username || '', db.json(m.display_settings || {}), db.json(m.sectors || []), mobileBaseState]);
         planId = inserted.id;
       }

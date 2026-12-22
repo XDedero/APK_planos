@@ -12,6 +12,7 @@ from mobileApp.authorization import api_permissions
 from .cloud import CloudError
 
 _CLOUD_PROJECTS_TTL = 60.0
+_CLOUD_PROJECTS_MODAL_TTL = 3.5
 _LIVE_POLL_INTERVAL = 1.2
 _open_project_locks_guard = threading.Lock()
 _open_project_locks = {}
@@ -428,40 +429,105 @@ def export_upload(request):
     shutil.copyfile(source,destination)
     return JsonResponse({'url':'/__local_file/'+identifier})
 
+def _purge_tombstoned_local_plans(deleted):
+    from mobileApp.models import PdfPlan
+    from mobileApp.project_views import clear_plan_files
+    from . import engine, pdf_cache
+    from .models import PendingOperation, RemoteReference
+
+    if not deleted:
+        return []
+    deleted_keys = {str(row.get('cloud_key') or '').strip() for row in deleted if isinstance(row, dict)}
+    deleted_origins = {str(row.get('cloud_origin') or '').strip() for row in deleted if isinstance(row, dict)}
+    deleted_keys.discard('')
+    deleted_origins.discard('')
+    if not deleted_keys and not deleted_origins:
+        return []
+
+    query = Q(pk__in=[])
+    if deleted_keys:
+        query |= Q(cloud_key__in=deleted_keys)
+    if deleted_origins:
+        query |= Q(cloud_origin__in=deleted_origins)
+
+    company_id = ((engine.principal or {}).get('user') or {}).get('company_id')
+    purged_ids = []
+    evict_origins = set(deleted_origins)
+    for plan in list(PdfPlan.objects.filter(query, draft_of__isnull=True)):
+        has_active_upload = PendingOperation.objects.filter(
+            entity=plan.cloud_key,
+            state__in=['pending', 'uploading'],
+        ).exists() if plan.cloud_key else False
+        if has_active_upload:
+            continue
+        if plan.cloud_origin:
+            evict_origins.add(plan.cloud_origin)
+        purged_ids.append(plan.pk)
+        clear_plan_files('pdf', plan)
+
+    if deleted_keys:
+        for key in deleted_keys:
+            if not PendingOperation.objects.filter(entity=key, state__in=['pending', 'uploading']).exists():
+                RemoteReference.objects.filter(pk=key).delete()
+    if company_id:
+        for origin in evict_origins:
+            pdf_cache.evict_cached_pdf(company_id, origin)
+    return purged_ids
+
+
 def cloud_projects(request):
     from .cloud import request as remote
     from mobileApp.cloud_projects import project_title
 
     force = request.GET.get('refresh') == '1'
+    modal = request.GET.get('modal') == '1'
+    ttl = _CLOUD_PROJECTS_MODAL_TTL if modal else _CLOUD_PROJECTS_TTL
     cache_path = _cloud_cache_path()
     principal_key = _cloud_cache_principal_key()
     projects = None
+    deleted = []
+    catalog_revision = ''
+    purged_local_ids = []
     if not force and cache_path and cache_path.is_file():
         try:
             cached = json.loads(cache_path.read_text(encoding='utf-8'))
             if (cached.get('principal') == principal_key
                     and isinstance(cached.get('projects'), list)
-                    and time.time() - float(cached.get('at', 0)) < _CLOUD_PROJECTS_TTL):
+                    and time.time() - float(cached.get('at', 0)) < ttl):
                 projects = cached['projects']
+                deleted = cached.get('deleted') or []
+                catalog_revision = cached.get('catalog_revision') or ''
         except (OSError, ValueError, TypeError):
             projects = None
     try:
         if projects is None:
-            result = remote('/projects')
-            projects = _deduplicate_cloud_projects(result['projects'])
+            result = remote('/projects?verify=1' if force else '/projects')
+            projects = _deduplicate_cloud_projects(result.get('projects') or [])
+            deleted = result.get('deleted') if isinstance(result.get('deleted'), list) else []
+            catalog_revision = str(result.get('catalog_revision') or '')
+            if deleted:
+                purged_local_ids = _purge_tombstoned_local_plans(deleted)
             if cache_path:
                 try:
                     cache_path.write_text(json.dumps({
                         'at': time.time(),
                         'principal': principal_key,
                         'projects': projects,
+                        'deleted': deleted,
+                        'catalog_revision': catalog_revision,
                     }), encoding='utf-8')
                 except OSError:
                     pass
-        return JsonResponse({'plans':[{
-            **item,'title':project_title(item['name']),'cloud_key':item.get('projectKey'),
-            'open_url':reverse('open_cloud_project',args=[item['id']]),
-            'delete_url':reverse('delete_cloud_project',args=[item['id']])} for item in projects]})
+        return JsonResponse({
+            'plans': [{
+                **item, 'title': project_title(item['name']), 'cloud_key': item.get('projectKey'),
+                'open_url': reverse('open_cloud_project', args=[item['id']]),
+                'delete_url': reverse('delete_cloud_project', args=[item['id']]),
+            } for item in projects],
+            'deleted': deleted,
+            'catalog_revision': catalog_revision,
+            'purged_local_ids': purged_local_ids,
+        })
     except CloudError as exc:
         return error(exc)
 
@@ -752,7 +818,12 @@ def open_project(request,pdf_id):
             return result(kind,plan)
     except BadZipFile:
         return error(ValidationError('El Excel descargado con el plano está dañado o incompleto.'))
-    except (CloudError,ValueError,ValidationError) as exc:
+    except CloudError as exc:
+        if getattr(exc, 'status', 0) == 404:
+            _purge_tombstoned_local_plans([{'cloud_key': pdf_id, 'cloud_origin': pdf_id}])
+            invalidate_cloud_cache()
+        return error(exc)
+    except (ValueError,ValidationError) as exc:
         return error(exc)
 
 @require_POST
@@ -787,9 +858,13 @@ def remove_cloud_project(cloud_id):
     removed=[]
     for plan in PdfPlan.objects.filter(Q(cloud_origin=cloud_id)|Q(cloud_key=receipt['projectKey']),draft_of__isnull=True):
         removed.append(plan.pk);clear_plan_files('pdf',plan)
+    from . import engine, pdf_cache
+    company_id = ((engine.principal or {}).get('user') or {}).get('company_id')
+    if company_id:
+        pdf_cache.evict_cached_pdf(company_id, cloud_id)
     RemoteReference.objects.filter(pk=receipt['projectKey']).delete()
     invalidate_cloud_cache()
-    return {**receipt,'local_ids':removed}
+    return {**receipt,'cloud_key':receipt.get('projectKey',''),'cloud_origin':cloud_id,'local_ids':removed}
 
 @require_POST
 @api_permissions()

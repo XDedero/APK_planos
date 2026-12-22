@@ -261,7 +261,7 @@ async function drive(user:any,path:string,options:RequestInit={}) {
   if(response.status===401) { driveTokens.delete(user.company_id); credentialsCache.delete(user.company_id); }
   return response;
 }
-const {projects,project,liveState,setAutoSave,permittedFile}=createProjects({db,q,table,tenant,mirror,requireValue,getPublications:()=>publications,getRepairs:()=>repairs,userId});
+const {projects,projectsWithMeta,project,liveState,setAutoSave,permittedFile}=createProjects({db,q,table,tenant,mirror,requireValue,getPublications:()=>publications,getRepairs:()=>repairs,userId});
 
 async function editGrants(user:any,id:string,req:Request) {
   const item=(await projects(user)).find((candidate:any)=>candidate.id===id||candidate.projectKey===id);
@@ -542,7 +542,7 @@ async function pieceCatalog(user:any) {
 const spareParts=createSpareParts({db,q,table,tenant,requireValue,inbox:{touch:(user:any,ids:any,tx?:any)=>inbox.touch(user,ids,tx)}});
 const inbox=createInbox({q,db,table,tenant,userId,drive,credentials,requireValue,spareParts});
 const repairs=createRepairs({db,q,table,tenant,drive,credentials,requireValue,PublicError,inbox,directory,recipientKeyFor,spareParts});
-const publications=createPublications({q,db,table,mirror,project,projects,canEdit,drive,credentials,requireValue,PublicError,digest,repairs});
+const publications=createPublications({q,db,table,mirror,tenant,project,projects,canEdit,drive,credentials,requireValue,PublicError,digest,repairs});
 
 async function administration(user:any,action:string,req:Request) {
   admin(user);
@@ -618,7 +618,7 @@ Deno.serve(async(req:Request)=>{
   try {
     const url = new URL(req.url);
     const pathname=url.pathname.replace(/^.*\/mobile-api(?:-v2)?(?=\/|$)/,'').replace(/\/$/,'')||'/';
-    if(pathname==='/health') return response({status:'ok',protocol:2,features:['inbox','maintenance-reports','account-administration','plan-edit-levels','plan-edit-sectors','maintenance-defects','defect-repairs','live-auto-save','sheet-delta','spare-parts']});
+    if(pathname==='/health') return response({status:'ok',protocol:2,features:['inbox','maintenance-reports','account-administration','plan-edit-levels','plan-edit-sectors','maintenance-defects','defect-repairs','live-auto-save','sheet-delta','spare-parts','plan-tombstones']});
     if(pathname==='/auth/login'&&req.method==='POST') {
       const data=await body(req);
       requireValue(typeof data.identifier==='string'&&typeof data.password==='string'&&data.password.length<=256,'Ingresa usuario y contraseña.');
@@ -730,7 +730,7 @@ Deno.serve(async(req:Request)=>{
       return response(await spareParts.movements(user,spareMoves[1]));
     }
     if(pathname==='/auth/logout'&&req.method==='POST') {await q('DELETE FROM app_mobile.sessions WHERE id=$1::uuid',[session.id]);return response({logged_out:true});}
-    if(pathname==='/projects'&&req.method==='GET') return response({projects:await projects(user)});
+    if(pathname==='/projects'&&req.method==='GET') return response(await projectsWithMeta(user,{verifyDrive:url.searchParams.get('refresh')==='1'||url.searchParams.get('verify')==='1'}));
     if(pathname==='/catalog'&&req.method==='GET') return response(await pieceCatalog(user));
     const edit=/^\/projects\/([A-Za-z0-9_-]+)\/permissions$/.exec(pathname);
     if(edit&&['GET','POST'].includes(req.method)) return response(await editGrants(user,edit[1],req));

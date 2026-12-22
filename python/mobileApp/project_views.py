@@ -136,9 +136,16 @@ def public_cloud_error(message):
 
 
 def local_copy_data(kind, plan, user):
+    marker_count = getattr(plan, 'marker_count', None)
+    if marker_count is None and kind == 'pdf' and hasattr(plan, 'markers'):
+        try:
+            marker_count = plan.markers.count()
+        except Exception:
+            marker_count = None
     return {
         'plan_id': plan.pk, 'kind': kind, 'name': plan.name,
         'auto_save': bool(plan.auto_save),
+        'marker_count': marker_count,
         'permissions': capabilities(user, plan),
         'cloud_key': plan.cloud_key, 'cloud_origin': getattr(plan, 'cloud_origin', ''),
         'detail_url': reverse('detail_pdf' if kind == 'pdf' else 'plan_detail', args=[plan.pk]),

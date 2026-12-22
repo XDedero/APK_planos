@@ -77,7 +77,7 @@ function createHarness() {
     }
     if (s.includes('FROM "tenant_') && s.includes('mobileApp_pdfplan"') && s.includes('WHERE cloud_key=$1 OR')) {
       const p = state.pdfplans.find(row => row.cloud_key === args[0] || (row.cloud_origin === args[1] && !row.draft_of_id));
-      return p ? [p] : [];
+      return p ? [{ ...p, source: p.source || '', has_saved: Boolean(p.has_saved) }] : [];
     }
     if (s.startsWith('SELECT id, page, x, y, label')) {
       return state.pdfmarkers.filter(m => m.plan_id === args[0]);
@@ -86,9 +86,10 @@ function createHarness() {
       const hasAutoSave = s.includes('auto_save');
       const p = {
         id: ++state.nextId, name: args[0], size: args[1], pages: args[2], imported_by_id: args[3],
-        cloud_key: args[4], cloud_origin: args[5], cloud_workbook_version: args[6],
-        owner_username: args[7], display_settings: args[8], sectors: args[9],
-        auto_save: hasAutoSave ? Boolean(args[10]) : false,
+        cloud_key: args[4], cloud_origin: '', cloud_workbook_version: args[5],
+        owner_username: args[6], display_settings: args[7], sectors: args[8],
+        auto_save: hasAutoSave ? Boolean(args[9]) : false,
+        source: '', has_saved: false,
         draft_of_id: null,
       };
       state.pdfplans.push(p);
@@ -568,7 +569,7 @@ test('dropped DXF schema works without cad_plan_id or mobileApp_plan/motor table
       return [];
     }
     if (s.includes('information_schema.columns')) return [{ column_name: 'auto_save' }, { column_name: 'sector_id' }];
-    if (s.startsWith('SELECT id, cloud_key, workbook_id FROM')) return pdfPlans;
+    if (s.startsWith('SELECT id, cloud_key, workbook_id')) return pdfPlans;
     if (s.startsWith('UPDATE') && s.includes('mobileApp_pdfplan"')) {
       updatedBaseStates.push(args[11]);
       return [];
@@ -625,4 +626,27 @@ test('dropped DXF schema works without cad_plan_id or mobileApp_plan/motor table
 
   const snap = await inbox.snapshot(workerUser, 3);
   assert.ok(Array.isArray(snap.items));
+});
+
+test('syncPublishedProject keeps cloud_origin empty for source-less stubs and preserves it for real PWA plans', async () => {
+  const {state, db, repairs} = createHarness();
+  state.hasPlanAutoSave = true;
+  const manifest = {
+    format: 'motor-plan-project', version: 3, kind: 'pdf', name: 'Nuevo Desde APK',
+    owner_username: 'company_owner', auto_save: true, sectors: [], display_settings: {}, markers: [],
+  };
+  const op = {entity: 'project_stub_test', payload: {name: 'Nuevo Desde APK', owner_username: 'company_owner', manifest, pages: [{width: 600, height: 800}], files: {source: {size: 100}}}};
+  await db.begin(tx => repairs.syncPublishedProject(ownerUser, tx, op, {source: {id: 'pdf_stub_1'}, workbook: {id: 'wb_stub_1'}}, 'rev_1'));
+  assert.equal(state.pdfplans[0].cloud_origin, '');
+  assert.equal(state.pdfplans[0].cloud_key, 'project_stub_test');
+
+  // Simulate an old broken ghost row with source='' and stale cloud_origin='pdf_stub_1'.
+  state.pdfplans[0].cloud_origin = 'pdf_stub_1';
+  await db.begin(tx => repairs.syncPublishedProject(ownerUser, tx, op, {source: {id: 'pdf_stub_1'}, workbook: {id: 'wb_stub_1'}}, 'rev_2'));
+  assert.equal(state.pdfplans[0].cloud_origin, '');
+
+  // When a real source exists in PWA, cloud_origin is preserved.
+  state.pdfplans[0].source = 'plans/real.pdf';
+  await db.begin(tx => repairs.syncPublishedProject(ownerUser, tx, op, {source: {id: 'pdf_stub_1'}, workbook: {id: 'wb_stub_1'}}, 'rev_3'));
+  assert.equal(state.pdfplans[0].cloud_origin, 'pdf_stub_1');
 });

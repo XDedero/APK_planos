@@ -20,6 +20,19 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
   }
 
   const knownTables = new Set();
+  const noticeCreatedAtCache = new Map();
+
+  async function hasNotificationCreatedAt(user, tx) {
+    if (inbox?.hasCreatedAtColumn) {
+      return inbox.hasCreatedAtColumn(user, tx);
+    }
+    const schema = tenant(user);
+    if (!noticeCreatedAtCache.has(schema)) {
+      const rows = await query(tx, "SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='mobileApp_maintenancenotification' AND column_name='created_at'", [schema]);
+      noticeCreatedAtCache.set(schema, Boolean(rows?.length));
+    }
+    return noticeCreatedAtCache.get(schema);
+  }
 
   async function hasTable(user, name, tx) {
     const key = `${tenant(user)}:${name}`;
@@ -451,10 +464,11 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
              senderId, target.id, senderName, assigneeName]);
           repairId = row.repair_id;
         }
+        const withCreatedAt = await hasNotificationCreatedAt(user, tx);
         await tx.unsafe(`INSERT INTO ${model(user, 'maintenancenotification')}
           (kind, repair_id, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
-           plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state)
-          VALUES ($1, $2::uuid, $3, NULL, '', NULL, NULL, NULL, (${dates})::date, $4, $5, '', $6, $7, '', $8, false, 'pending')`,
+           plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state${withCreatedAt ? ', created_at' : ''})
+          VALUES ($1, $2::uuid, $3, NULL, '', NULL, NULL, NULL, (${dates})::date, $4, $5, '', $6, $7, '', $8, false, 'pending'${withCreatedAt ? ', now()' : ''})`,
           [repairId ? 'repair' : 'defect', repairId, target.id, change.planName, change.buttonName, senderName, message, row.value]);
         touched.add(target.id);
       }
@@ -642,18 +656,19 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
 
       const today = await todaySantiago(tx);
       const noticesTable = model(user, 'maintenancenotification');
+      const withCreatedAt = await hasNotificationCreatedAt(user, tx);
       await tx.unsafe(`DELETE FROM ${noticesTable} WHERE repair_id=$1::uuid AND kind='inspect'`, [task.id]);
       for (const reviewer of reviewers) {
         await tx.unsafe(`INSERT INTO ${noticesTable}
           (kind, repair_id, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
-           plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state)
-          VALUES ('inspect', $1::uuid, $2, NULL, '', NULL, NULL, NULL, $3::date, $4, $5, '', '', $6, '', '', false, 'pending')`,
+           plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state${withCreatedAt ? ', created_at' : ''})
+          VALUES ('inspect', $1::uuid, $2, NULL, '', NULL, NULL, NULL, $3::date, $4, $5, '', '', $6, '', '', false, 'pending'${withCreatedAt ? ', now()' : ''})`,
           [task.id, reviewer.id, today, task.plan_name, task.button_name,
            `${task.assignee_name} solicita validar el arreglo de ${task.piece}.`]);
       }
 
       const updated = await tx.unsafe(`UPDATE ${noticesTable}
-        SET day=$2::date, message=$3, push_state='pending'
+        SET day=$2::date, message=$3, push_state='pending'${withCreatedAt ? ', created_at=now()' : ''}
         WHERE repair_id=$1::uuid AND kind='repair'`,
         [task.id, today, `Arreglo de ${task.piece} enviado a revisión.`]);
       void updated;
@@ -825,21 +840,22 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
             await tx.unsafe(`DELETE FROM ${notices} WHERE maintenance_key=$1::uuid AND NOT button_deleted
               AND kind IN ('alert','reminder','retry')`, [task.maintenance_key]);
             const today = await todaySantiago(tx);
+            const withCreatedAt = await hasNotificationCreatedAt(user, tx);
             for (const recipient of [...affected].sort()) {
               const msg = String(recipient) === String(task.assignee_id)
                 ? `Tu mantención fue aceptada con éxito. ${task.button_name} · Plano ${current.plan_name}.`
                 : '';
               const updated = await tx.unsafe(`UPDATE ${notices}
                 SET responsible_id=$3, responsible_name=$4, last_maintenance=$5::date, due_date=$6::date,
-                    day=$7::date, plan_name=$8, button_name=$9, button_deleted=false, message=$10, push_state='pending'
+                    day=$7::date, plan_name=$8, button_name=$9, button_deleted=false, message=$10, push_state='pending'${withCreatedAt ? ', created_at=now()' : ''}
                 WHERE kind='confirmed' AND maintenance_key=$1::uuid AND recipient_id=$2 RETURNING id`,
                 [task.maintenance_key, recipient, task.assignee_id, task.assignee_name, task.performed_day, nextDue,
                  today, current.plan_name, task.button_name, msg]);
               if (!updated.length) {
                 await tx.unsafe(`INSERT INTO ${notices}
                   (kind, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
-                   plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state)
-                  VALUES ('confirmed', $1, $2, $3, $4::uuid, $5::date, $6::date, $7::date, $8, $9, '', '', $10, '', '', false, 'pending')
+                   plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state${withCreatedAt ? ', created_at' : ''})
+                  VALUES ('confirmed', $1, $2, $3, $4::uuid, $5::date, $6::date, $7::date, $8, $9, '', '', $10, '', '', false, 'pending'${withCreatedAt ? ', now()' : ''})
                   ON CONFLICT DO NOTHING`,
                   [recipient, task.assignee_id, task.assignee_name, task.maintenance_key, task.performed_day, nextDue,
                    today, current.plan_name, task.button_name, msg]);
@@ -884,16 +900,16 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
               RETURNING recipient_id`,
               [task.plan_name, task.button_name, `%· ${task.piece} ·%`]);
         if (task.assignee_id) {
+          const withCreatedAt = await hasNotificationCreatedAt(user, tx);
           await tx.unsafe(`INSERT INTO ${notices}
             (kind, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
-             plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state)
-            VALUES ('general', $1, NULL, '', NULL, NULL, NULL, $2::date, '', '', '', $3, $4, 'Arreglo confirmado', '', false, 'pending')`,
+             plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state${withCreatedAt ? ', created_at' : ''})
+            VALUES ('general', $1, NULL, '', NULL, NULL, NULL, $2::date, '', '', '', $3, $4, 'Arreglo confirmado', '', false, 'pending'${withCreatedAt ? ', now()' : ''})`,
             [task.assignee_id, today, reviewerName, `Arreglo de ${task.piece} confirmado por ${reviewerName}.`]);
         }
         affectedIds.push(...defectRows.map(r => r.recipient_id).filter(Boolean));
       } else {
-        const [hasCreatedAt] = await tx.unsafe("SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='mobileApp_maintenancenotification' AND column_name='created_at'", [tenant(user)]);
-        const createdAtSql = hasCreatedAt ? ', created_at=now()' : '';
+        const createdAtSql = await hasNotificationCreatedAt(user, tx) ? ', created_at=now()' : '';
         await tx.unsafe(`UPDATE ${notices} SET day=$2::date, message=$3, push_state='pending'${createdAtSql}
           WHERE repair_id=$1::uuid AND kind='repair'`,
           [task.id, today, `Arreglo de ${task.piece} rechazado por ${reviewerName}.`]);
@@ -926,10 +942,11 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       await tx.unsafe(`DELETE FROM ${notices} WHERE repair_id=$1::uuid`, [task.id]);
       if (task.assigned_by_id) {
         const today = await todaySantiago(tx);
+        const withCreatedAt = await hasNotificationCreatedAt(user, tx);
         await tx.unsafe(`INSERT INTO ${notices}
           (kind, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
-           plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state)
-          VALUES ('general', $1, NULL, '', NULL, NULL, NULL, $2::date, '', '', '', $3, $4, 'Solicitud de arreglo eliminada', '', false, 'pending')`,
+           plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state${withCreatedAt ? ', created_at' : ''})
+          VALUES ('general', $1, NULL, '', NULL, NULL, NULL, $2::date, '', '', '', $3, $4, 'Solicitud de arreglo eliminada', '', false, 'pending'${withCreatedAt ? ', now()' : ''})`,
           [task.assigned_by_id, today, task.assignee_name,
            `${task.assignee_name} declinó el arreglo de ${task.piece} en ${task.button_name} del plano ${task.plan_name}.`]);
       }

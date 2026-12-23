@@ -60,6 +60,20 @@ export function createSpareParts({db, q, table, tenant, requireValue: check, inb
   const query = (tx, text, args = []) => tx ? tx.unsafe(text, args) : q(text, args);
   const knownTables = new Set();
   const knownUsedPartsCol = new Set();
+  const knownNoticeCreatedAt = new Map();
+
+  async function hasNotificationCreatedAt(user, tx) {
+    if (inbox?.hasCreatedAtColumn) {
+      return inbox.hasCreatedAtColumn(user, tx);
+    }
+    const schema = tenant(user);
+    if (!knownNoticeCreatedAt.has(schema)) {
+      const rows = await query(tx, `SELECT 1 FROM information_schema.columns
+        WHERE table_schema=$1 AND table_name='mobileApp_maintenancenotification' AND column_name='created_at'`, [schema]);
+      knownNoticeCreatedAt.set(schema, Boolean(rows?.length));
+    }
+    return knownNoticeCreatedAt.get(schema);
+  }
 
   async function hasTables(user, tx) {
     const schema = tenant(user);
@@ -179,11 +193,12 @@ export function createSpareParts({db, q, table, tenant, requireValue: check, inb
           const kindLabel = part.is_mandatory ? 'Obligatorio' : 'No obligatorio';
           const message = `El repuesto "${part.name}" (${kindLabel}) tiene ${part.stock} unidad(es) disponible(s) (límite configurado: ${part.min_stock}).`;
           if (adminIds.length) {
+            const withCreatedAt = await hasNotificationCreatedAt(user, tx);
             await query(tx, `INSERT INTO ${model(user, 'maintenancenotification')}
               (kind, spare_part_id, recipient_id, responsible_id, responsible_name, maintenance_key,
-               day, plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state)
+               day, plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state${withCreatedAt ? ', created_at' : ''})
               SELECT 'low_stock', $1::bigint, target, NULL, '', NULL, (${dates})::date,
-                     'Inventario de repuestos', $2, $3, '', $4, $5, '', false, 'pending'
+                     'Inventario de repuestos', $2, $3, '', $4, $5, '', false, 'pending'${withCreatedAt ? ', now()' : ''}
               FROM unnest($6::bigint[]) AS target`,
               [part.id, String(part.name || '').slice(0, 255), categoryName, message, title, adminIds]);
             for (const id of adminIds) touched.add(id);

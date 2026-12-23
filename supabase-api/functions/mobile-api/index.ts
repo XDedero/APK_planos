@@ -575,7 +575,7 @@ async function pieceCatalog(user:any) {
   const deletedIds=deleted.map((row:any)=>row.id);
   return {file:id,index,deleted:deletedIds,revision:await digest(JSON.stringify([id,index,deletedIds]))};
 }
-const spareParts=createSpareParts({db,q,table,tenant,requireValue,inbox:{touch:(user:any,ids:any,tx?:any)=>inbox.touch(user,ids,tx)}});
+const spareParts=createSpareParts({db,q,table,tenant,requireValue,inbox:{touch:(user:any,ids:any,tx?:any)=>inbox.touch(user,ids,tx),hasCreatedAtColumn:(user:any,tx?:any)=>inbox.hasCreatedAtColumn(user,tx)}});
 const inbox=createInbox({q,db,table,tenant,userId,drive,credentials,requireValue,spareParts});
 const repairs=createRepairs({db,q,table,tenant,drive,credentials,requireValue,PublicError,inbox,directory,recipientKeyFor,spareParts});
 const publications=createPublications({q,db,table,mirror,tenant,project,projects,canEdit,drive,credentials,requireValue,PublicError,digest,repairs});

@@ -320,7 +320,8 @@ with tempfile.TemporaryDirectory(prefix='planos-inbox-smoke-', ignore_cleanup_er
             {'name': 'images', 'file': empty_up.name, 'filename': '', 'type': 'application/octet-stream'},
         ],
     }
-    maint_res = json.loads(engine.dispatch(json.dumps(maint_req)))
+    with patch('android_runtime.publication.synchronize', return_value={'retry': True, 'syncing': False, 'count': 1}):
+        maint_res = json.loads(engine.dispatch(json.dumps(maint_req)))
     assert maint_res['status'] in (200, 202), maint_res
 
     empty_up2 = engine.upload_root() / '00000000000000000000000000000002'

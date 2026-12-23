@@ -55,6 +55,22 @@ def prepare_item(item, user_pk=None):
         item['latest'].setdefault('used_parts', [])
     item.setdefault('button_category_id', '')
     item.setdefault('button_category_name', '')
+    if user_pk is not None:
+        is_resp = (
+            item.get('is_responsible') is True
+            or (
+                'is_responsible' not in item
+                and bool(
+                    item.get('can_submit')
+                    or item.get('awaiting_review')
+                    or item.get('needs_supervisor')
+                )
+            )
+        )
+        if is_resp:
+            item['responsible_id'] = user_pk
+        elif 'is_responsible' in item or item.get('kind') in ('alert', 'reminder', 'retry'):
+            item['responsible_id'] = None
     if item.get('repair'):
         repair = item['repair']
         if isinstance(repair.get('performed_on'), str) and repair['performed_on']:
@@ -270,6 +286,7 @@ def _build_inbox_context(request, raw_data, *, page_number=None, review_page_num
         prepare_item(item, request.user.pk)
         if 'notice:' + str(item['pk']) in queued:
             item['awaiting_review'] = True
+            item['responsible_id'] = request.user.pk
         if item.get('repair') and 'repair:' + str(item['repair']['id']) in queued_repairs:
             item['repair']['status'] = 'review'
             item['message'] = 'Arreglo guardado en este dispositivo. Se enviará cuando haya conexión.'
@@ -404,6 +421,7 @@ def compose(request):
 def submit(request, notification_id):
     from mobileApp.maintenance_assignments import can_report
     from mobileApp.spare_parts import parse_parts_payload
+    from .publication import schedule, synchronize
 
     if not can_report(request.user):
         return JsonResponse({'error': 'No puedes enviar esta mantención.'}, status=403)
@@ -423,7 +441,7 @@ def submit(request, notification_id):
             try:
                 for photo in photos:
                     paths.append(default_storage.save(f'reports/{uuid4().hex}.jpg', ContentFile(photo)))
-                PendingOperation.objects.create(entity=entity, kind='maintenance', payload={
+                operation = PendingOperation.objects.create(entity=entity, kind='maintenance', payload={
                     'notice_id': notification_id, 'title': title, 'description': description, 'images': paths,
                     'used_parts': [{'spare_part_id': pid, 'quantity': qty} for pid, qty in used_parts],
                     'company_id': identity['company_id'], 'principal_id': identity['principal_id'],
@@ -432,10 +450,23 @@ def submit(request, notification_id):
                 for path in paths:
                     default_storage.delete(path)
                 raise
-            from .publication import schedule
-            transaction.on_commit(schedule)
     except ValidationError as exc:
         return JsonResponse({'error': ' '.join(exc.messages)}, status=400)
+    except ValueError as exc:
+        return JsonResponse({'error': str(exc)}, status=401)
+
+    synchronize(only_ids=[operation.pk])
+    operation.refresh_from_db()
+    if operation.state == 'done':
+        messages.success(request, 'Mantención enviada a revisión.')
+        return JsonResponse({'url': reverse('notifications')})
+    if operation.state == 'conflict':
+        error_message = operation.error or 'No se pudo enviar el informe de mantención.'
+        for path in operation.payload.get('images', []):
+            default_storage.delete(path)
+        operation.delete()
+        return JsonResponse({'error': error_message}, status=409)
+    schedule()
     messages.success(request, 'Informe guardado en este dispositivo. Se enviará cuando haya conexión.')
     return JsonResponse({'url': reverse('notifications')}, status=202)
 

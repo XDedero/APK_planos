@@ -57,6 +57,13 @@
     if (form.dataset.sending) return;
     form.dataset.sending = 'true';
     const body = new FormData(form, event.submitter);
+    if (event.submitter?.name && !body.has(event.submitter.name)) {
+      body.append(event.submitter.name, event.submitter.value || '');
+    }
+    const originalLabels = new Map();
+    for (const button of form.querySelectorAll('button[type="submit"]')) {
+      originalLabels.set(button, button.textContent);
+    }
     const status = document.createElement('p');
     status.className = 'text-danger small mb-0 mt-2';
     status.setAttribute('role', 'alert');
@@ -117,7 +124,10 @@
         status.textContent = error.message;
         form.append(status);
       }
-      for (const button of form.querySelectorAll('button[type="submit"]')) button.disabled = false;
+      for (const button of form.querySelectorAll('button[type="submit"]')) {
+        button.disabled = false;
+        if (originalLabels.has(button)) button.textContent = originalLabels.get(button);
+      }
     } finally {
       delete form.dataset.sending;
     }

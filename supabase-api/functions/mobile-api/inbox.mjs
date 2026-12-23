@@ -364,6 +364,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
             }
           }
         }
+        item.is_responsible = row.responsible_id != null && String(row.responsible_id) === String(uid);
         items.push(item);
       }
       const eventParts = [row.id, row.kind, row.day, row.last_maintenance, row.due_date];
@@ -437,10 +438,11 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
             push_state=CASE WHEN due_date IS DISTINCT FROM $4::date OR last_maintenance IS DISTINCT FROM $3::date THEN 'pending' ELSE push_state END
             WHERE kind='alert' AND maintenance_key=$1 AND recipient_id=$2 AND NOT button_deleted
             AND (day < $5::date OR due_date IS DISTINCT FROM $4::date OR last_maintenance IS DISTINCT FROM $3::date) RETURNING id`,args);
+          const withCreatedAt = await hasCreatedAtColumn(user, tx);
           if(!changed.length) changed=await tx.unsafe(`INSERT INTO ${notices}
             (maintenance_key,recipient_id,responsible_id,last_maintenance,due_date,day,plan_name,button_name,category_name,
-             responsible_name,kind,sender_name,message,title,description,button_deleted,push_state)
-            VALUES ($1,$2,$2,$3,$4,$5,$6,$7,$8,$9,$10,'','','','',false,'pending') ON CONFLICT DO NOTHING RETURNING id`,
+             responsible_name,kind,sender_name,message,title,description,button_deleted,push_state${withCreatedAt ? ',created_at' : ''})
+            VALUES ($1,$2,$2,$3,$4,$5,$6,$7,$8,$9,$10,'','','','',false,'pending'${withCreatedAt ? ',now()' : ''}) ON CONFLICT DO NOTHING RETURNING id`,
             [...args,type]);
           if(changed.length) await touch(user,[uid],tx);
         });
@@ -548,10 +550,11 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
   }
 
   async function insertNotice(user, tx, kind, recipient, value, message, reportId = null) {
+    const withCreatedAt = await hasCreatedAtColumn(user, tx);
     await query(tx, `INSERT INTO ${model(user,'maintenancenotification')}
       (kind,recipient_id,responsible_id,responsible_name,maintenance_key,last_maintenance,due_date,day,
-       plan_name,button_name,category_name,sender_name,message,title,description,button_deleted,push_state,review_report_id)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,(${dates})::date,$8,$9,'','',$10,$11,$12,false,'pending',$13)
+       plan_name,button_name,category_name,sender_name,message,title,description,button_deleted,push_state,review_report_id${withCreatedAt ? ',created_at' : ''})
+      VALUES ($1,$2,$3,$4,$5,$6,$7,(${dates})::date,$8,$9,'','',$10,$11,$12,false,'pending',$13${withCreatedAt ? ',now()' : ''})
       ON CONFLICT DO NOTHING`, [kind, recipient, value.submitted_by_id, value.responsible_name, value.maintenance_key,
       value.last_maintenance, value.due_date, value.plan_name, value.button_name, message,
       kind === 'confirmed' ? value.title : '', kind === 'confirmed' ? value.description : '', reportId]);
@@ -623,10 +626,10 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
         check(matches(current,report),'Cambió la programación. Rechaza el informe para cerrar la revisión.',409);
         const confirmedParts = spareParts ? await spareParts.confirmUsage(user, {submissionId: report.id}, tx) : [];
         const [next] = await tx.unsafe(`SELECT (CASE $2::text
-            WHEN 'days' THEN $1::date + make_interval(days=>$3)
-            WHEN 'weeks' THEN $1::date + make_interval(weeks=>$3)
-            WHEN 'months' THEN $1::date + make_interval(months=>$3)
-            WHEN 'years' THEN $1::date + make_interval(years=>$3)
+            WHEN 'days' THEN $1::date + make_interval(days=>$3::int)
+            WHEN 'weeks' THEN $1::date + make_interval(weeks=>$3::int)
+            WHEN 'months' THEN $1::date + make_interval(months=>$3::int)
+            WHEN 'years' THEN $1::date + make_interval(years=>$3::int)
           END)::date::text AS due`,[report.performed,current.maintenance_unit,current.maintenance_interval]);
         check(next.due,'La fecha de la próxima mantención no es válida.',409);
         if (spareParts && await spareParts.hasUsedPartsColumn(user, tx)) {
@@ -727,10 +730,11 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
       check(current && await accessToReview(user,uid,notice,tx,current),'Solo un supervisor asignado puede responder.',403);
       const [active] = await tx.unsafe(`SELECT 1 FROM ${table(tenant(user),'auth_user')} WHERE id=$1 AND is_active`,[notice.responsible_id]);
       check(active,'La cuenta responsable ya no está disponible.',409);
+      const withCreatedAt = await hasCreatedAtColumn(user, tx);
       const outgoing=await tx.unsafe(`INSERT INTO ${model(user,'maintenancenotification')}
         (kind,recipient_id,responsible_id,responsible_name,maintenance_key,last_maintenance,due_date,day,
-        plan_name,button_name,category_name,sender_name,message,title,description,button_deleted,push_state,reply_to_id)
-        VALUES ('reply',$1,$1,$2,$3,$4,$5,(${dates})::date,$6,$7,$8,$9,$10,'','',false,'pending',$11) RETURNING id`,
+        plan_name,button_name,category_name,sender_name,message,title,description,button_deleted,push_state,reply_to_id${withCreatedAt ? ',created_at' : ''})
+        VALUES ('reply',$1,$1,$2,$3,$4,$5,(${dates})::date,$6,$7,$8,$9,$10,'','',false,'pending',$11${withCreatedAt ? ',now()' : ''}) RETURNING id`,
         [notice.responsible_id,notice.responsible_name,notice.maintenance_key,current.last_day,current.due_day,
           notice.plan_name,notice.button_name,notice.category_name,displayName(user), message,id]);
       if(outgoing.length) await touch(user,[notice.responsible_id],tx);
@@ -748,13 +752,14 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     const ids = data.all_users === true ? [...valid] : Array.isArray(data.recipients) ? [...new Set(data.recipients)] : [];
     check(ids.length && ids.every(id => valid.has(id)), 'Elige usuarios activos de tu empresa.');
     await db.begin(async tx=>{
+      const withCreatedAt = await hasCreatedAtColumn(user, tx);
       await tx.unsafe(`INSERT INTO ${model(user, 'maintenancenotification')}
-        (kind,recipient_id,responsible_name,day,plan_name,button_name,category_name,sender_name,message,title,description,button_deleted,push_state)
-        SELECT 'general',target, '', (${dates})::date, '', '', '', $2, $3, $4, '', false, 'pending'
+        (kind,recipient_id,responsible_name,day,plan_name,button_name,category_name,sender_name,message,title,description,button_deleted,push_state${withCreatedAt ? ',created_at' : ''})
+        SELECT 'general',target, '', (${dates})::date, '', '', '', $2, $3, $4, '', false, 'pending'${withCreatedAt ? ', now()' : ''}
         FROM unnest($1::bigint[]) AS target`,[ids,displayName(user),message,title]);
       await touch(user,ids,tx);
     });
     return {count: ids.length};
   }
-  return {snapshot, revision, reserve, upload, confirm, decide, evidence, dismiss, confirmDefect, reply, announce, cleanup, button, roles, repairReviewers, mayView, touch};
+  return {snapshot, revision, reserve, upload, confirm, decide, evidence, dismiss, confirmDefect, reply, announce, cleanup, button, roles, repairReviewers, mayView, touch, hasCreatedAtColumn};
 }

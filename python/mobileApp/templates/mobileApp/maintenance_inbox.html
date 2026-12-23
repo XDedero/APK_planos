@@ -142,6 +142,7 @@
     }
     submitting = true;
   });
+  document.addEventListener('planos-inbox-submit-error', () => { submitting = false; });
 
   inbox.addEventListener('change', event => {
     const images = event.target;
@@ -274,7 +275,7 @@
     if (event.persisted) { submitting = false; syncInbox({ initial: true }); }
   });
   window.addEventListener('online', () => syncInbox({ initial: true }));
-  window.setInterval(() => syncInbox(), 15000);
+  window.setInterval(() => syncInbox(), 4000);
   syncInbox({ initial: true });
 </script>
 <script src="{% static 'mobileApp/device-push.js' %}?v={{ asset_version }}" defer></script>

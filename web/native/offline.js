@@ -30,17 +30,33 @@
     if (!matchedRows.length) return 0;
     const pendingState = await window.relOffline.state().catch(() => null);
     const pendingRows = Array.isArray(pendingState?.rows) ? pendingState.rows : [];
+    const normalizePath = (value) => {
+      if (typeof value !== 'string' || !value) return '';
+      try {
+        const base = typeof location !== 'undefined' && location?.href ? location.href : 'http://localhost';
+        return new URL(value, base).pathname;
+      } catch (_) {
+        return value;
+      }
+    };
+    const isProtectedCopy = (row) => {
+      if (row.has_pending_changes === true) return true;
+      if (['pending', 'uploaded', 'partial', 'error'].includes(row.cloud_status)) return true;
+      const rowDetailPath = normalizePath(row.detail_url);
+      return pendingRows.some(op => {
+        if (!op || typeof op !== 'object' || op.state === 'done') return false;
+        const opKey = op.cloud_key || op.entity || '';
+        if (row.cloud_key && opKey && (opKey === row.cloud_key || opKey.endsWith('/' + row.cloud_key))) return true;
+        const opPlanId = op.original_plan_id ?? op.plan_id;
+        if (row.plan_id != null && opPlanId != null && String(opPlanId) === String(row.plan_id)) return true;
+        const opDetail = op.detail_url || op.detail || '';
+        if (row.detail_url && opDetail && (opDetail === row.detail_url || normalizePath(opDetail) === rowDetailPath)) return true;
+        return false;
+      });
+    };
     let removed = 0;
     for (const row of matchedRows) {
-      if (row.has_pending_changes === true
-        || ['pending', 'uploaded', 'partial', 'error'].includes(row.cloud_status)
-        || pendingRows.some(op => op && op.state !== 'done' && (
-          (row.cloud_key && op.entity === row.cloud_key)
-          || (row.plan_id != null && op.plan_id === row.plan_id)
-          || (row.detail_url && (op.detail_url === row.detail_url || op.detail === row.detail_url))
-        ))) {
-        continue;
-      }
+      if (isProtectedCopy(row)) continue;
       try {
         await window.relOffline.clearDownloadedPlan(row);
         removed += 1;

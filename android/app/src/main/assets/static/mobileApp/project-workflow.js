@@ -10,7 +10,8 @@
     let libraryRequestVersion = 0, libraryLoading = false, librarySignature = null;
     let localRows = [], cloudRows = [], deviceRows = [];
     let ownHistory = false;
-    let cloudRequestVersion = 0, cloudLoading = false, cloudLoaded = false, cloudOpening = false, cloudCheckedAt = 0;
+    let cloudRequestVersion = 0, cloudLoading = false, cloudLoaded = false, cloudFailed = false, cloudOpening = false, cloudCheckedAt = 0;
+    let serverCloudMode = null;
     let localCheckedAt = 0;
     let lastCatalogRevision = '';
     const cloudMessages = {
@@ -1382,6 +1383,27 @@
     async function openListing() { await window.planExcel?.openListings(); }
     async function configureListing() { await window.planExcel?.listings(); }
 
+    async function isOpenPlanProtectedFromDeletion(plan) {
+        if (!plan) return false;
+        if (['pending', 'error'].includes(plan.cloud_status)) return true;
+        if (Boolean(plan._projectDirty)) return true;
+        if (Boolean(plan._fromOfflineCache)) return true;
+        if (Boolean(window.relOffline?.liveSending)) return true;
+        const offlineState = await window.relOffline?.state?.().catch(() => null);
+        const rows = Array.isArray(offlineState?.rows) ? offlineState.rows : [];
+        const planKey = plan.cloud_key || '';
+        const planId = plan.original_plan_id || plan.id;
+        return rows.some(row => {
+            if (!row || typeof row !== 'object' || row.state === 'done') return false;
+            const rowKey = row.cloud_key || row.entity || '';
+            if (planKey && rowKey && (rowKey === planKey || rowKey.endsWith('/' + planKey))) return true;
+            const rowPlanId = row.original_plan_id ?? row.plan_id;
+            if (planId != null && rowPlanId != null && String(rowPlanId) === String(planId)) return true;
+            if (plan.detail_url && (row.detail === plan.detail_url || row.projectDetail === plan.detail_url || row.detail_url === plan.detail_url)) return true;
+            return false;
+        });
+    }
+
     async function listSaved({ quiet = false, statusOnly = false } = {}) {
         const userId = appState.user?.id;
         if (!userId) return;
@@ -1402,26 +1424,16 @@
         try {
             const data = await request(`/api/projects/?${parameters}`);
             if (version !== libraryRequestVersion || appState.user?.id !== userId) return;
+            if (typeof data.cloud_mode === 'boolean') serverCloudMode = data.cloud_mode;
             syncUserDeletePermission(data.can_delete_plans);
             const missing = Object.entries(data.availability || {}).filter(([, state]) => state.exists === false);
             if (missing.length && !isBusy() && !window.relOffline?.syncing) {
-                const pendingRows = (await window.relOffline?.state().catch(() => null))?.rows || [];
-                if (version !== libraryRequestVersion || appState.user?.id !== userId) return;
                 for (const [kind, state] of missing) {
                     const workflow = kind === 'pdf' ? window.pdfWorkflow : window.planWorkflow;
                     const currentPlan = workflow?.currentPlan;
                     if (!currentPlan || (currentPlan.original_plan_id || currentPlan.id) !== state.id) continue;
                     if ((!currentPlan.saved_at && !currentPlan.cloud_origin)
-                        || ['pending', 'error'].includes(currentPlan.cloud_status)
-                        || currentPlan._projectDirty
-                        || currentPlan._fromOfflineCache
-                        || window.relOffline?.liveSending
-                        || pendingRows.some(row => row && row.state !== 'done' && (
-                            row.detail === currentPlan.detail_url
-                            || row.projectDetail === currentPlan.detail_url
-                            || (currentPlan.cloud_key && row.entity === currentPlan.cloud_key)
-                            || (currentPlan.id != null && row.plan_id === (currentPlan.original_plan_id || currentPlan.id))
-                        ))) continue;
+                        || (await isOpenPlanProtectedFromDeletion(currentPlan))) continue;
                     workflow.removeDeleted(state.id, {
                         cloud_key: currentPlan.cloud_key,
                         cloud_origin: currentPlan.cloud_origin,
@@ -1430,7 +1442,9 @@
                     status('Este plano fue eliminado de la aplicación.', false, kind);
                 }
             }
-            if (!statusOnly) byId('savedCountBadge').textContent = data.plans.length;
+            if (!statusOnly && (ownHistory || cloudLoaded || (cloudFailed && serverCloudMode === false))) {
+                byId('savedCountBadge').textContent = ownHistory ? data.plans.length : libraryRows().length;
+            }
             const currentSaved = data.plans.find(saved => saved.kind === active?.kind && saved.plan_id === (active?.plan.original_plan_id || active?.plan.id));
             if (currentSaved && !saving && (!active.plan.saved_at || Date.parse(currentSaved.date) >= Date.parse(active.plan.saved_at))) {
                 const current = active;
@@ -1539,8 +1553,8 @@
                     match.copies.push(copy);
                 }
             } else {
-                if (!ownHistory && cloudLoaded && !uploadingStatus(copy)) {
-                    if (copy.cloud_origin || cloudRows.length > 0) continue;
+                if (!ownHistory && !uploadingStatus(copy)) {
+                    if (cloudLoaded || !cloudFailed || serverCloudMode !== false) continue;
                 }
                 entries.push({ name: copy.name, cloud: null, copies: [copy] });
             }
@@ -1576,11 +1590,19 @@
             return;
         }
         const rows = libraryRows();
-        const signature = JSON.stringify([rows, offline, Boolean(appState.user?.permissions?.can_delete_pdf_plan)]);
+        const awaitingCloud = !ownHistory && !cloudLoaded && !cloudFailed;
+        const cloudErrorWithoutRows = !ownHistory && cloudFailed && serverCloudMode !== false && !rows.length;
+        const signature = JSON.stringify([rows, offline, awaitingCloud, cloudErrorWithoutRows, Boolean(appState.user?.permissions?.can_delete_pdf_plan)]);
         if (signature === librarySignature) return;
         librarySignature = signature;
         container.replaceChildren();
-        if (!rows.length) container.textContent = 'No hay planos para mostrar con estos filtros.';
+        if (!rows.length) {
+            container.textContent = awaitingCloud
+                ? 'Cargando planos guardados…'
+                : cloudErrorWithoutRows
+                    ? 'No se pudo consultar la lista de la nube. Pulsa «Actualizar lista» para reintentar.'
+                    : 'No hay planos para mostrar con estos filtros.';
+        }
         for (const entry of rows) {
             const { copies, cloud, name } = entry;
             const local = copies[0];
@@ -1618,6 +1640,9 @@
                 row.append(remove);
             }
             container.append(row);
+        }
+        if (!ownHistory && cloudLoaded && !byId('savedCloudDate')?.value) {
+            byId('savedCountBadge').textContent = rows.length;
         }
         update();
     }
@@ -1740,7 +1765,7 @@
         ownHistory = mine && Boolean(appState.user?.permissions?.can_history);
         libraryRequestVersion++;
         cloudRequestVersion++;
-        localRows = []; cloudRows = []; deviceRows = []; cloudLoaded = false; librarySignature = null;
+        localRows = []; cloudRows = []; deviceRows = []; cloudLoaded = false; cloudFailed = false; librarySignature = null;
         byId('savedCloudDate').value = '';
         byId('modalSavedPlans').querySelector('.modal-title').textContent = ownHistory ? 'Historial de mis planos' : 'Planos guardados';
         byId('cloudProjectsStatus').textContent = '';
@@ -1751,15 +1776,8 @@
             renderLibrary();
             return;
         }
-        if (!ownHistory) {
-            const cachedCloud = readCachedCloudRows(appState.user?.id);
-            if (cachedCloud?.length) {
-                cloudRows = cachedCloud;
-                renderLibrary();
-            }
-        }
         listSaved();
-        if (!ownHistory) showCloudProjects({ quiet: cloudRows.length > 0 });
+        if (!ownHistory) showCloudProjects({ quiet: false, force: true });
     }
     async function showCloudProjects({ quiet = false, force = false, modal = false } = {}) {
         const user = appState.user?.id;
@@ -1787,31 +1805,21 @@
                 await window.relOffline?.purgeByTombstones?.(tombstones);
                 deviceRows = deviceRows.filter(item => !isDeletedItem(item));
                 const openPlanRef = window.pdfWorkflow?.currentPlan;
-                if (openPlanRef && !deleting && isDeletedItem(openPlanRef)) {
-                    const pendingRows = (await window.relOffline?.state().catch(() => null))?.rows || [];
+                if (openPlanRef && !deleting && isDeletedItem(openPlanRef) && !(await isOpenPlanProtectedFromDeletion(openPlanRef))) {
                     const openPlanId = openPlanRef.original_plan_id || openPlanRef.id;
-                    const openPlanProtected = ['pending', 'error'].includes(openPlanRef.cloud_status)
-                        || Boolean(openPlanRef._projectDirty)
-                        || Boolean(openPlanRef._fromOfflineCache)
-                        || Boolean(window.relOffline?.liveSending)
-                        || pendingRows.some(row => row && row.state !== 'done' && (
-                            (openPlanRef.cloud_key && row.entity === openPlanRef.cloud_key)
-                            || (openPlanId != null && row.plan_id === openPlanId)
-                        ));
-                    if (!openPlanProtected) {
-                        window.pdfWorkflow.removeDeleted(openPlanId, {
-                            cloud_key: openPlanRef.cloud_key,
-                            cloud_origin: openPlanRef.cloud_origin,
-                        });
-                        window.planExcel?.reset();
-                        status('Este plano fue eliminado desde otro dispositivo.', false);
-                    }
+                    window.pdfWorkflow.removeDeleted(openPlanId, {
+                        cloud_key: openPlanRef.cloud_key,
+                        cloud_origin: openPlanRef.cloud_origin,
+                    });
+                    window.planExcel?.reset();
+                    status('Este plano fue eliminado desde otro dispositivo.', false);
                 }
             }
             const revChanged = Boolean(catalog_revision && catalog_revision !== lastCatalogRevision);
             if (catalog_revision) lastCatalogRevision = catalog_revision;
             cloudRows = plans;
             cloudLoaded = true;
+            cloudFailed = false;
             writeCachedCloudRows(user, plans);
             feedback.textContent = '';
             renderLibrary();
@@ -1821,7 +1829,11 @@
                 await listSaved({ quiet: true });
             }
         } catch (error) {
-            if (appState.user?.id === user && version === cloudRequestVersion) feedback.textContent = error.message;
+            if (appState.user?.id === user && version === cloudRequestVersion) {
+                cloudFailed = true;
+                feedback.textContent = error.message;
+                renderLibrary();
+            }
         } finally {
             cloudLoading = false;
             control.disabled = false;
@@ -1845,6 +1857,7 @@
         cloudRequestVersion++;
         cloudRows = [];
         cloudLoaded = false;
+        cloudFailed = false;
         localRows = [];
         deviceRows = [];
         librarySignature = null;

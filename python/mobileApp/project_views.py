@@ -237,11 +237,13 @@ def saved_projects(request):
             rev, arch = live_states.get((kind, state['id']), (0, 0))
             state['live_revision'] = rev
             state['live_archived_revision'] = arch
+    from django.conf import settings
     # Check working plans as well as saved copies: a newly imported plan is
     # intentionally absent from the library until the user saves it.
     return JsonResponse({'plans': [saved_data(saved, request.user, live_states) for saved in project_list
                                   if can_access_plan(request.user, saved.pdf_plan if saved.pdf_plan_id else saved.cad_plan)],
                          'cached': [] if mine or status_only else cached_projects(request.user), 'availability': availability,
+                         'cloud_mode': bool(settings.PLANOS_CLOUD_MODE or getattr(settings, 'PLANOS_ANDROID', False)),
                          'can_delete_plans': user_can_delete_plans(request.user)})
 
 
@@ -583,10 +585,14 @@ def delete_cloud_project(request, pdf_id):
     except (CloudUnavailable, OSError) as exc:
         return error_response(exc, status=503)
     with transaction.atomic():
+        from django.db.models import Q
         copies = list(PdfPlan.objects.filter(cloud_origin=pdf_id, draft_of__isnull=True))
-        original = PdfPlan.objects.filter(cloud_key=project.get('projectKey')).first()
-        if original and (original.cloud_key.startswith('project_') or project_title(original.name).casefold() == project_title(project['name']).casefold()):
-            copies.append(original)
+        if project_key:
+            copies.extend(
+                PdfPlan.objects.filter(
+                    cloud_key=project_key, draft_of__isnull=True,
+                ).filter(Q(cloud_origin='') | Q(cloud_origin=pdf_id))
+            )
         unique_copies = {plan.pk: plan for plan in copies}
         removed = permanently_delete_plan_records(unique_copies.values(), keep_cloud=True)
     return JsonResponse({'deleted': True, 'local_ids': removed})

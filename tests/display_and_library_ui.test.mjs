@@ -124,6 +124,8 @@ test('project-workflow.js deduplicates cloud and local rows and hides stale or d
     deviceRows,
     ownHistory: false,
     cloudLoaded: true,
+    cloudFailed: false,
+    serverCloudMode: true,
     byId: (id) => ({ value: id === 'savedCloudOrder' ? 'newest' : '' }),
     Intl,
     Date,
@@ -139,4 +141,16 @@ test('project-workflow.js deduplicates cloud and local rows and hides stale or d
   assert.equal(merged[1].name, 'Plano subiendo');
   assert.equal(merged.some((item) => item.name === 'Plano obsoleto'), false);
   assert.equal(merged.some((item) => item.name === 'Solo dispositivo'), false);
+
+  // While cloud is still loading (or failed in cloud mode), deleted/synced local ghosts must NOT flash.
+  libCtx.cloudRows = [];
+  libCtx.cloudLoaded = false;
+  libCtx.cloudFailed = false;
+  const awaitingRows = libCtx.libraryRows();
+  assert.deepEqual(Array.from(awaitingRows, (item) => item.name), ['Plano subiendo']);
+
+  libCtx.cloudFailed = true;
+  libCtx.serverCloudMode = true;
+  const failedCloudRows = libCtx.libraryRows();
+  assert.deepEqual(Array.from(failedCloudRows, (item) => item.name), ['Plano subiendo']);
 });

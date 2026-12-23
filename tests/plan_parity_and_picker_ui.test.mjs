@@ -106,7 +106,8 @@ test('offline.js exposes strict samePlanIdentity, purgeByTombstones, and notifyC
           json: async () => ({
             rows: [
               { entity: 'key_conflict', plan_id: 5, state: 'conflict' },
-              { entity: 'key_error_op', plan_id: 6, state: 'error' },
+              { entity: 'pdf/key_error_op', plan_id: 999, state: 'error' },
+              { detail_url: 'https://app.local/api/pdf/plans/7/?v=1', state: 'pending' },
             ],
           }),
         };
@@ -122,6 +123,7 @@ test('offline.js exposes strict samePlanIdentity, purgeByTombstones, and notifyC
               { plan_id: 4, kind: 'pdf', cloud_key: 'key_err_status', cloud_origin: 'orig_err_status', cloud_status: 'error', clear_url: '/clear/4' },
               { plan_id: 5, kind: 'pdf', cloud_key: 'key_conflict', cloud_origin: 'orig_conflict', clear_url: '/clear/5' },
               { plan_id: 6, kind: 'pdf', cloud_key: 'key_error_op', cloud_origin: 'orig_error_op', clear_url: '/clear/6' },
+              { plan_id: 7, kind: 'pdf', cloud_key: 'key_detail_match', cloud_origin: 'orig_detail', detail_url: '/api/pdf/plans/7/', clear_url: '/clear/7' },
             ],
           }),
         };
@@ -150,6 +152,7 @@ test('offline.js exposes strict samePlanIdentity, purgeByTombstones, and notifyC
     Event: class Event { constructor(t) { this.type = t; } },
     CustomEvent: class CustomEvent { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
     console,
+    URL,
     Date,
     Set,
     Array,
@@ -168,6 +171,7 @@ test('offline.js exposes strict samePlanIdentity, purgeByTombstones, and notifyC
     { cloud_key: 'key_err_status', cloud_origin: 'orig_err_status' },
     { cloud_key: 'key_conflict', cloud_origin: 'orig_conflict' },
     { cloud_key: 'key_error_op', cloud_origin: 'orig_error_op' },
+    { cloud_key: 'key_detail_match', cloud_origin: 'orig_detail' },
   ]);
   assert.equal(removed, 1);
   assert.deepEqual(cleared, ['/clear/1']);
@@ -182,25 +186,33 @@ test('offline.js exposes strict samePlanIdentity, purgeByTombstones, and notifyC
   assert.ok(events.some(e => e.type === 'pwa-catalog-changed' && e.detail.cloud_key === 'key_b'));
 });
 
-test('project-workflow.js protects open plans in listSaved missing and showCloudProjects tombstones', () => {
+test('project-workflow.js protects open plans and prevents ghost plans from flashing in modal', () => {
   const wf = read(path.join(STATIC, 'project-workflow.js'));
+  const helperStart = wf.indexOf('async function isOpenPlanProtectedFromDeletion');
+  const helperSlice = wf.slice(helperStart, wf.indexOf('async function listSaved', helperStart));
+  assert.match(helperSlice, /\['pending', 'error'\]\.includes\(plan\.cloud_status\)/);
+  assert.match(helperSlice, /plan\._projectDirty/);
+  assert.match(helperSlice, /plan\._fromOfflineCache/);
+  assert.match(helperSlice, /window\.relOffline\?\.liveSending/);
+  assert.match(helperSlice, /row\.state === 'done'/);
+  assert.match(helperSlice, /rowKey\.endsWith\('\/' \+ planKey\)/);
+
   const missingStart = wf.indexOf('const missing = Object.entries(data.availability');
-  const missingSlice = wf.slice(missingStart, wf.indexOf('if (!statusOnly)', missingStart));
-  assert.match(missingSlice, /\['pending', 'error'\]\.includes\(currentPlan\.cloud_status\)/);
-  assert.match(missingSlice, /currentPlan\._projectDirty/);
-  assert.match(missingSlice, /currentPlan\._fromOfflineCache/);
-  assert.match(missingSlice, /window\.relOffline\?\.liveSending/);
-  assert.match(missingSlice, /row\.state !== 'done'/);
-  assert.match(missingSlice, /row\.entity === currentPlan\.cloud_key/);
+  const missingSlice = wf.slice(missingStart, wf.indexOf('if (!statusOnly', missingStart));
+  assert.match(missingSlice, /isOpenPlanProtectedFromDeletion\(currentPlan\)/);
 
   const tombStart = wf.indexOf('const tombstones = Array.isArray(deleted)');
   const tombSlice = wf.slice(tombStart, wf.indexOf('const revChanged =', tombStart));
-  assert.match(tombSlice, /\['pending', 'error'\]\.includes\(openPlanRef\.cloud_status\)/);
-  assert.match(tombSlice, /openPlanRef\._projectDirty/);
-  assert.match(tombSlice, /openPlanRef\._fromOfflineCache/);
-  assert.match(tombSlice, /window\.relOffline\?\.liveSending/);
-  assert.match(tombSlice, /row\.entity === openPlanRef\.cloud_key/);
-  assert.match(tombSlice, /if \(!openPlanProtected\)/);
+  assert.match(tombSlice, /isOpenPlanProtectedFromDeletion\(openPlanRef\)/);
+
+  // 211c32b: no stale sessionStorage cache flash when opening saved plans modal
+  const showSavedStart = wf.indexOf('function showSaved(');
+  const showSavedSlice = wf.slice(showSavedStart, wf.indexOf('async function showCloudProjects', showSavedStart));
+  assert.equal(showSavedSlice.includes('readCachedCloudRows'), false);
+  assert.match(showSavedSlice, /cloudFailed = false/);
+  assert.match(showSavedSlice, /showCloudProjects\(\{ quiet: false, force: true \}\)/);
+  assert.match(wf, /Cargando planos guardados…/);
+  assert.match(wf, /No se pudo consultar la lista de la nube\. Pulsa «Actualizar lista» para reintentar\./);
 });
 
 test('CSS, pdf-viewer, pdf-workflow, project-workflow, transport, and MainActivity implement all parity invariants', () => {

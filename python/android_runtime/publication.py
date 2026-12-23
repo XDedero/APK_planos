@@ -189,6 +189,25 @@ def _synchronize(work,only_ids):
             invalidate_cloud_cache(work['media'])
         except CloudError as exc:
             detail=str(exc).strip()
+            retry_op_attempts=int(operation.payload.get('retry_op_attempts') or 0)
+            is_expired_new_import=(
+                exc.status==409
+                and not operation.payload.get('base_revision')
+                and ('expir' in detail.lower() or 'cambió en la nube' in detail.lower())
+                and retry_op_attempts<3
+            )
+            if is_expired_new_import:
+                operation.payload={
+                    **operation.payload,
+                    'cloud_operation_id':str(uuid4()),
+                    'retry_op_attempts':retry_op_attempts+1,
+                }
+                operation.state='pending'
+                operation.error='Reintentando subida con una nueva sesión…'
+                operation.save(using=alias,update_fields=['payload','state','error'])
+                target.update(cloud_status='pending',cloud_stage='preparing',cloud_progress=10,cloud_error='')
+                blocked.add(operation.entity)
+                continue
             if exc.status==409 and 'otro usuario' not in detail.lower() and 'nube' not in detail.lower():
                 message=(f'Otro usuario guardó cambios más recientes en la nube ({detail}). Tu copia local se conserva para no sobrescribir su trabajo.'
                          if detail else 'Otro usuario guardó cambios más recientes en la nube. Tu copia local se conserva para no sobrescribir su trabajo.')
@@ -199,7 +218,8 @@ def _synchronize(work,only_ids):
             operation.save(using=alias,update_fields=['state','error'])
             target.update(cloud_status='error',cloud_error=message[:500],cloud_stage='error')
             blocked.add(operation.entity)
-            if operation.state=='pending':break
+            if operation.state=='pending' and (exc.status==401 or 'sin conexión con la nube' in detail.lower()):
+                break
         except Exception:
             logging.getLogger(__name__).exception('Could not complete saved project publication')
             operation.state='pending';operation.error='No se pudo completar el envío. El guardado local se conserva y se reintentará.'
@@ -430,39 +450,49 @@ def publish_project(operation,work=None,client=None,progress=lambda *_:None,firs
             if not source_path.exists():
                 with zipfile.ZipFile(archive) as package,package.open(manifest['source']) as src_pdf,source_path.open('wb') as out_pdf:
                     shutil.copyfileobj(src_pdf,out_pdf)
-            from django.db import connections
-            progress_lock=threading.Lock()
-            ratios={'source':0.0,'workbook':0.0}
-            last_pct=[15]
-            def report(role,ratio):
-                with progress_lock:
-                    ratios[role]=ratio
-                    pct=max(last_pct[0],int(15+(ratios['source']*0.5+ratios['workbook']*0.5)*70))
-                    last_pct[0]=pct
-                    progress('pdf' if ratios['source']<1.0 else 'excel',pct)
-            def upload_role(role,file_path):
-                try:
-                    upload_file(begin,role,file_path,client,lambda ratio:report(role,ratio),resume=resume_upload)
-                finally:
-                    connections.close_all()
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                src_future=pool.submit(upload_role,'source',source_path)
-                wb_future=pool.submit(upload_role,'workbook',book_path)
-                first_error=None
-                for future in (src_future,wb_future):
+            if first_attempt:
+                from django.db import connections
+                progress_lock=threading.Lock()
+                cancel_event=threading.Event()
+                ratios={'source':0.0,'workbook':0.0}
+                last_pct=[15]
+                def report(role,ratio):
+                    with progress_lock:
+                        ratios[role]=ratio
+                        pct=max(last_pct[0],int(15+(ratios['source']*0.5+ratios['workbook']*0.5)*70))
+                        last_pct[0]=pct
+                        progress('pdf' if ratios['source']<1.0 else 'excel',pct)
+                def upload_role(role,file_path):
                     try:
-                        future.result()
-                    except Exception as exc:
-                        if first_error is None:
-                            first_error=exc
-                if first_error is not None:
-                    raise first_error
+                        upload_file(begin,role,file_path,client,lambda ratio:report(role,ratio),resume=resume_upload,cancel_event=cancel_event)
+                    except Exception:
+                        cancel_event.set()
+                        raise
+                    finally:
+                        connections.close_all()
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    src_future=pool.submit(upload_role,'source',source_path)
+                    wb_future=pool.submit(upload_role,'workbook',book_path)
+                    first_error=None
+                    for future in (src_future,wb_future):
+                        try:
+                            future.result()
+                        except Exception as exc:
+                            if first_error is None:
+                                first_error=exc
+                    if first_error is not None:
+                        raise first_error
+            else:
+                # Weak/interrupted connections fall back to sequential 256 KiB chunks.
+                retry_chunk=256*1024
+                upload_file(begin,'source',source_path,client,lambda ratio:progress('pdf',int(15+ratio*35)),resume=resume_upload,chunk_size=retry_chunk)
+                upload_file(begin,'workbook',book_path,client,lambda ratio:progress('excel',int(50+ratio*35)),resume=resume_upload,chunk_size=retry_chunk)
         else:
-            upload_file(begin,'workbook',book_path,client,lambda ratio:progress('excel',int(20+ratio*65)),resume=resume_upload)
+            upload_file(begin,'workbook',book_path,client,lambda ratio:progress('excel',int(20+ratio*65)),resume=resume_upload,chunk_size=1024*1024 if first_attempt else 256*1024)
         progress('database',95)
         return client.request('/publications/commit',{'operation_id':cloud_op_id})
 
-def upload_file(begin,role,path,client,progress=lambda *_:None,*,resume=True):
+def upload_file(begin,role,path,client,progress=lambda *_:None,*,resume=True,chunk_size=1024*1024,cancel_event=None):
     route='/publications/'+str(begin['operation_id'])+'/upload/'+role
     size=path.stat().st_size
     if resume:
@@ -475,7 +505,9 @@ def upload_file(begin,role,path,client,progress=lambda *_:None,*,resume=True):
     progress(offset/size)
     with path.open('rb') as source:
         while offset<size:
-            source.seek(offset);chunk=source.read(min(1024*1024,size-offset))
+            if cancel_event is not None and cancel_event.is_set():
+                raise CloudError('Subida interrumpida para reintentar.',503)
+            source.seek(offset);chunk=source.read(min(chunk_size,size-offset))
             result=client.request(route,method='PUT',binary=chunk,content_type='application/octet-stream',
                 extra_headers={'Content-Range':f'bytes {offset}-{offset+len(chunk)-1}/{size}'})
             next_offset=result.get('offset')

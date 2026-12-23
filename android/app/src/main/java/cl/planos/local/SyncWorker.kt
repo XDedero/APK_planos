@@ -14,7 +14,7 @@ class SyncWorker(context: Context, params: WorkerParameters): Worker(context, pa
         fun schedule(context: Context) {
             val work = OneTimeWorkRequestBuilder<SyncWorker>()
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS).build()
             WorkManager.getInstance(context).enqueueUniqueWork("planos-sync", ExistingWorkPolicy.KEEP, work)
         }
     }

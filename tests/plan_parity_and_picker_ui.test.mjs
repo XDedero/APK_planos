@@ -234,6 +234,7 @@ test('CSS, pdf-viewer, pdf-workflow, project-workflow, transport, and MainActivi
   assert.match(pdfWf, /async function readPdfBytes\(file\)/);
   assert.match(pdfWf, /imported\._localSourceFile = pdfBytes;/);
   assert.match(pdfWf, /openPlan\(imported, currentRevision, \{ versionChecked: true \}\)/);
+  assert.match(pdfWf, /trackImportedPlan\?\.\(imported\)/);
   assert.match(pdfWf, /preloadedBytes = await readPdfBytes\(file\);/);
   assert.match(pdfWf, /async restorePicker\(_context, file\)/);
   assert.match(pdfWf, /if \(keyA && keyB && keyA !== keyB\) return;/);
@@ -242,6 +243,9 @@ test('CSS, pdf-viewer, pdf-workflow, project-workflow, transport, and MainActivi
   const projWf = read(path.join(STATIC, 'project-workflow.js'));
   assert.match(projWf, /window\.confirmPlanDeletion/);
   assert.match(projWf, /hasDuplicateTitle/);
+  assert.match(projWf, /active\.plan\.cloud_status === 'error' \? 'Error al subir a la nube'/);
+  assert.match(projWf, /Este plano ya no existe en la nube y se retiró de la lista\./);
+  assert.match(projWf, /function trackImportedPlan\(plan\)/);
   assert.match(projWf, /showingLibrary \? 2500 : \(window\.planosNative \? 45000 : 15000\)/);
   assert.match(projWf, /if \(showingLibrary && refreshCloud && Date\.now\(\) - cloudCheckedAt >= 2500\) showCloudProjects\(\{ quiet: true, modal: true \}\);/);
   assert.match(projWf, /previousCloudStatus !== 'synced' && currentSaved\.cloud_status === 'synced'/);

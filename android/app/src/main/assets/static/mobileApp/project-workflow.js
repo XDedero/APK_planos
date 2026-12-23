@@ -757,14 +757,15 @@
         if (!active) return;
         const saveState = saving ? 'Guardando…'
             : active.plan._saveRequestError ? 'Error de guardado'
+            : active.plan.cloud_status === 'error' ? 'Error al subir a la nube'
             : active.plan.cloud_status === 'pending' ? 'Subiendo a la nube…'
             : active.plan.cloud_status === 'synced' ? 'Auto guardado · En la nube'
-            : active.plan.cloud_status === 'uploaded' ? 'Auto guardado · Confirmando registro…'
+            : ['uploaded', 'partial'].includes(active.plan.cloud_status) ? 'Auto guardado · Confirmando registro…'
             : 'Auto guardado activo';
         const statusEl = byId(active.kind === 'pdf' ? 'pdfProjectSaveStatus' : 'cadProjectSaveStatus');
         if (statusEl && (saveState !== lastSaveState || !statusEl.textContent)) {
             statusEl.textContent = saveState;
-            statusEl.classList.toggle('text-danger', Boolean(active.plan._saveRequestError));
+            statusEl.classList.toggle('text-danger', Boolean(active.plan._saveRequestError || active.plan.cloud_status === 'error'));
             lastSaveState = saveState;
         }
         byId('fullscreenPlanName').textContent = `${active.plan.name} · ${active.kind.toUpperCase()}`;
@@ -1627,12 +1628,14 @@
             badge.textContent = [
                 kind.toUpperCase(),
                 local?.auto_save && 'Auto guardado',
-                local?.cloud_status === 'pending' ? 'Subiendo a la nube…'
+                local?.cloud_status === 'error' ? (local?.cloud_error ? `Error al subir: ${local.cloud_error}` : 'Error al subir · Pendiente en este equipo')
+                    : local?.cloud_status === 'pending' ? 'Subiendo a la nube…'
                     : (cloud || local?.cloud_origin || local?.cloud_status === 'synced') && 'En la nube',
                 local?.cloud_status === 'partial' && 'Confirmando registro en la nube',
                 local?.cloud_status === 'uploaded' && 'Archivos en la nube · Confirmando registro',
                 (cloud?.date || local?.date) && new Date(cloud?.date || local.date).toLocaleString('es-CL'),
             ].filter(Boolean).join(' · ');
+            if (local?.cloud_status === 'error' && local?.cloud_error) badge.title = local.cloud_error;
             open.append(title, badge);
             open.addEventListener('click', () => openLibraryEntry(entry));
             row.append(open);
@@ -1710,10 +1713,19 @@
             modalSavedPlans.hide();
             if (openedFromCloud) status(result.warning || 'Plano y Excel abiertos desde la nube.', Boolean(result.warning));
         } catch (error) {
-            feedback.textContent = error.message;
             if (error.status === 404) {
+                const missingKey = entry.cloud?.cloud_key || local?.cloud_key || '';
+                const missingOrigin = entry.cloud?.id || local?.cloud_origin || '';
+                const missingIdentity = { kind: local?.kind || 'pdf', plan_id: local?.plan_id ?? null, cloud_key: missingKey, cloud_origin: missingOrigin };
+                cloudRows = cloudRows.filter(item => !matchesDevice(missingIdentity, { ...item, kind: 'pdf', plan_id: null, cloud_origin: item.id }));
+                localRows = localRows.filter(item => !matchesDevice(missingIdentity, item));
+                writeCachedCloudRows(appState.user?.id, cloudRows);
+                renderLibrary();
+                feedback.textContent = 'Este plano ya no existe en la nube y se retiró de la lista.';
                 await listSaved({quiet: true});
                 await showCloudProjects({quiet: true, force: true});
+            } else {
+                feedback.textContent = error.message;
             }
         } finally {
             clearTimeout(slowTimer);
@@ -2107,9 +2119,29 @@
         finally { byId('btnImportProject').disabled = false; }
     });
     document.addEventListener('workbook:saved', dirty);
+    function trackImportedPlan(plan) {
+        if (!plan || plan.auto_save !== true || absolute) return;
+        const jobId = ++autoSaveJobId;
+        clearAutoSaveTimers();
+        autoSaveAnchorSpec = () => byId('pdfPlanName') || byId('btnPdfSaved');
+        autoSaveLastResult = plan;
+        const startedAt = performance.now();
+        autoSaveBar.hidden = false;
+        autoSaveBar.dataset.state = 'uploading';
+        autoSaveLabel.textContent = 'Subiendo plano PDF a la nube…';
+        autoSaveTimerEl.textContent = '0,0 s';
+        autoSaveProgressEl.value = 20;
+        autoSaveDetailEl.textContent = 'Preparando archivos para la nube…';
+        positionAutoSaveBar();
+        startAutoSavePositionLoop();
+        autoSaveTickTimer = setInterval(() => {
+            if (autoSaveJobId === jobId) autoSaveTimerEl.textContent = formatElapsed(performance.now() - startedAt);
+        }, 100);
+        awaitAutoSaveCloud(jobId, plan, 0, startedAt, 'PDF guardado en la nube');
+    }
     window.projectWorkspace = {
         get active() { return active; }, get full() { return full; }, get absolute() { return absolute; }, get selected() { return selectedActions; },
-        preparePlan, trackAutoSaveUpload, showSlowCloudSync, hideSlowCloudSync, showPlanConflict, hidePlanConflict, checkPlanConflicts, syncFromCloud, restoreAfterPicker,
+        preparePlan, trackAutoSaveUpload, trackImportedPlan, showSlowCloudSync, hideSlowCloudSync, showPlanConflict, hidePlanConflict, checkPlanConflicts, syncFromCloud, restoreAfterPicker,
         activate, deactivate, selection, dirty, update, exportActive, listSaved, showSaved, exitFullscreen, deletePlan, modeChanged, keepOnDevice,
         saveActive: async () => true, toggleAutoSave: async () => true,
         reportStatus(message, error = false) { status(message, error); },

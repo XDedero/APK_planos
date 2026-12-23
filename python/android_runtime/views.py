@@ -546,6 +546,20 @@ def cloud_projects(request):
                 _sync_local_delete_permission(request, remote_can_delete)
             if deleted:
                 purged_local_ids = _purge_tombstoned_local_plans(deleted)
+            if force and len(projects) < 300:
+                from mobileApp.models import PdfPlan
+                active_ids = {str(item.get('id') or '').strip() for item in projects if item.get('id')}
+                active_keys = {str(item.get('projectKey') or '').strip() for item in projects if item.get('projectKey')}
+                missing_tombstones = []
+                for local_plan in PdfPlan.objects.filter(draft_of__isnull=True).exclude(cloud_origin=''):
+                    if local_plan.cloud_origin in active_ids or local_plan.cloud_key in active_keys:
+                        continue
+                    missing_tombstones.append({
+                        'cloud_key': local_plan.cloud_key or '',
+                        'cloud_origin': local_plan.cloud_origin or '',
+                    })
+                if missing_tombstones:
+                    purged_local_ids = sorted(set(purged_local_ids) | set(_purge_tombstoned_local_plans(missing_tombstones)))
             if cache_path:
                 try:
                     cache_payload = {
@@ -902,9 +916,31 @@ def remove_cloud_project(cloud_id):
         item=reference.metadata
         operation_id=item['delete_operation']
     else:
-        item=remote('/projects/'+cloud_id)
-        if PendingOperation.objects.filter(entity=item['projectKey']).exclude(state='done').exists():
+        try:
+            item=remote('/projects/'+cloud_id)
+        except CloudError as exc:
+            if getattr(exc, 'status', 0) != 404:
+                raise
+            with transaction.atomic():
+                copies = list(PdfPlan.objects.filter(Q(cloud_origin=cloud_id)|Q(cloud_key=cloud_id),draft_of__isnull=True))
+                keys = [p.cloud_key for p in copies if p.cloud_key]
+                if keys:
+                    PendingOperation.objects.filter(entity__in=keys).exclude(state='uploading').update(
+                        state='done', error='Eliminado: el proyecto ya no existe en la nube.',
+                    )
+                    RemoteReference.objects.filter(pk__in=keys).delete()
+                removed = permanently_delete_plan_records(copies, keep_cloud=True)
+            from . import engine, pdf_cache
+            company_id = ((engine.principal or {}).get('user') or {}).get('company_id')
+            if company_id:
+                pdf_cache.evict_cached_pdf(company_id, cloud_id)
+            invalidate_cloud_cache()
+            return {'deleted':True,'projectKey':keys[0] if keys else '','cloud_key':keys[0] if keys else '','cloud_origin':cloud_id,'local_ids':removed}
+        if PendingOperation.objects.filter(entity=item['projectKey']).exclude(state__in=['done','conflict']).exists():
             raise CloudError('Este plano tiene cambios pendientes. Espera a que termine la subida antes de eliminarlo.',409)
+        PendingOperation.objects.filter(entity=item['projectKey'], state='conflict').update(
+            state='done', error='Guardado en conflicto cancelado por eliminación.',
+        )
         operation_id=str(uuid4())
         RemoteReference.objects.update_or_create(pk=item['projectKey'],defaults={
             'revision':item['revision'],'metadata':{**item,'delete_operation':operation_id}})
@@ -939,8 +975,11 @@ def delete_local_plan(request,plan_id,kind='pdf'):
             cloud_id=plan.cloud_origin or reference.metadata.get('id') or reference.metadata.get('source')
             return JsonResponse(remove_cloud_project(cloud_id))
         operations=PendingOperation.objects.filter(entity=plan.cloud_key).exclude(state='done')
-        if operations.filter(attempts__gt=0).exists():
+        if operations.filter(state='uploading').exists():
+            raise CloudError('La transferencia ya está en curso. Espera su confirmación antes de eliminar el plano.',409)
+        if operations.filter(state='pending', attempts__gt=0).exists():
             raise CloudError('Hay una subida pendiente de confirmar. Espera a que termine antes de eliminar el plano.',409)
+        operations.filter(state='conflict').update(state='done',error='Guardado en conflicto cancelado por eliminación local.')
         operations.filter(attempts=0,state='pending').update(state='done',error='Guardado cancelado por eliminación local.')
         if operations.exists():
             raise CloudError('La transferencia ya está en curso. Espera su confirmación antes de eliminar el plano.',409)

@@ -12,7 +12,7 @@ export function createPublications(d) {
     check(uuid(id),'Identificación de operación no válida.');
     const rows=await q('SELECT * FROM app_mobile.operations WHERE id=$1::uuid AND company_id=$2::uuid AND principal_id=$3',[id,user.company_id,user.principal_id]);
     check(rows.length===1,'La operación no pertenece a esta cuenta.',404);
-    check(rows[0].state!=='conflict','El proyecto cambió en la nube. Tu copia local se conserva.',409);
+    check(rows[0].state!=='conflict','El proyecto cambió en la nube o la subida expiró. Tu copia local se conserva.',409);
     return rows[0];
   }
   async function reserve(user,id,key,kind,base,payload) {
@@ -51,7 +51,7 @@ export function createPublications(d) {
     if(prior.length) {
       const op=await ownedOperation(user,value.operation_id);
       check(op.kind==='project'&&op.payload.request_hash===fingerprint,'La operación ya tiene otro contenido. Guarda nuevamente el plano.',409);
-      return op.state==='committed'?{committed:true,receipt:op.receipt}:{operation_id:op.id};
+      return op.state==='committed'?{committed:true,receipt:op.receipt}:{operation_id:op.id,resumed:true};
     }
     const listed=(await projects(user)).find(p=>p.projectKey===value.project_key);
     const existing=listed?await project(user,listed.id):null;

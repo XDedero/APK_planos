@@ -370,3 +370,48 @@ test('projectsWithMeta filters tombstones, returns catalog_revision, and detects
   assert.equal(verified.deleted.length, 3);
   assert.notEqual(verified.catalog_revision, first.catalog_revision);
 });
+
+test('projectsWithMeta and project() prune orphan mirror rows when Drive confirms 404/trashed', async () => {
+  const { pdfRows } = makeHarness();
+  const txStatements = [];
+  const makeApi = (metaFn) => createProjects({
+    db: { begin: async fn => fn({ unsafe: async (sql, args) => { txStatements.push({ sql, args }); return []; } }) },
+    q: async (sql, args) => {
+      if (sql.includes('FROM "public"."pdf_plans" p') && sql.includes('ORDER BY p.imported_at DESC LIMIT 300')) return [pdfRows[0]];
+      if (sql.includes('FROM "public"."pdf_plans" p') && sql.includes('ORDER BY p.imported_at DESC LIMIT 1')) return [pdfRows[0]];
+      if (sql.includes('deleted_at IS NULL') && sql.includes('updated_at::text')) return [];
+      if (sql.includes('deleted_at IS NOT NULL')) return [];
+      if (sql.includes("table_name='mobileApp_deletedplanrecord'")) return [];
+      if (sql.includes('mobileApp_pdfplan')) return [];
+      if (sql.includes('auth_user')) return [];
+      return [];
+    },
+    table: (s, t) => `"${s}"."${t}"`,
+    tenant: () => 'tenant_a',
+    mirror: () => 'public',
+    requireValue: (cond, msg, status = 400) => { if (!cond) { const e = new Error(msg); e.status = status; throw e; } },
+    getPublications: () => ({ metadata: metaFn, pairRevision: async (key) => `rev:${key}` }),
+    getRepairs: () => ({ projectState: async () => ({}) }),
+    userId: async () => 7,
+  });
+
+  const admin = { company_id: 'comp-1', username: 'owner', role: 'administrator', primary_administrator: true };
+  // Transient 503 must NEVER delete mirror rows
+  const transient = await makeApi(async () => { const e = new Error('temp'); e.status = 503; throw e; }).projectsWithMeta(admin, { verifyDrive: true });
+  assert.equal(transient.projects.length, 1);
+  assert.equal(txStatements.length, 0);
+
+  // Confirmed 404 in verifyDrive prunes orphan mirror row
+  const missing = await makeApi(async () => { const e = new Error('gone'); e.status = 404; throw e; }).projectsWithMeta(admin, { verifyDrive: true });
+  assert.equal(missing.projects.length, 0);
+  assert.ok(txStatements.some(s => s.sql.includes('DELETE FROM "public"."pdf_plans"')));
+  assert.ok(txStatements.some(s => s.sql.includes('DELETE FROM "public"."saved_projects"')));
+
+  // Confirmed trashed in project() also prunes orphan mirror row and returns 404
+  txStatements.length = 0;
+  await assert.rejects(
+    makeApi(async (_u, id) => ({ id, trashed: true })).project(admin, pdfRows[0].drive_file_id),
+    err => err.status === 404,
+  );
+  assert.ok(txStatements.some(s => s.sql.includes('DELETE FROM "public"."pdf_plans"')));
+});

@@ -655,7 +655,9 @@
                 }
                 throw error;
             }
-            return await openPlan(imported, currentRevision, { versionChecked: true });
+            const opened = await openPlan(imported, currentRevision, { versionChecked: true });
+            if (opened) window.projectWorkspace?.trackImportedPlan?.(imported);
+            return opened;
         }
         catch (error) { if (currentRevision === revision) { showError(error); status(''); } return false; }
         finally { setBusy(false); }

@@ -104,6 +104,31 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
     return `COALESCE((SELECT md5(COALESCE(p.name, '') || '|' || COALESCE(to_jsonb(p)->'sectors', '[]'::jsonb)::text || '|' || COALESCE(to_jsonb(p)->'display_settings', '{}'::jsonb)::text || '|' || COALESCE((SELECT json_agg(json_build_object('id', m.id, 'page', m.page, 'x', m.x, 'y', m.y, 'label', m.label, 'sheet', m.sheet_name, 'color', m.button_color, 'cat', m.category_id, 'area', m.has_area, 'rx', m.area_radius_x, 'ry', m.area_radius_y, 'shape', m.area_shape, 'scale', m.button_scale, 'desc', m.show_description, 'descs', m.descriptions, 'psrc', m.piece_source, 'ssheet', m.source_sheet, 'sector', to_jsonb(m)->>'sector_id', 'mkey', m.maintenance_key, 'lm', m.last_maintenance, 'mi', m.maintenance_interval, 'mu', m.maintenance_unit, 'resp', m.maintenance_responsibles, 'sup', m.maintenance_supervisors, 'defects', to_jsonb(m)->'maintenance_defects') ORDER BY m.id)::text FROM ${table(tenantSchema, 'mobileApp_pdfmarker')} m WHERE m.plan_id = p.id), '[]'))), '')`;
   }
 
+  async function pruneOrphanMirrorRow(user, { id, projectKey, workbook } = {}) {
+    if (!id && !projectKey) return;
+    const schema = mirror(user);
+    const run = async tx => {
+      if (tx.unsafe) {
+        await tx.unsafe(`DELETE FROM ${table(schema, 'saved_projects')} WHERE pdf_drive_file_id=$1 OR association_key=$2`, [id || '', projectKey || '']);
+        await tx.unsafe(`DELETE FROM ${table(schema, 'pdf_plans')} WHERE drive_file_id=$1 OR association_key=$2`, [id || '', projectKey || '']);
+        if (workbook || projectKey) {
+          await tx.unsafe(
+            `DELETE FROM ${table(schema, 'workbook_documents')}
+             WHERE (drive_file_id=$1 OR association_key=$2)
+               AND NOT EXISTS(SELECT 1 FROM ${table(schema, 'pdf_plans')} WHERE workbook_id=${table(schema, 'workbook_documents')}.id OR listing_id=${table(schema, 'workbook_documents')}.id)
+               AND NOT EXISTS(SELECT 1 FROM ${table(schema, 'pdf_markers')} WHERE workbook_id=${table(schema, 'workbook_documents')}.id)`,
+            [workbook || '', projectKey || ''],
+          );
+        }
+      }
+    };
+    try {
+      if (db?.begin) await db.begin(run);
+    } catch (err) {
+      console.warn('pruneOrphanMirrorRow skipped', err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async function project(user, id, { versionOnly = false } = {}) {
     const schema = mirror(user);
     const tenantSchema = tenant(user);
@@ -119,6 +144,14 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
     requireValue(row && row.excel_id, 'El proyecto no existe o no pertenece a esta empresa.', 404);
     const publications = getPublications();
     const repairs = getRepairs();
+    const fetchMetaOrNull = async fileId => {
+      try {
+        return await publications.metadata(user, fileId);
+      } catch (err) {
+        if (err?.status === 404) return null;
+        throw err;
+      }
+    };
     const [localRows, mobileRows, source, workbook, state] = await Promise.all([
       q(
         `SELECT p.owner_username, u.username, (to_jsonb(p)->>'auto_save') AS auto_save,
@@ -134,11 +167,14 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
          FROM app_mobile.projects WHERE company_id=$1::uuid AND project_key=$2 AND deleted_at IS NULL LIMIT 1`,
         [user.company_id, row.association_key],
       ),
-      publications.metadata(user, row.drive_file_id),
-      publications.metadata(user, row.excel_id),
+      fetchMetaOrNull(row.drive_file_id),
+      fetchMetaOrNull(row.excel_id),
       versionOnly ? Promise.resolve({}) : repairs.projectState(user, row.association_key),
     ]);
-    requireValue(!source.trashed && !workbook.trashed, 'El proyecto fue eliminado de la nube.', 404);
+    if (!source || !workbook || source.trashed || workbook.trashed) {
+      await pruneOrphanMirrorRow(user, { id: row.drive_file_id, projectKey: row.association_key, workbook: row.excel_id });
+      requireValue(false, 'El proyecto fue eliminado de la nube.', 404);
+    }
     requireValue(
       source.appProperties?.associationKey === row.association_key && workbook.appProperties?.associationKey === row.association_key,
       'El PDF y el Excel no pertenecen al mismo proyecto.',
@@ -430,6 +466,11 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
         }));
         for (const check of checks) {
           if (check.trashed) {
+            await pruneOrphanMirrorRow(user, {
+              id: check.item.id,
+              projectKey: check.item.projectKey,
+              workbook: check.item.workbook,
+            });
             deleted.push({
               cloud_key: check.item.projectKey || '',
               cloud_origin: check.item.id || '',

@@ -1,4 +1,6 @@
 /** Direct batched project queries without N+1 per-project SQL loops. */
+import { purgeTenantPlan } from './tenant_cleanup.mjs';
+
 export function createProjects({ db, q, table, tenant, mirror, requireValue, getPublications, getRepairs, userId }) {
   function resolveGrant(user, owner, grantRow) {
     if (!['administrator', 'worker'].includes(user.role)) return { level: null, sector_id: '' };
@@ -105,21 +107,39 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
   }
 
   async function pruneOrphanMirrorRow(user, { id, projectKey, workbook } = {}) {
-    if (!id && !projectKey) return;
+    const src = String(id || '').trim();
+    const key = String(projectKey || '').trim();
+    const wb = String(workbook || '').trim();
+    if (!src && !key) return;
     const schema = mirror(user);
+    const tenantSchema = tenant(user);
     const run = async tx => {
       if (tx.unsafe) {
-        await tx.unsafe(`DELETE FROM ${table(schema, 'saved_projects')} WHERE pdf_drive_file_id=$1 OR association_key=$2`, [id || '', projectKey || '']);
-        await tx.unsafe(`DELETE FROM ${table(schema, 'pdf_plans')} WHERE drive_file_id=$1 OR association_key=$2`, [id || '', projectKey || '']);
-        if (workbook || projectKey) {
+        await tx.unsafe('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [user.company_id + '/' + (key || src)]);
+        await tx.unsafe(
+          `DELETE FROM ${table(schema, 'saved_projects')} WHERE ($1 <> '' AND pdf_drive_file_id=$1) OR ($2 <> '' AND association_key=$2)`,
+          [src, key],
+        );
+        await tx.unsafe(
+          `DELETE FROM ${table(schema, 'pdf_plans')} WHERE ($1 <> '' AND drive_file_id=$1) OR ($2 <> '' AND association_key=$2)`,
+          [src, key],
+        );
+        if (wb || key) {
           await tx.unsafe(
             `DELETE FROM ${table(schema, 'workbook_documents')}
-             WHERE (drive_file_id=$1 OR association_key=$2)
+             WHERE (($1 <> '' AND drive_file_id=$1) OR ($2 <> '' AND association_key=$2))
                AND NOT EXISTS(SELECT 1 FROM ${table(schema, 'pdf_plans')} WHERE workbook_id=${table(schema, 'workbook_documents')}.id OR listing_id=${table(schema, 'workbook_documents')}.id)
                AND NOT EXISTS(SELECT 1 FROM ${table(schema, 'pdf_markers')} WHERE workbook_id=${table(schema, 'workbook_documents')}.id)`,
-            [workbook || '', projectKey || ''],
+            [wb, key],
           );
         }
+        if (key) {
+          await tx.unsafe(
+            'DELETE FROM app_mobile.projects WHERE company_id=$1::uuid AND project_key=$2',
+            [user.company_id, key],
+          );
+        }
+        await purgeTenantPlan(tx, table, tenantSchema, { projectKey: key, source: src });
       }
     };
     try {

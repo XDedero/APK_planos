@@ -1,9 +1,11 @@
 import base64, hashlib, json, logging, re, threading, time
+from datetime import timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 from django.db import connections, transaction
 from django.db.models import F, Q
 from django.http import HttpResponse, JsonResponse, FileResponse
+from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 from django.views.decorators.csrf import csrf_exempt
 from django.urls import reverse
@@ -537,6 +539,7 @@ def cloud_projects(request):
             projects = None
     try:
         if projects is None:
+            fetch_started_at = timezone.now()
             result = remote('/projects?verify=1' if force else '/projects')
             projects = _deduplicate_cloud_projects(result.get('projects') or [])
             deleted = result.get('deleted') if isinstance(result.get('deleted'), list) else []
@@ -546,13 +549,23 @@ def cloud_projects(request):
                 _sync_local_delete_permission(request, remote_can_delete)
             if deleted:
                 purged_local_ids = _purge_tombstoned_local_plans(deleted)
-            if force and len(projects) < 300:
-                from mobileApp.models import PdfPlan
+            if isinstance(result.get('projects'), list) and len(projects) < 300:
+                from mobileApp.models import PdfPlan, SavedProject
                 active_ids = {str(item.get('id') or '').strip() for item in projects if item.get('id')}
                 active_keys = {str(item.get('projectKey') or '').strip() for item in projects if item.get('projectKey')}
+                recent_cutoff = fetch_started_at - timedelta(seconds=15) if not force else None
+                recent_saved_ids = (
+                    set(SavedProject.objects.filter(saved_at__gte=recent_cutoff, pdf_plan_id__isnull=False).values_list('pdf_plan_id', flat=True))
+                    if recent_cutoff is not None else set()
+                )
                 missing_tombstones = []
                 for local_plan in PdfPlan.objects.filter(draft_of__isnull=True).exclude(cloud_origin=''):
                     if local_plan.cloud_origin in active_ids or local_plan.cloud_key in active_keys:
+                        continue
+                    if recent_cutoff is not None and (
+                        (local_plan.imported_at and local_plan.imported_at >= recent_cutoff)
+                        or local_plan.pk in recent_saved_ids
+                    ):
                         continue
                     missing_tombstones.append({
                         'cloud_key': local_plan.cloud_key or '',

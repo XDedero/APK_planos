@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {webcrypto,createHash} from 'node:crypto';
+import {readFileSync} from 'node:fs';
 import {createPublications} from '../supabase-api/functions/mobile-api/publications.mjs';
 globalThis.crypto??=webcrypto;
 class PublicError extends Error{constructor(message,status=400){super(message);this.status=status;}}
@@ -101,11 +102,14 @@ test('Drive metadata-only revisions do not invalidate identical project content'
 
 test('delete permanently removes project and tombstones without inserting into mobileApp_deletedplanrecord',async()=>{
  const executed=[];
+ const mk='11111111-1111-4111-8111-111111111111';
  const item={id:'pdf_del_1',projectKey:'project_del_1',name:'Plano A',source:'pdf_del_1',workbook:'wb_del_1',revision:'v1',owner_username:'owner'};
  const tx={unsafe:async(sql,args=[])=>{
   executed.push({sql,args});
-  if(sql.includes("table_name='mobileApp_pdfplan'"))return [{ok:1}];
-  if(sql.includes("table_name='mobileApp_deletedplanrecord'"))return [{ok:1}];
+  if(sql.includes('information_schema.tables')||sql.includes('information_schema.columns'))return [{ok:1}];
+  if(sql.startsWith('SELECT id FROM "tenant_a"."mobileApp_pdfplan"')&&sql.includes('cloud_key='))return [{id:318}];
+  if(sql.startsWith('SELECT id FROM "tenant_a"."mobileApp_pdfplan"')&&sql.includes('draft_of_id'))return [{id:318},{id:319}];
+  if(sql.includes('SELECT DISTINCT maintenance_key::text AS mk'))return [{mk}];
   return [];
  }};
  const {api,changes}=fixture({
@@ -116,15 +120,57 @@ test('delete permanently removes project and tombstones without inserting into m
  const receipt=await api.remove({...user,primary_administrator:true},'pdf_del_1',{operation_id:id,base_revision:'v1'});
  assert.deepEqual(receipt,{deleted:true,projectKey:'project_del_1',cloud_key:'project_del_1',cloud_origin:'pdf_del_1'});
  assert.deepEqual(changes.filter(([,opts])=>opts?.method==='DELETE').map(([p])=>p),['/files/pdf_del_1','/files/wb_del_1']);
- const tombInsert=executed.find(e=>e.sql.includes('INSERT INTO "tenant_a"."mobileApp_deletedplanrecord"'));
- assert.equal(tombInsert,undefined);
- const tombDelete=executed.find(e=>e.sql.includes('DELETE FROM "tenant_a"."mobileApp_deletedplanrecord"'));
- assert.ok(tombDelete);
- const mobileDelete=executed.find(e=>e.sql.includes('DELETE FROM app_mobile.projects'));
- assert.ok(mobileDelete);
- const stubDelete=executed.find(e=>e.sql.includes('DELETE FROM "tenant_a"."mobileApp_pdfplan"'));
- assert.ok(stubDelete);
- assert.ok(stubDelete.sql.includes("COALESCE(source,'')=''"));
+ const idx=pred=>executed.findIndex(e=>pred(e.sql));
+ const tombInsert=idx(s=>s.includes('INSERT INTO "tenant_a"."mobileApp_deletedplanrecord"'));
+ assert.equal(tombInsert,-1);
+ const iMarker=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_pdfmarker"'));
+ const iSaved=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_savedproject"'));
+ const iLive=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_liveplanstate"'));
+ const iRole=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_planrole_pdf_plans"'));
+ const iDraft=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_pdfplan"')&&s.includes('draft_of_id IS NOT NULL'));
+ const iParent=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_pdfplan"')&&!s.includes('draft_of_id IS NOT NULL'));
+ const iNotifMk=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_maintenancenotification"')&&s.includes('maintenance_key'));
+ const iNotifRep=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_maintenancenotification"')&&s.includes('repair_id'));
+ const iRepair=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_defectrepair"'));
+ const iLatest=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_latestmaintenance"'));
+ const iGrant=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_planeditgrant"'));
+ const iTomb=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_deletedplanrecord"'));
+ const iMobile=idx(s=>s.includes('DELETE FROM app_mobile.projects'));
+ for(const i of [iMarker,iSaved,iLive,iRole,iDraft,iParent,iNotifMk,iNotifRep,iRepair,iLatest,iGrant,iTomb,iMobile]){
+  assert.ok(i>=0,`Expected SQL step to execute (got ${i})`);
+ }
+ assert.ok(iMarker<iParent&&iSaved<iParent&&iLive<iParent&&iRole<iParent&&iDraft<iParent,'Child rows and drafts must be deleted before mobileApp_pdfplan');
+ assert.ok(iNotifMk<iRepair&&iNotifRep<iRepair,'Notifications must be deleted before defectrepair');
+ assert.equal(executed[iParent].sql.includes("COALESCE(source,'')=''"),false,'Full PWA plans must be deleted along with APK stubs');
+ assert.deepEqual(executed[iParent].args,[[318,319]]);
+});
+
+test('delete with empty source guards against blank cloud_origin match',async()=>{
+ const executed=[];
+ const item={id:'pdf_del_empty',projectKey:'project_del_empty',name:'Plano Vacio',source:'',workbook:'',revision:'v1',owner_username:'owner'};
+ const tx={unsafe:async(sql,args=[])=>{
+  executed.push({sql,args});
+  if(sql.includes('information_schema.tables'))return [{ok:1}];
+  return [];
+ }};
+ const {api}=fixture({
+  tenant:()=>'tenant_a',
+  project:async()=>item,
+  db:{json:v=>v,begin:async cb=>cb(tx)},
+ });
+ await api.remove({...user,primary_administrator:true},'pdf_del_empty',{operation_id:id,base_revision:'v1'});
+ const matchSql=executed.find(e=>e.sql.startsWith('SELECT id FROM "tenant_a"."mobileApp_pdfplan"'));
+ assert.ok(matchSql);
+ assert.ok(matchSql.sql.includes("$2 <> '' AND cloud_origin=$2"));
+ const mirrorSaved=executed.find(e=>e.sql.includes('DELETE FROM "tenant_a"."saved_projects"'));
+ assert.ok(mirrorSaved&&mirrorSaved.sql.includes("$1 <> '' AND pdf_drive_file_id=$1"));
+});
+
+test('index.ts registration approval checks can_delete_plans column before inserting into mobileApp_companyaccount',()=>{
+ const source=readFileSync(new URL('../supabase-api/functions/mobile-api/index.ts',import.meta.url),'utf8');
+ const reqBlock=source.slice(source.indexOf("if(action==='requests')"),source.indexOf("if(action==='requests')")+1500);
+ assert.ok(reqBlock.includes("column_name='can_delete_plans'"));
+ assert.ok(reqBlock.includes('can_delete_plans) VALUES($1::uuid,$2,$3,$4,$5,$6,false)'));
 });
 
 test('commit() verifies metadata and patches appProperties concurrently for source and workbook',async()=>{

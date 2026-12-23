@@ -619,7 +619,12 @@ async function administration(user:any,action:string,req:Request) {
         const result=await tx.unsafe('SELECT app_identity.review_registration($1::uuid,$2,$3,$4) AS result',[item.cloud_id,value.action,value.role||'viewer',user.username]);
         requireValue(!result[0].result.error,result[0].result.error||'No se pudo revisar la solicitud.',409);
       } else if(value.action==='approve') {
-        await tx.unsafe(`INSERT INTO ${central('companyaccount')}(company_id,rut,first_name,last_name,password_hash,role) VALUES($1::uuid,$2,$3,$4,$5,$6)`,[user.company_id,item.rut,item.first_name,item.last_name,item.password_hash,value.role]);
+        const [hasCompanyCol]=await tx.unsafe("SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='mobileApp_companyaccount' AND column_name='can_delete_plans'",[CENTRAL]);
+        if(hasCompanyCol) {
+          await tx.unsafe(`INSERT INTO ${central('companyaccount')}(company_id,rut,first_name,last_name,password_hash,role,can_delete_plans) VALUES($1::uuid,$2,$3,$4,$5,$6,false)`,[user.company_id,item.rut,item.first_name,item.last_name,item.password_hash,value.role]);
+        } else {
+          await tx.unsafe(`INSERT INTO ${central('companyaccount')}(company_id,rut,first_name,last_name,password_hash,role) VALUES($1::uuid,$2,$3,$4,$5,$6)`,[user.company_id,item.rut,item.first_name,item.last_name,item.password_hash,value.role]);
+        }
       }
       await tx.unsafe(`UPDATE ${central('registrationrequest')} SET status=$2,password_hash='',reviewed_at=now(),cloud_synced=true WHERE id=$1`,[item.id,value.action==='approve'?'approved':'rejected']);
     });

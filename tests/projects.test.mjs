@@ -371,11 +371,17 @@ test('projectsWithMeta filters tombstones, returns catalog_revision, and detects
   assert.notEqual(verified.catalog_revision, first.catalog_revision);
 });
 
-test('projectsWithMeta and project() prune orphan mirror rows when Drive confirms 404/trashed', async () => {
+test('projectsWithMeta and project() prune orphan mirror, app_mobile, and tenant rows when Drive confirms 404/trashed', async () => {
   const { pdfRows } = makeHarness();
   const txStatements = [];
   const makeApi = (metaFn) => createProjects({
-    db: { begin: async fn => fn({ unsafe: async (sql, args) => { txStatements.push({ sql, args }); return []; } }) },
+    db: { begin: async fn => fn({ unsafe: async (sql, args) => {
+      txStatements.push({ sql, args });
+      if (sql.includes('information_schema.tables') || sql.includes('information_schema.columns')) return [{ ok: 1 }];
+      if (sql.startsWith('SELECT id FROM "tenant_a"."mobileApp_pdfplan"') && sql.includes('cloud_key=')) return [{ id: 501 }];
+      if (sql.startsWith('SELECT id FROM "tenant_a"."mobileApp_pdfplan"') && sql.includes('draft_of_id')) return [{ id: 501 }, { id: 502 }];
+      return [];
+    } }) },
     q: async (sql, args) => {
       if (sql.includes('FROM "public"."pdf_plans" p') && sql.includes('ORDER BY p.imported_at DESC LIMIT 300')) return [pdfRows[0]];
       if (sql.includes('FROM "public"."pdf_plans" p') && sql.includes('ORDER BY p.imported_at DESC LIMIT 1')) return [pdfRows[0]];
@@ -401,17 +407,30 @@ test('projectsWithMeta and project() prune orphan mirror rows when Drive confirm
   assert.equal(transient.projects.length, 1);
   assert.equal(txStatements.length, 0);
 
-  // Confirmed 404 in verifyDrive prunes orphan mirror row
+  // Confirmed 404 in verifyDrive prunes mirror, app_mobile.projects, and tenant FK children before mobileApp_pdfplan
   const missing = await makeApi(async () => { const e = new Error('gone'); e.status = 404; throw e; }).projectsWithMeta(admin, { verifyDrive: true });
   assert.equal(missing.projects.length, 0);
-  assert.ok(txStatements.some(s => s.sql.includes('DELETE FROM "public"."pdf_plans"')));
-  assert.ok(txStatements.some(s => s.sql.includes('DELETE FROM "public"."saved_projects"')));
+  const idx = pred => txStatements.findIndex(s => pred(s.sql));
+  assert.ok(idx(s => s.includes('DELETE FROM "public"."pdf_plans"')) >= 0);
+  assert.ok(idx(s => s.includes('DELETE FROM "public"."saved_projects"')) >= 0);
+  assert.ok(idx(s => s.includes('DELETE FROM app_mobile.projects')) >= 0);
+  const iMarker = idx(s => s.includes('DELETE FROM "tenant_a"."mobileApp_pdfmarker"'));
+  const iSaved = idx(s => s.includes('DELETE FROM "tenant_a"."mobileApp_savedproject"'));
+  const iLive = idx(s => s.includes('DELETE FROM "tenant_a"."mobileApp_liveplanstate"'));
+  const iRole = idx(s => s.includes('DELETE FROM "tenant_a"."mobileApp_planrole_pdf_plans"'));
+  const iDraft = idx(s => s.includes('DELETE FROM "tenant_a"."mobileApp_pdfplan"') && s.includes('draft_of_id IS NOT NULL'));
+  const iParent = idx(s => s.includes('DELETE FROM "tenant_a"."mobileApp_pdfplan"') && !s.includes('draft_of_id IS NOT NULL'));
+  assert.ok(iMarker >= 0 && iSaved >= 0 && iLive >= 0 && iRole >= 0 && iDraft >= 0 && iParent >= 0);
+  assert.ok(iMarker < iParent && iSaved < iParent && iLive < iParent && iRole < iParent && iDraft < iParent);
+  assert.equal(txStatements[iParent].sql.includes("COALESCE(source,'')=''"), false);
 
-  // Confirmed trashed in project() also prunes orphan mirror row and returns 404
+  // Confirmed trashed in project() also prunes orphan mirror + app_mobile + tenant rows and returns 404
   txStatements.length = 0;
   await assert.rejects(
     makeApi(async (_u, id) => ({ id, trashed: true })).project(admin, pdfRows[0].drive_file_id),
     err => err.status === 404,
   );
   assert.ok(txStatements.some(s => s.sql.includes('DELETE FROM "public"."pdf_plans"')));
+  assert.ok(txStatements.some(s => s.sql.includes('DELETE FROM app_mobile.projects')));
+  assert.ok(txStatements.some(s => s.sql.includes('DELETE FROM "tenant_a"."mobileApp_liveplanstate"')));
 });

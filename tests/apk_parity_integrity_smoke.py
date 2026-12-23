@@ -250,6 +250,80 @@ with tempfile.TemporaryDirectory(prefix='apk-parity-smoke-', ignore_cleanup_erro
         assert pdf_cache.get_cached_pdf(comp_a, 'drive_cross_004') is not None
         assert not PdfPlan.objects.filter(cloud_key='project_keep_002').exists()
         print('[OK] cross-session cache shared while per-user DB remains isolated')
+
+        # 4. cloud_projects(modal=1) purges clean old synced plans absent from remote /projects
+        # while protecting unsynced/error plans and plans imported or saved within the 15s grace window.
+        from datetime import timedelta
+        from django.test import RequestFactory
+        from django.utils import timezone
+
+        engine.activate(session_a)
+        views.invalidate_cloud_cache()
+        old_ts = timezone.now() - timedelta(seconds=60)
+        now_ts = timezone.now()
+
+        modal_old_gone = PdfPlan.objects.create(
+            name='Modal Old Gone.pdf', source='', size=10, imported_by=user_a, owner_username='owner_a',
+            pages=[{'width': 600, 'height': 800}], cloud_key='project_modal_gone', cloud_origin='drive_modal_gone',
+        )
+        PdfPlan.objects.filter(pk=modal_old_gone.pk).update(imported_at=old_ts)
+
+        modal_recent_import = PdfPlan.objects.create(
+            name='Modal Recent Import.pdf', source='', size=10, imported_by=user_a, owner_username='owner_a',
+            pages=[{'width': 600, 'height': 800}], cloud_key='project_modal_recent_imp', cloud_origin='drive_modal_recent_imp',
+        )
+        PdfPlan.objects.filter(pk=modal_recent_import.pk).update(imported_at=now_ts)
+
+        modal_recent_saved = PdfPlan.objects.create(
+            name='Modal Recent Saved.pdf', source='', size=10, imported_by=user_a, owner_username='owner_a',
+            pages=[{'width': 600, 'height': 800}], cloud_key='project_modal_recent_sav', cloud_origin='drive_modal_recent_sav',
+        )
+        PdfPlan.objects.filter(pk=modal_recent_saved.pk).update(imported_at=old_ts)
+        recent_sp = SavedProject.objects.create(
+            name='Modal Recent Saved.pdf', pdf_plan=modal_recent_saved, content=b'zip',
+            saved_by=user_a, cloud_status='synced',
+        )
+        SavedProject.objects.filter(pk=recent_sp.pk).update(saved_at=now_ts)
+
+        modal_err_gone = PdfPlan.objects.create(
+            name='Modal Error Gone.pdf', source='', size=10, imported_by=user_a, owner_username='owner_a',
+            pages=[{'width': 600, 'height': 800}], cloud_key='project_modal_err', cloud_origin='drive_modal_err',
+        )
+        PdfPlan.objects.filter(pk=modal_err_gone.pk).update(imported_at=old_ts)
+        PendingOperation.objects.create(entity='project_modal_err', kind='project', state='error', payload={})
+
+        modal_alive = PdfPlan.objects.create(
+            name='Modal Alive.pdf', source='', size=10, imported_by=user_a, owner_username='owner_a',
+            pages=[{'width': 600, 'height': 800}], cloud_key='project_modal_alive', cloud_origin='drive_modal_alive',
+        )
+        PdfPlan.objects.filter(pk=modal_alive.pk).update(imported_at=old_ts)
+
+        req = RequestFactory().get('/api/projects/cloud/?modal=1')
+        req.user = user_a
+        remote_payload = {
+            'projects': [{
+                'id': 'drive_modal_alive',
+                'projectKey': 'project_modal_alive',
+                'name': 'Modal Alive.pdf',
+                'date': now_ts.isoformat(),
+                'source': 'drive_modal_alive',
+                'workbook': 'wb_modal_alive',
+                'size': 10,
+            }],
+            'deleted': [],
+            'can_delete_plans': True,
+            'catalog_revision': 'rev-modal',
+        }
+        with mock.patch.object(cloud, 'request', return_value=remote_payload) as mock_remote:
+            resp = views.cloud_projects(req)
+        assert resp.status_code == 200
+        mock_remote.assert_called_once_with('/projects')
+        payload = json.loads(resp.content)
+        assert modal_old_gone.pk in payload['purged_local_ids']
+        assert not PdfPlan.objects.filter(pk=modal_old_gone.pk).exists()
+        for survivor in (modal_recent_import, modal_recent_saved, modal_err_gone, modal_alive):
+            assert PdfPlan.objects.filter(pk=survivor.pk).exists(), f'Expected {survivor.name} to survive modal purge'
+        print('[OK] cloud_projects(modal=1) purges stale deleted plans while guarding recent imports/saves and unsynced errors')
     finally:
         engine.activate(None)
         connections.close_all()

@@ -591,7 +591,13 @@
                 }
             }
         }
-        if (autoSaveJobId === jobId) hideAutoSaveBar();
+        if (autoSaveJobId === jobId) {
+            finishAutoSaveBar(jobId, 'error', {
+                detail: 'La subida está tardando más de lo esperado. Seguirá reintentándose en segundo plano.',
+                elapsedMs: performance.now() - startedAt,
+                hideAfterMs: 6000,
+            });
+        }
     }
     async function trackAutoSaveUpload(plan, { label = 'Subiendo cambios a la nube…', doneLabel = 'Subido a la nube', anchor = null } = {}, task) {
         if (!plan || plan.auto_save !== true) return await task();

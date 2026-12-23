@@ -148,6 +148,61 @@ with tempfile.TemporaryDirectory(prefix='planos-latency-smoke-', ignore_cleanup_
             assert results == [{'ok': True}, {'ok': True}], results
             assert len(refresh_calls) == 1, f'Expected 1 refresh call, got {len(refresh_calls)}'
 
+        # 3b. Non-401 HTTPError and failing /auth/refresh must never deadlock _refresh_lock
+        active_session = dict(engine.principal)
+        for status_code in (400, 403, 404, 409, 503):
+            seen_urls = []
+            class StatusOpener:
+                def open(self, req, timeout=120):
+                    seen_urls.append(req.full_url)
+                    raise HTTPError(req.full_url, status_code, 'Err', {}, io.BytesIO(b'{"error":"boom"}'))
+            with patch('android_runtime.cloud.build_opener', return_value=StatusOpener()):
+                try:
+                    cloud.request('/publications/begin', {'x': 1}, _context=cloud.SessionClient(active_session))
+                    raise AssertionError(f'Expected CloudError({status_code})')
+                except cloud.CloudError as exc:
+                    assert exc.status == status_code, (status_code, exc.status)
+                    assert str(exc) == 'boom', str(exc)
+            assert len(seen_urls) == 1, seen_urls
+            assert not cloud._refresh_lock.locked()
+
+        # 401 followed by failing /auth/refresh (401) must exit cleanly without self-deadlock
+        refresh_fail_urls = []
+        class RefreshFailOpener:
+            def open(self, req, timeout=120):
+                refresh_fail_urls.append(req.full_url)
+                raise HTTPError(req.full_url, 401, 'Unauthorized', {}, io.BytesIO(b'{"error":"expired-refresh"}'))
+        with patch('android_runtime.cloud.build_opener', return_value=RefreshFailOpener()):
+            try:
+                cloud.request('/projects', _context=cloud.SessionClient(active_session))
+                raise AssertionError('Expected CloudError(401)')
+            except cloud.CloudError as exc:
+                assert exc.status == 401, exc.status
+                assert str(exc) == 'expired-refresh', str(exc)
+        assert len(refresh_fail_urls) == 2 and refresh_fail_urls[1].endswith('/auth/refresh'), refresh_fail_urls
+        assert not cloud._refresh_lock.locked()
+
+        # 401 -> refresh 200 -> retried request 409 must raise 409 without deadlock
+        retry_409_urls = []
+        class Retry409Opener:
+            def open(self, req, timeout=120):
+                retry_409_urls.append(req.full_url)
+                if req.full_url.endswith('/auth/refresh'):
+                    return FakeResponse({'user': identity, 'access_token': 'tok-retried', 'refresh_token': 'ref-retried'})
+                if req.headers.get('Authorization') == f"Bearer {active_session['access_token']}":
+                    raise HTTPError(req.full_url, 401, 'Unauthorized', {}, io.BytesIO(b'{"error":"expired"}'))
+                raise HTTPError(req.full_url, 409, 'Conflict', {}, io.BytesIO(b'{"error":"drift"}'))
+        with patch('android_runtime.cloud.build_opener', return_value=Retry409Opener()), \
+             patch.object(engine, 'secret_store'):
+            try:
+                cloud.request('/publications/begin', {'x': 1}, _context=cloud.SessionClient(active_session))
+                raise AssertionError('Expected CloudError(409)')
+            except cloud.CloudError as exc:
+                assert exc.status == 409, exc.status
+                assert str(exc) == 'drift', str(exc)
+        assert len(retry_409_urls) == 3, retry_409_urls
+        assert not cloud._refresh_lock.locked()
+
         # 4. publication.publish_project uploads source and workbook in parallel with 1 MiB chunks
         engine.activate(session)
         engine.resource('/')

@@ -242,11 +242,22 @@ test('CSS, pdf-viewer, pdf-workflow, project-workflow, transport, and MainActivi
   const projWf = read(path.join(STATIC, 'project-workflow.js'));
   assert.match(projWf, /window\.confirmPlanDeletion/);
   assert.match(projWf, /hasDuplicateTitle/);
-  assert.match(projWf, /showingLibrary \? 4000 : \(window\.planosNative \? 45000 : 15000\)/);
-  assert.match(projWf, /if \(showingLibrary && refreshCloud && Date\.now\(\) - cloudCheckedAt >= 3500\) showCloudProjects\(\{ quiet: true, modal: true \}\);/);
+  assert.match(projWf, /showingLibrary \? 2500 : \(window\.planosNative \? 45000 : 15000\)/);
+  assert.match(projWf, /if \(showingLibrary && refreshCloud && Date\.now\(\) - cloudCheckedAt >= 2500\) showCloudProjects\(\{ quiet: true, modal: true \}\);/);
+  assert.match(projWf, /previousCloudStatus !== 'synced' && currentSaved\.cloud_status === 'synced'/);
+  assert.match(projWf, /action: 'synced'/);
   assert.match(projWf, /if \(nativeResult\?\.pending\) return false;/);
   assert.match(projWf, /context\.pickerKind === 'pdf-import'/);
   assert.match(projWf, /clear-picked-file/);
+
+  assert.match(pdfWf, /action: 'created', cloud_key: imported\.cloud_key \|\| ''/);
+
+  const inboxJs = read(path.join(STATIC, 'maintenance-inbox.js'));
+  assert.match(inboxJs, /window\.setInterval\(refreshInbox, 4000\);/);
+
+  const inboxKt = read(path.join(ROOT, 'android/app/src/main/java/cl/planos/local/InboxWorker.kt'));
+  assert.match(inboxKt, /internal fun pollNow\(/);
+  assert.match(inboxKt, /ListenableWorker\.Result/);
 
   const transport = read(path.join(ROOT, 'web/native/transport.js'));
   assert.match(transport, /\/__picked_file\//);
@@ -256,5 +267,8 @@ test('CSS, pdf-viewer, pdf-workflow, project-workflow, transport, and MainActivi
   assert.match(kt, /clear-picked-file/);
   assert.match(kt, /awaitingPickerResult/);
   assert.match(kt, /shouldInterceptRequest error:/);
+  assert.match(kt, /startForegroundInboxPolling\(\)/);
+  assert.match(kt, /override fun onPause\(\)/);
+  assert.match(kt, /stopForegroundInboxPolling\(\)/);
   assert.equal(kt.includes('Base64.encodeToString'), false);
 });

@@ -1460,9 +1460,17 @@
                         current.refresh?.();
                     }
                 }
+                const previousCloudStatus = active.plan.cloud_status;
                 if (!active.plan.saved_at || Date.parse(currentSaved.date) > Date.parse(active.plan.saved_at)) active.plan._saveRequestError = '';
                 active.plan.saved_at = currentSaved.date;
                 applyCloudState(active.plan, currentSaved);
+                if (previousCloudStatus !== 'synced' && currentSaved.cloud_status === 'synced') {
+                    window.relOffline?.notifyCatalogChanged?.({
+                        action: 'synced',
+                        cloud_key: currentSaved.cloud_key || active.plan.cloud_key || '',
+                        cloud_origin: currentSaved.cloud_origin || active.plan.cloud_origin || '',
+                    });
+                }
                 update();
             }
             if (statusOnly || (quiet && !byId('modalSavedPlans').classList.contains('show'))) return;
@@ -1868,7 +1876,7 @@
         if (!showingLibrary && !active) return;
         localCheckedAt = Date.now();
         listSaved({ quiet: true, statusOnly: !showingLibrary });
-        if (showingLibrary && refreshCloud && Date.now() - cloudCheckedAt >= 3500) showCloudProjects({ quiet: true, modal: true });
+        if (showingLibrary && refreshCloud && Date.now() - cloudCheckedAt >= 2500) showCloudProjects({ quiet: true, modal: true });
     }
     window.addEventListener('pwa-catalog-changed', ({ detail }) => {
         if (detail?.action === 'deleted') {
@@ -1908,7 +1916,7 @@
     setInterval(() => {
         const showingLibrary = byId('modalSavedPlans').classList.contains('show');
         const pending = ['pending', 'uploaded', 'partial'].includes(active?.plan.cloud_status);
-        const interval = pending ? 2000 : (showingLibrary ? 4000 : (window.planosNative ? 45000 : 15000));
+        const interval = pending ? 2000 : (showingLibrary ? 2500 : (window.planosNative ? 45000 : 15000));
         if (Date.now() - localCheckedAt >= interval) synchronize(showingLibrary);
     }, 1000);
     async function openPlan(kind, plan, options) {

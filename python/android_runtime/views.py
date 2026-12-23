@@ -11,8 +11,8 @@ from django.core.exceptions import ValidationError
 from mobileApp.authorization import api_permissions
 from .cloud import CloudError
 
-_CLOUD_PROJECTS_TTL = 60.0
-_CLOUD_PROJECTS_MODAL_TTL = 3.5
+_CLOUD_PROJECTS_TTL = 10.0
+_CLOUD_PROJECTS_MODAL_TTL = 2.0
 _LIVE_POLL_INTERVAL = 1.2
 _open_project_locks_guard = threading.Lock()
 _open_project_locks = {}

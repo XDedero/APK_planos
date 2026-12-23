@@ -153,21 +153,21 @@ export function createPublications(d) {
     check(op.kind==='project','Tipo de operación no válido.');
     check(await canEdit(user,op.entity,op.payload.owner_username,op.payload.edit_sector_id),'Ya no tienes permiso para publicar este plano.',403);
     const files={};
-    for(const role of ['source','workbook']) {
+    await Promise.all(['source','workbook'].map(async role=>{
       const uploaded=existingSource(op,role)||op.uploads[role]?.file;
       check(uploaded,'La transferencia todavía no está completa.',409);
       const f=await metadata(user,uploaded.id),expected=op.payload.files[role];
       check(!f.trashed&&Number(f.size)===expected.size&&f.md5Checksum===expected.md5,'El archivo cambió durante la publicación. Tu copia local se conserva.',409);
       files[role]=f;
-    }
+    }));
     // New files become visible to the PWA only once the complete pair exists.
-    for(const role of ['source','workbook']) {
+    await Promise.all(['source','workbook'].map(async role=>{
       const props={...(files[role].appProperties||{}),associationKey:op.entity,localRecordKey:op.entity+(role==='workbook'?'_xlsx':''),mobileOperation:op.id};
       if(files[role].appProperties?.associationKey!==op.entity) {
         const r=await drive(user,'/files/'+files[role].id+'?fields='+fields,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({appProperties:props})});
         check(r.ok,'No se pudo confirmar la asociación de los archivos. Se reintentará.',503);files[role]=await r.json();
       }
-    }
+    }));
     const m=op.payload.manifest,schema=mirror(user),{folders}=await credentials(user);
     const revision=await pairRevision(op.entity,files.source,files.workbook);
     const receipt={id:files.source.id,projectKey:op.entity,revision,name:op.payload.name,kind:'pdf',files,source:files.source.id,workbook:files.workbook.id,owner_username:op.payload.owner_username};

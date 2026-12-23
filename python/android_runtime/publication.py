@@ -1,5 +1,6 @@
 """Device outbox: bounded transfers, isolated account, confirmed server receipt."""
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import copy,hashlib,json,logging,shutil,tempfile,threading,zipfile
 from pathlib import Path
 from uuid import uuid4
@@ -429,8 +430,35 @@ def publish_project(operation,work=None,client=None,progress=lambda *_:None,firs
             if not source_path.exists():
                 with zipfile.ZipFile(archive) as package,package.open(manifest['source']) as src_pdf,source_path.open('wb') as out_pdf:
                     shutil.copyfileobj(src_pdf,out_pdf)
-            upload_file(begin,'source',source_path,client,lambda ratio:progress('pdf',int(15+ratio*35)),resume=resume_upload)
-        upload_file(begin,'workbook',book_path,client,lambda ratio:progress('excel',int((50 if not skip_source else 20)+ratio*(35 if not skip_source else 65))),resume=resume_upload)
+            from django.db import connections
+            progress_lock=threading.Lock()
+            ratios={'source':0.0,'workbook':0.0}
+            last_pct=[15]
+            def report(role,ratio):
+                with progress_lock:
+                    ratios[role]=ratio
+                    pct=max(last_pct[0],int(15+(ratios['source']*0.5+ratios['workbook']*0.5)*70))
+                    last_pct[0]=pct
+                    progress('pdf' if ratios['source']<1.0 else 'excel',pct)
+            def upload_role(role,file_path):
+                try:
+                    upload_file(begin,role,file_path,client,lambda ratio:report(role,ratio),resume=resume_upload)
+                finally:
+                    connections.close_all()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                src_future=pool.submit(upload_role,'source',source_path)
+                wb_future=pool.submit(upload_role,'workbook',book_path)
+                first_error=None
+                for future in (src_future,wb_future):
+                    try:
+                        future.result()
+                    except Exception as exc:
+                        if first_error is None:
+                            first_error=exc
+                if first_error is not None:
+                    raise first_error
+        else:
+            upload_file(begin,'workbook',book_path,client,lambda ratio:progress('excel',int(20+ratio*65)),resume=resume_upload)
         progress('database',95)
         return client.request('/publications/commit',{'operation_id':cloud_op_id})
 
@@ -447,7 +475,7 @@ def upload_file(begin,role,path,client,progress=lambda *_:None,*,resume=True):
     progress(offset/size)
     with path.open('rb') as source:
         while offset<size:
-            source.seek(offset);chunk=source.read(min(512*1024,size-offset))
+            source.seek(offset);chunk=source.read(min(1024*1024,size-offset))
             result=client.request(route,method='PUT',binary=chunk,content_type='application/octet-stream',
                 extra_headers={'Content-Range':f'bytes {offset}-{offset+len(chunk)-1}/{size}'})
             next_offset=result.get('offset')

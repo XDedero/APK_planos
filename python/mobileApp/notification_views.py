@@ -69,6 +69,7 @@ def compose_announcement(request):
                     for recipient_id in recipient_ids
                 ], batch_size=500)
                 touch_inboxes(recipient_ids)
+                transaction.on_commit(push_worker_wakeup.set)
             count = len(items)
             messages.success(request, 'Notificación enviada a 1 usuario.' if count == 1
                              else f'Notificación enviada a {count} usuarios.')

@@ -12,6 +12,7 @@ from django.views.decorators.http import require_GET, require_POST
 from .accounts import is_primary_administrator
 from .authorization import is_administrator
 from .company_brand import brand_context
+from .device_push import push_worker_wakeup
 from .maintenance_alerts import (
     ACTION_KINDS, account_name, current_buttons, generate_alerts, prune_expired_notifications, touch_inboxes,
 )
@@ -203,6 +204,7 @@ def reply_to_notification(request, notification_id):
         )
         messages.success(request, f'Mensaje enviado a {alert.responsible_name}.')
         touch_inboxes({alert.responsible_id})
+        transaction.on_commit(push_worker_wakeup.set)
     return redirect('notifications')
 
 

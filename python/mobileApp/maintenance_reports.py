@@ -340,6 +340,8 @@ def archive_deleted_button(button):
         )
     notices.update(**values)
     touch_inboxes(affected)
+    if affected:
+        transaction.on_commit(push_worker_wakeup.set)
 
 
 def archive_plan_buttons(plan, buttons):

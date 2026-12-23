@@ -17,48 +17,9 @@ import java.util.concurrent.TimeUnit
 
 class InboxWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
     override fun doWork(): Result {
-        val result = pollInbox()
+        val result = pollNow(applicationContext) { isStopped }
         if (!isStopped && isActive(applicationContext)) runCatching { noticeApkRelease() }
         return result
-    }
-
-    private fun pollInbox(): Result = synchronized(pollLock) {
-        val context = applicationContext
-        val prefs = preferences(context)
-        val manager = context.getSystemService(NotificationManager::class.java)
-        val (pollGeneration, previousOwner, revision) = synchronized(deliveryLock) {
-            if (isStopped || !isActive(context)) return Result.success()
-            manager.cancel(104) // Remove the summary posted by earlier versions.
-            Triple(generation, prefs.getString("owner", "").orEmpty(), prefs.getString("revision", "").orEmpty())
-        }
-        try {
-            val response = JSONObject(LocalEngine.noticeEvents(context, previousOwner, revision))
-            synchronized(deliveryLock) {
-                if (isStopped || pollGeneration != generation || !isActive(context)) return Result.success()
-                val owner = response.optString("owner")
-                if (owner != previousOwner) manager.cancelAll()
-                if (owner.isEmpty()) {
-                    clearDelivery(context, prefs)
-                    return Result.success()
-                }
-                val items = response.optJSONArray("events") ?: return Result.success()
-                ensureChannel(manager)
-                val old = if (owner == previousOwner) prefs.getStringSet("seen", emptySet()) ?: emptySet() else emptySet()
-                val current = mutableSetOf<String>()
-                for (index in 0 until items.length()) {
-                    val item = items.getJSONObject(index)
-                    val id = item.getString("id")
-                    current.add(id)
-                    if (id !in old) publish(context, manager, item)
-                }
-                prefs.edit().putString("owner", owner).putString("revision", response.getString("revision"))
-                    .putStringSet("seen", current).apply()
-            }
-            Result.success()
-        } catch (error: Exception) {
-            Log.w("InboxWorker", "No se pudo consultar notificaciones del buzón", error)
-            Result.retry()
-        }
     }
 
     private fun noticeApkRelease() {
@@ -76,29 +37,6 @@ class InboxWorker(context: Context, params: WorkerParameters) : Worker(context, 
         }
     }
 
-    private fun publish(context: Context, manager: NotificationManager, item: JSONObject) {
-        val update = item.optString("kind") == "update"
-        val intent = Intent(context, MainActivity::class.java).setAction(if (update) OPEN_UPDATE else OPEN_INBOX)
-            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        val open = PendingIntent.getActivity(context, if (update) 2 else 1, intent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val body = item.getString("body")
-        val notification = Notification.Builder(context, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle(item.getString("title"))
-            .setContentText(body)
-            .setStyle(Notification.BigTextStyle().bigText(body))
-            .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setOnlyAlertOnce(true)
-            .setAutoCancel(true)
-            .setContentIntent(open)
-        if (update) notification.addAction(
-            Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(context,
-                android.R.drawable.stat_sys_download), "Actualizar", open).build()
-        )
-        manager.notify(item.getString("id"), 104, notification.build())
-    }
-
     companion object {
         const val OPEN_INBOX = "cl.planos.local.OPEN_INBOX"
         const val OPEN_UPDATE = "cl.planos.local.OPEN_UPDATE"
@@ -109,6 +47,67 @@ class InboxWorker(context: Context, params: WorkerParameters) : Worker(context, 
         private val deliveryLock = Any()
         private var generation = 0L
         private val connection = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+
+        internal fun pollNow(context: Context, isStopped: () -> Boolean = { false }): ListenableWorker.Result = synchronized(pollLock) {
+            val prefs = preferences(context)
+            val manager = context.getSystemService(NotificationManager::class.java)
+            val (pollGeneration, previousOwner, revision) = synchronized(deliveryLock) {
+                if (isStopped() || !isActive(context)) return ListenableWorker.Result.success()
+                manager.cancel(104) // Remove the summary posted by earlier versions.
+                Triple(generation, prefs.getString("owner", "").orEmpty(), prefs.getString("revision", "").orEmpty())
+            }
+            try {
+                val response = JSONObject(LocalEngine.noticeEvents(context, previousOwner, revision))
+                synchronized(deliveryLock) {
+                    if (isStopped() || pollGeneration != generation || !isActive(context)) return ListenableWorker.Result.success()
+                    val owner = response.optString("owner")
+                    if (owner != previousOwner) manager.cancelAll()
+                    if (owner.isEmpty()) {
+                        clearDelivery(context, prefs)
+                        return ListenableWorker.Result.success()
+                    }
+                    val items = response.optJSONArray("events") ?: return ListenableWorker.Result.success()
+                    ensureChannel(manager)
+                    val old = if (owner == previousOwner) prefs.getStringSet("seen", emptySet()) ?: emptySet() else emptySet()
+                    val current = mutableSetOf<String>()
+                    for (index in 0 until items.length()) {
+                        val item = items.getJSONObject(index)
+                        val id = item.getString("id")
+                        current.add(id)
+                        if (id !in old) publish(context, manager, item)
+                    }
+                    prefs.edit().putString("owner", owner).putString("revision", response.getString("revision"))
+                        .putStringSet("seen", current).apply()
+                }
+                ListenableWorker.Result.success()
+            } catch (error: Exception) {
+                Log.w("InboxWorker", "No se pudo consultar notificaciones del buzón", error)
+                ListenableWorker.Result.retry()
+            }
+        }
+
+        private fun publish(context: Context, manager: NotificationManager, item: JSONObject) {
+            val update = item.optString("kind") == "update"
+            val intent = Intent(context, MainActivity::class.java).setAction(if (update) OPEN_UPDATE else OPEN_INBOX)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            val open = PendingIntent.getActivity(context, if (update) 2 else 1, intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            val body = item.getString("body")
+            val notification = Notification.Builder(context, CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle(item.getString("title"))
+                .setContentText(body)
+                .setStyle(Notification.BigTextStyle().bigText(body))
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setOnlyAlertOnce(true)
+                .setAutoCancel(true)
+                .setContentIntent(open)
+            if (update) notification.addAction(
+                Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(context,
+                    android.R.drawable.stat_sys_download), "Actualizar", open).build()
+            )
+            manager.notify(item.getString("id"), 104, notification.build())
+        }
 
         fun preferences(context: Context): SharedPreferences =
             context.getSharedPreferences("inbox-delivery", Context.MODE_PRIVATE)

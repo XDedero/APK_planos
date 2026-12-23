@@ -18,6 +18,9 @@ from .models import LatestMaintenance, MaintenanceInboxState, MaintenanceNotific
 logger = logging.getLogger(__name__)
 REMINDER_LEAD_TIME = timedelta(days=2)
 NOTIFICATION_TTL = timedelta(hours=24)
+PUSH_POLL_INTERVAL = 10
+MAINTENANCE_CHECK_INTERVAL = 60
+CLEANUP_INTERVAL = 300
 ACTION_KINDS = MaintenanceNotification.ACTION_KINDS
 
 
@@ -148,6 +151,8 @@ def record_notifications(button, today, responsible):
     if rescheduled_ids:
         reset_push(notifications.filter(pk__in=rescheduled_ids))
     touch_inboxes(changed)
+    if changed:
+        transaction.on_commit(push_worker_wakeup.set)
 
 
 def current_buttons(model):
@@ -177,15 +182,18 @@ def generate_alerts(*, today=None, recipient=None):
                 record_notifications(button, today, responsible)
 
 
-def generate_all_workspaces(*, check_maintenance=True):
+def generate_all_workspaces(*, check_maintenance=True, run_cleanup=None):
     from .maintenance_reports import cleanup_reports, restore_pending_review_notices
 
+    if run_cleanup is None:
+        run_cleanup = check_maintenance
     if check_maintenance:
         prune_expired_notifications()
         generate_alerts()
         restore_pending_review_notices()
-        cleanup_reports()
     deliver_push_notifications()
+    if run_cleanup:
+        cleanup_reports()
     if not settings.PLANOS_CLOUD_MODE:
         return
     from .company_access import usable_companies
@@ -204,6 +212,7 @@ def generate_all_workspaces(*, check_maintenance=True):
                     *CompanyAdminSetup.objects.filter(company_id=company_id),
                     *CompanyAccount.objects.filter(company_id=company_id, role=UserProfile.Role.ADMINISTRATOR),
                 ]
+            if run_cleanup:
                 drive = load_drive(company_id, CompanyDriveConnection.objects.filter(company_id=company_id).first())
             with using_schema(schema):
                 for account in accounts:
@@ -212,33 +221,37 @@ def generate_all_workspaces(*, check_maintenance=True):
                     prune_expired_notifications()
                     generate_alerts()
                     restore_pending_review_notices()
-                if drive:
+                deliver_push_notifications(schema=schema)
+                if run_cleanup and drive:
                     token = workspace.set(Workspace(schema, str(company_id), {}, drive))
                     try:
                         cleanup_reports()
                     finally:
                         workspace.reset(token)
-                deliver_push_notifications(schema=schema)
         except DatabaseError:
             logger.exception('No se pudieron generar las alertas de mantención del espacio %s.', schema)
 
 
 def watch_for_maintenance_notifications():
     next_maintenance = 0
+    next_cleanup = 0
     while True:
         push_worker_wakeup.clear()
         close_old_connections()
         try:
             now = monotonic()
             check_maintenance = now >= next_maintenance
+            run_cleanup = now >= next_cleanup
             if check_maintenance:
-                next_maintenance = now + 300
-            generate_all_workspaces(check_maintenance=check_maintenance)
+                next_maintenance = now + MAINTENANCE_CHECK_INTERVAL
+            if run_cleanup:
+                next_cleanup = now + CLEANUP_INTERVAL
+            generate_all_workspaces(check_maintenance=check_maintenance, run_cleanup=run_cleanup)
         except Exception:
             logger.exception('No se pudieron generar las alertas de mantención.')
         finally:
             close_old_connections()
-        push_worker_wakeup.wait(30)
+        push_worker_wakeup.wait(PUSH_POLL_INTERVAL)
 
 
 def start_maintenance_worker():

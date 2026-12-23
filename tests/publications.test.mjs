@@ -126,3 +126,56 @@ test('delete permanently removes project and tombstones without inserting into m
  assert.ok(stubDelete);
  assert.ok(stubDelete.sql.includes("COALESCE(source,'')=''"));
 });
+
+test('commit() verifies metadata and patches appProperties concurrently for source and workbook',async()=>{
+ const md5Src='a'.repeat(32);
+ const md5Wb='c'.repeat(32);
+ const opRow={
+  id,company_id:user.company_id,principal_id:user.principal_id,entity:value.project_key,kind:'project',state:'uploaded',
+  payload:{...value,owner_username:'owner',existing:null},
+  uploads:{
+   source:{file:{id:'src_file_1',size:'4',md5Checksum:md5Src,appProperties:{}}},
+   workbook:{file:{id:'wb_file_1',size:'4',md5Checksum:md5Wb,appProperties:{}}},
+  },
+ };
+ const activeGet=new Set();
+ const activePatch=new Set();
+ let maxGetConcurrency=0;
+ let maxPatchConcurrency=0;
+ const tx={unsafe:async(sql)=>{
+  if(sql.includes('INSERT INTO "tenant_a"."workbook_documents"'))return [{id:11}];
+  if(sql.includes('INSERT INTO "tenant_a"."pdf_plans"'))return [{id:22}];
+  return [];
+ }};
+ const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+ const {api}=fixture({
+  tenant:()=>'tenant_a',
+  q:async(sql,args)=>{
+   if(sql.startsWith('SELECT * FROM app_mobile.operations'))return args[0]===id?[opRow]:[];
+   return [];
+  },
+  db:{json:v=>v,begin:async cb=>cb(tx)},
+  drive:async(_u,path,opts)=>{
+   const isPatch=opts?.method==='PATCH';
+   const fileId=path.includes('src_file_1')?'src_file_1':'wb_file_1';
+   const expectedMd5=fileId==='src_file_1'?md5Src:md5Wb;
+   if(isPatch){
+    activePatch.add(fileId);
+    maxPatchConcurrency=Math.max(maxPatchConcurrency,activePatch.size);
+    await delay(40);
+    activePatch.delete(fileId);
+    return new Response(JSON.stringify({id:fileId,size:'4',md5Checksum:expectedMd5,trashed:false,appProperties:{associationKey:value.project_key}}),{status:200});
+   }
+   activeGet.add(fileId);
+   maxGetConcurrency=Math.max(maxGetConcurrency,activeGet.size);
+   await delay(40);
+   activeGet.delete(fileId);
+   return new Response(JSON.stringify({id:fileId,size:'4',md5Checksum:expectedMd5,trashed:false,appProperties:{}}),{status:200});
+  },
+ });
+ const receipt=await api.commit(user,{operation_id:id});
+ assert.equal(receipt.source,'src_file_1');
+ assert.equal(receipt.workbook,'wb_file_1');
+ assert.equal(maxGetConcurrency,2,'Expected source and workbook metadata checks to run concurrently');
+ assert.equal(maxPatchConcurrency,2,'Expected source and workbook appProperties PATCH calls to run concurrently');
+});

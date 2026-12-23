@@ -165,6 +165,7 @@ class SessionClient:
     def __init__(self, session):
         import copy
         self.session = copy.deepcopy(session)
+        self._refresh_lock = threading.Lock()
 
     def renew(self, value):
         from . import engine
@@ -176,6 +177,9 @@ class SessionClient:
 
     def request(self, path, data=None, **kwargs):
         return request(path, data, _context=self, **kwargs)
+
+
+_refresh_lock = threading.Lock()
 
 
 def request(path, data=None, *, method=None, output=None, body_file=None, content_type=None,
@@ -221,15 +225,21 @@ def request(path, data=None, *, method=None, output=None, body_file=None, conten
         if (error.code == 401 and _retry and path not in ('/auth/login', '/auth/refresh', '/auth/logout')
                 and session and session.get('refresh_token')):
             error.close()
-            renewed = request('/auth/refresh', {'refresh_token': session['refresh_token']}, _retry=False, _context=_context, timeout=timeout)
-            identity = renewed.get('user', {})
-            if (identity.get('company_id') != session['user']['company_id']
-                    or identity.get('principal_id') != session['user']['principal_id']):
-                raise CloudError('La sesión cambió. Inicia sesión nuevamente.', 401)
-            if _context:
-                _context.renew(renewed)
-            else:
-                engine.renew_session(renewed)
+            guard = _context._refresh_lock if _context else _refresh_lock
+            with guard:
+                current_session = _context.session if _context else engine.principal
+                if current_session and current_session.get('access_token') != session.get('access_token'):
+                    renewed = current_session
+                else:
+                    renewed = request('/auth/refresh', {'refresh_token': (current_session or session)['refresh_token']}, _retry=False, _context=_context, timeout=timeout)
+                    identity = renewed.get('user', {})
+                    if (identity.get('company_id') != session['user']['company_id']
+                            or identity.get('principal_id') != session['user']['principal_id']):
+                        raise CloudError('La sesión cambió. Inicia sesión nuevamente.', 401)
+                    if _context:
+                        _context.renew(renewed)
+                    else:
+                        engine.renew_session(renewed)
             return request(path, data, method=method, output=output, body_file=body_file,
                            content_type=content_type, binary=binary, extra_headers=extra_headers,
                            _retry=False, _context=_context, _photo=_photo, timeout=timeout)

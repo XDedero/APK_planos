@@ -185,10 +185,29 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     }
   }
 
-  async function revision(user, uid, {ensureAlerts = true} = {}) {
-    await pruneExpired(user, uid);
-    if (ensureAlerts) {
-      await ensureOwnAlerts(user, uid);
+  const MAINTENANCE_CHECK_TTL_MS = 60_000;
+  const lastMaintenanceCheck = new Map();
+
+  async function revision(user, uid, {ensureAlerts = true, forceCheck = false} = {}) {
+    const checkKey = `${tenant(user)}:${uid}`;
+    const now = Date.now();
+    const entry = lastMaintenanceCheck.get(checkKey) || { prune: 0, alerts: 0 };
+    const shouldPrune = forceCheck || (now - entry.prune >= MAINTENANCE_CHECK_TTL_MS);
+    const shouldCheckAlerts = ensureAlerts && (forceCheck || (now - entry.alerts >= MAINTENANCE_CHECK_TTL_MS));
+    if (shouldPrune || shouldCheckAlerts) {
+      if (lastMaintenanceCheck.size > 2000 && !lastMaintenanceCheck.has(checkKey)) {
+        const oldestKey = lastMaintenanceCheck.keys().next().value;
+        if (oldestKey !== undefined) lastMaintenanceCheck.delete(oldestKey);
+      }
+      if (shouldPrune) {
+        entry.prune = now;
+        await pruneExpired(user, uid);
+      }
+      if (shouldCheckAlerts) {
+        entry.alerts = now;
+        await ensureOwnAlerts(user, uid);
+      }
+      lastMaintenanceCheck.set(checkKey, entry);
     }
     const [row] = await q(`SELECT ${dates} AS day, coalesce((SELECT revision::text
        FROM ${model(user,'maintenanceinboxstate')} WHERE user_id=$1),'') AS revision`, [uid]);
@@ -196,7 +215,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
   }
 
   async function snapshot(user, uid) {
-    const initial = await revision(user, uid);
+    const initial = await revision(user, uid, {forceCheck: true});
     const rows = await q(`SELECT n.*, n.id AS pk, n.day::text AS day, n.due_date::text AS due_date,
       n.last_maintenance::text AS last_maintenance, l.title AS latest_title, l.description AS latest_description,
       l.performed_on::text AS latest_date, coalesce(to_jsonb(l)->'used_parts', '[]'::jsonb) AS latest_used_parts

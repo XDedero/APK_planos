@@ -245,34 +245,55 @@ async function canEdit(user:any,key:string,owner:string,sectorId?:string) {
   return grant.level!==null;
 }
 const credentialsCache=new Map<string,{value:any,expires:number}>();
+const credentialsInflight=new Map<string,Promise<any>>();
 async function credentials(user:any) {
   const cached=credentialsCache.get(user.company_id);
   if(cached && cached.expires>Date.now()) return cached.value;
-  const rows=await q(`SELECT a.account_id,s.decrypted_secret,d.root_id,d.folder_ids FROM ${central('drivestorageaccount')} a
-    JOIN vault.decrypted_secrets s ON s.id=a.secret_id AND s.name='planos_drive_account_'||replace(a.id::text,'-','')
-    LEFT JOIN ${central('companydriveconnection')} d ON d.company_id=a.company_id WHERE a.company_id=$1::uuid`,[user.company_id]);
-  requireValue(rows.length===1,"No está disponible la autorización de almacenamiento de esta empresa.",503);
-  const payload=JSON.parse(rows[0].decrypted_secret);
-  requireValue(payload.account_id===rows[0].account_id,"La autorización de almacenamiento no coincide.",503);
-  const value={oauth:payload,folders:rows[0].folder_ids||{pdf:'1d7sf6i8zPsi52JVQJuaPu-Vv25GHHXoX',excel:'13sc_1Nt_LBWvKNlGPV42LLb6XP6Qd0-s'},root:rows[0].root_id||'root'};
-  credentialsCache.set(user.company_id,{value,expires:Date.now()+60_000});
-  return value;
+  const inflight=credentialsInflight.get(user.company_id);
+  if(inflight) return inflight;
+  const promise=(async()=>{
+    const rows=await q(`SELECT a.account_id,s.decrypted_secret,d.root_id,d.folder_ids FROM ${central('drivestorageaccount')} a
+      JOIN vault.decrypted_secrets s ON s.id=a.secret_id AND s.name='planos_drive_account_'||replace(a.id::text,'-','')
+      LEFT JOIN ${central('companydriveconnection')} d ON d.company_id=a.company_id WHERE a.company_id=$1::uuid`,[user.company_id]);
+    requireValue(rows.length===1,"No está disponible la autorización de almacenamiento de esta empresa.",503);
+    const payload=JSON.parse(rows[0].decrypted_secret);
+    requireValue(payload.account_id===rows[0].account_id,"La autorización de almacenamiento no coincide.",503);
+    const value={oauth:payload,folders:rows[0].folder_ids||{pdf:'1d7sf6i8zPsi52JVQJuaPu-Vv25GHHXoX',excel:'13sc_1Nt_LBWvKNlGPV42LLb6XP6Qd0-s'},root:rows[0].root_id||'root'};
+    credentialsCache.set(user.company_id,{value,expires:Date.now()+60_000});
+    return value;
+  })();
+  credentialsInflight.set(user.company_id,promise);
+  try { return await promise; }
+  finally { if(credentialsInflight.get(user.company_id)===promise) credentialsInflight.delete(user.company_id); }
 }
 const driveTokens=new Map<string,{signature:string,token:string,expires:number}>();
+const driveTokenRefreshes=new Map<string,Promise<{signature:string,token:string,expires:number}>>();
 async function drive(user:any,path:string,options:RequestInit={}) {
   const {oauth}=await credentials(user);
   const signature=await digest(JSON.stringify(oauth));
   let cached=driveTokens.get(user.company_id);
   if(!cached||cached.signature!==signature||cached.expires<Date.now()) {
-    const refresh=await fetch('https://oauth2.googleapis.com/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({client_id:oauth.client_id,client_secret:oauth.client_secret,refresh_token:oauth.refresh_token,grant_type:'refresh_token'})});
-    const authorization=await refresh.json();
-    requireValue(refresh.ok && authorization.access_token,"La autorización de almacenamiento necesita renovarse desde el panel del dueño.",503);
-    cached={signature,token:authorization.access_token,expires:Date.now()+Math.max(60,Number(authorization.expires_in||3600)-120)*1000};
-    driveTokens.set(user.company_id,cached);
+    let refreshing=driveTokenRefreshes.get(user.company_id);
+    if(!refreshing) {
+      refreshing=(async()=>{
+        const refresh=await fetch('https://oauth2.googleapis.com/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({client_id:oauth.client_id,client_secret:oauth.client_secret,refresh_token:oauth.refresh_token,grant_type:'refresh_token'})});
+        const authorization=await refresh.json();
+        requireValue(refresh.ok && authorization.access_token,"La autorización de almacenamiento necesita renovarse desde el panel del dueño.",503);
+        const entry={signature,token:authorization.access_token,expires:Date.now()+Math.max(60,Number(authorization.expires_in||3600)-120)*1000};
+        driveTokens.set(user.company_id,entry);
+        return entry;
+      })();
+      driveTokenRefreshes.set(user.company_id,refreshing);
+    }
+    try {
+      cached=await refreshing;
+    } finally {
+      if(driveTokenRefreshes.get(user.company_id)===refreshing) driveTokenRefreshes.delete(user.company_id);
+    }
   }
   const headers=new Headers(options.headers);headers.set('Authorization','Bearer '+cached.token);
   const response=await fetch(path.startsWith('https://www.googleapis.com/')?path:'https://www.googleapis.com/drive/v3'+path,{...options,headers});
-  if(response.status===401) { driveTokens.delete(user.company_id); credentialsCache.delete(user.company_id); }
+  if(response.status===401) { driveTokens.delete(user.company_id); driveTokenRefreshes.delete(user.company_id); credentialsCache.delete(user.company_id); }
   return response;
 }
 const {projects,projectsWithMeta,project,liveState,setAutoSave,permittedFile}=createProjects({db,q,table,tenant,mirror,requireValue,getPublications:()=>publications,getRepairs:()=>repairs,userId});
@@ -421,21 +442,22 @@ async function editGrants(user:any,id:string,req:Request) {
 async function projectMetadata(user:any,id:string,prefetchedItem:any=null) {
   const item=prefetchedItem||await project(user,id),schema=mirror(user),tenantSchema=tenant(user);
   requireValue(item.kind==='pdf'&&!item.archive,'Este proyecto utiliza su propio archivo portable.',400);
-  const rows=await q(`SELECT p.id,p.name,p.display_settings,to_jsonb(p)->'sectors' AS sectors,w.plan_mode
-    FROM ${table(schema,'pdf_plans')} p LEFT JOIN ${table(schema,'workbook_documents')} w ON w.drive_file_id=$2
-    WHERE p.drive_file_id=$1 AND (p.workbook_id=w.id OR p.listing_id=w.id)`,[item.source,item.workbook]);
+  const [rows, sheets, tenantPlans]=await Promise.all([
+    q(`SELECT p.id,p.name,p.display_settings,to_jsonb(p)->'sectors' AS sectors,w.plan_mode
+      FROM ${table(schema,'pdf_plans')} p LEFT JOIN ${table(schema,'workbook_documents')} w ON w.drive_file_id=$2
+      WHERE p.drive_file_id=$1 AND (p.workbook_id=w.id OR p.listing_id=w.id)`,[item.source,item.workbook]),
+    q(`SELECT s.name,s.is_listing,s.is_primary,s.is_protected,s.listing_order,s.origin_uuid::text
+      FROM ${table(schema,'plan_workbook_sheets')} s JOIN ${table(schema,'workbook_documents')} w ON w.id=s.workbook_id
+      WHERE w.drive_file_id=$1 ORDER BY s.id`,[item.workbook]),
+    q(`SELECT id,name,to_jsonb(p)->'sectors' AS sectors,display_settings,(to_jsonb(p)->>'auto_save') AS auto_save
+      FROM ${table(tenantSchema,'mobileApp_pdfplan')} p
+      WHERE (cloud_origin=$1 OR cloud_key=$2) AND draft_of_id IS NULL
+      ORDER BY (cloud_key=$2) DESC, id DESC LIMIT 1`,
+      [item.source,item.projectKey]),
+  ]);
   requireValue(rows.length===1,'El PDF y el Excel ya no corresponden al mismo proyecto. Actualiza la lista.',409);
   const p=rows[0];
-  const sheets=await q(`SELECT s.name,s.is_listing,s.is_primary,s.is_protected,s.listing_order,s.origin_uuid::text
-    FROM ${table(schema,'plan_workbook_sheets')} s JOIN ${table(schema,'workbook_documents')} w ON w.id=s.workbook_id
-    WHERE w.drive_file_id=$1 ORDER BY s.id`,[item.workbook]);
-  const [tenantPlan]=await q(
-    `SELECT id,name,to_jsonb(p)->'sectors' AS sectors,display_settings,(to_jsonb(p)->>'auto_save') AS auto_save
-     FROM ${table(tenantSchema,'mobileApp_pdfplan')} p
-     WHERE (cloud_origin=$1 OR cloud_key=$2) AND draft_of_id IS NULL
-     ORDER BY (cloud_key=$2) DESC, id DESC LIMIT 1`,
-    [item.source,item.projectKey],
-  );
+  const [tenantPlan]=tenantPlans;
   if (tenantPlan) {
     const tenantMarkers=await q(
       `SELECT m.page,m.x,m.y,m.label,m.sheet_name AS sheet,m.has_area,m.area_radius_x,m.area_radius_y,

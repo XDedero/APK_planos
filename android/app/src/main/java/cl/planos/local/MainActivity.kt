@@ -27,7 +27,41 @@ class MainActivity: ComponentActivity() {
     private val executor = Executors.newFixedThreadPool(4)
     private val updatesExecutor = Executors.newSingleThreadExecutor()
     private val pickerExecutor = Executors.newSingleThreadExecutor()
+    private val inboxPollExecutor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
+    @Volatile private var foregroundActive = false
+    private val foregroundInboxPollMs = 15_000L
+    private val foregroundInboxPollRunnable: Runnable = object : Runnable {
+        override fun run() {
+            if (!foregroundActive || isDestroyed || inboxPollExecutor.isShutdown) return
+            val self = this
+            runCatching {
+                inboxPollExecutor.execute {
+                    try {
+                        if (foregroundActive && !isDestroyed && InboxWorker.isActive(applicationContext)) {
+                            runCatching { InboxWorker.pollNow(applicationContext) }
+                        }
+                    } finally {
+                        main.post {
+                            if (foregroundActive && !isDestroyed) {
+                                main.removeCallbacks(self)
+                                main.postDelayed(self, foregroundInboxPollMs)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startForegroundInboxPolling() {
+        main.removeCallbacks(foregroundInboxPollRunnable)
+        main.postDelayed(foregroundInboxPollRunnable, foregroundInboxPollMs)
+    }
+
+    private fun stopForegroundInboxPolling() {
+        main.removeCallbacks(foregroundInboxPollRunnable)
+    }
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private var exportFile: File? = null
     private val origin = "https://appassets.androidplatform.net"
@@ -358,6 +392,7 @@ class MainActivity: ComponentActivity() {
         })
         SyncWorker.schedule(applicationContext)
         InboxWorker.schedule(applicationContext)
+        if (foregroundActive) startForegroundInboxPolling()
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -374,14 +409,22 @@ class MainActivity: ComponentActivity() {
     }
     override fun onResume() {
         super.onResume()
+        foregroundActive = true
         if (::web.isInitialized) {
             SyncWorker.schedule(applicationContext)
             InboxWorker.schedule(applicationContext)
+            startForegroundInboxPolling()
             web.evaluateJavascript(
                 "window.dispatchEvent(new Event('planos-notifications-resume'));" +
                     "window.dispatchEvent(new Event('planos-update-resume'));", null
             )
         }
+    }
+
+    override fun onPause() {
+        foregroundActive = false
+        stopForegroundInboxPolling()
+        super.onPause()
     }
 
     private fun requestApkUpdate(id: String, reply: JavaScriptReplyProxy) {
@@ -568,9 +611,12 @@ class MainActivity: ComponentActivity() {
     }
     override fun onConfigurationChanged(config: Configuration) { super.onConfigurationChanged(config) }
     override fun onDestroy() {
+        foregroundActive = false
+        stopForegroundInboxPolling()
         executor.shutdownNow()
         updatesExecutor.shutdownNow()
         pickerExecutor.shutdownNow()
+        inboxPollExecutor.shutdownNow()
         fileCallback?.onReceiveValue(null)
         if (::web.isInitialized) web.destroy()
         super.onDestroy()

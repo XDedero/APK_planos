@@ -121,7 +121,7 @@ test('cloud-only saved plans modal removes device filter/buttons and keeps admin
   assert.ok(wf.includes('cloudLoaded = true;'));
   assert.ok(wf.includes('window.confirmPlanDeletion'));
   assert.ok(wf.includes('purgeByTombstones'));
-  assert.ok(wf.includes('showingLibrary ? 4000 : (window.planosNative ? 45000 : 15000)'));
+  assert.ok(wf.includes('showingLibrary ? 2500 : (window.planosNative ? 45000 : 15000)'));
 });
 
 test('plan-excel.js, pdf-workflow.js, and plan-workflow.js support color picker, swatches, and minimizable create modal', () => {

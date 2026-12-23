@@ -145,12 +145,16 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
       409,
     );
     const owner = localRows[0]?.owner_username || localRows[0]?.username || mobileRows[0]?.owner_username || '';
-    let ownerName = '';
-    if (!versionOnly && owner && owner !== 'remote-owner-unknown') {
-      const [u] = await q(`SELECT first_name, last_name, username FROM ${table(tenantSchema, 'auth_user')} WHERE username=$1 AND is_active LIMIT 1`, [owner]);
-      ownerName = u ? ([u.first_name, u.last_name].filter(Boolean).join(' ') || owner) : owner;
-    }
-    const grant = await editGrantFor(user, row.association_key, owner);
+    const needOwnerName = !versionOnly && owner && owner !== 'remote-owner-unknown';
+    const [ownerRows, grant] = await Promise.all([
+      needOwnerName
+        ? q(`SELECT first_name, last_name, username FROM ${table(tenantSchema, 'auth_user')} WHERE username=$1 AND is_active LIMIT 1`, [owner])
+        : Promise.resolve([]),
+      editGrantFor(user, row.association_key, owner),
+    ]);
+    const ownerName = needOwnerName
+      ? (ownerRows[0] ? ([ownerRows[0].first_name, ownerRows[0].last_name].filter(Boolean).join(' ') || owner) : owner)
+      : '';
     const baseRow = {
       id: row.drive_file_id,
       projectKey: row.association_key,
@@ -407,7 +411,7 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
     if (verifyDrive && active.length) {
       const publications = getPublications();
       const kept = [];
-      const concurrency = 4;
+      const concurrency = 8;
       for (let i = 0; i < active.length; i += concurrency) {
         const batch = active.slice(i, i + concurrency);
         const checks = await Promise.all(batch.map(async item => {

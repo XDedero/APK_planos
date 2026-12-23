@@ -419,5 +419,5 @@
     });
     document.addEventListener('visibilitychange', refreshInbox);
     window.addEventListener('online', refreshInbox);
-    window.setInterval(refreshInbox, 15000);
+    window.setInterval(refreshInbox, 4000);
 })();

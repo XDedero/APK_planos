@@ -222,12 +222,19 @@ test('CSS, pdf-viewer, pdf-workflow, project-workflow, transport, and MainActivi
   assert.match(css, /\.app-confirm-warning/);
 
   const viewer = read(path.join(STATIC, 'pdf-viewer.js'));
+  assert.match(viewer, /localSource instanceof Uint8Array/);
+  assert.match(viewer, /localSource\.slice\(\)/);
   assert.match(viewer, /await localSource\.arrayBuffer\(\)/);
+  assert.match(viewer, /console\.warn\('\[Visor PDF\]/);
   assert.match(viewer, /if\(!sourceUrl\) throw _;/);
 
   const pdfWf = read(path.join(STATIC, 'pdf-workflow.js'));
   assert.match(pdfWf, /pickerKind:\s*'pdf-import'/);
   assert.match(pdfWf, /application\/pdf/);
+  assert.match(pdfWf, /async function readPdfBytes\(file\)/);
+  assert.match(pdfWf, /imported\._localSourceFile = pdfBytes;/);
+  assert.match(pdfWf, /openPlan\(imported, currentRevision, \{ versionChecked: true \}\)/);
+  assert.match(pdfWf, /preloadedBytes = await readPdfBytes\(file\);/);
   assert.match(pdfWf, /async restorePicker\(_context, file\)/);
   assert.match(pdfWf, /if \(keyA && keyB && keyA !== keyB\) return;/);
   assert.match(pdfWf, /if \(origA && origB && origA !== origB\) return;/);
@@ -248,5 +255,6 @@ test('CSS, pdf-viewer, pdf-workflow, project-workflow, transport, and MainActivi
   assert.match(kt, /\/__picked_file\//);
   assert.match(kt, /clear-picked-file/);
   assert.match(kt, /awaitingPickerResult/);
+  assert.match(kt, /shouldInterceptRequest error:/);
   assert.equal(kt.includes('Base64.encodeToString'), false);
 });

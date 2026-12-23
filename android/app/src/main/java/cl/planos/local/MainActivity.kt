@@ -318,7 +318,10 @@ class MainActivity: ComponentActivity() {
                         if (status in 300..399) { body.close(); blocked() }
                         else WebResourceResponse(type, "UTF-8", status, if(status<400) "OK" else "Error", outputHeaders, body)
                     }
-                } catch (_: Exception) { blocked() }
+                } catch (error: Exception) {
+                    android.util.Log.e("PlanosLocal", "shouldInterceptRequest error: ${request.url.path}", error)
+                    blocked()
+                }
             }
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 if (::web.isInitialized && view == web) {

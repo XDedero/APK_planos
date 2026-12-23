@@ -604,7 +604,31 @@
         const base = String(file.name || 'plano').replace(/\.+$/, '') || 'plano';
         return new File([file], `${base}.pdf`, { type: 'application/pdf' });
     }
-    async function importPdfFile(rawFile) {
+    async function readPdfBytes(file) {
+        try {
+            if (typeof file.arrayBuffer === 'function') {
+                return new Uint8Array(await file.arrayBuffer());
+            }
+        } catch (error) {
+            console.warn('[Importar PDF] arrayBuffer() falló; reintentando lectura por bloques.', error);
+        }
+        const chunks = [];
+        let total = 0;
+        const step = 256 * 1024;
+        for (let start = 0; start < file.size; start += step) {
+            const part = new Uint8Array(await file.slice(start, start + step).arrayBuffer());
+            chunks.push(part);
+            total += part.byteLength;
+        }
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (const part of chunks) {
+            merged.set(part, offset);
+            offset += part.byteLength;
+        }
+        return merged;
+    }
+    async function importPdfFile(rawFile, preloadedBytes = null) {
         if (!rawFile || busy || !appState.user) return false;
         if (!isPdfFile(rawFile)) { showError('Solo se admiten archivos .pdf.'); return false; }
         const file = normalizePdfFile(rawFile);
@@ -615,17 +639,22 @@
         status('Importando y dibujando el PDF…');
         clearError();
         try {
+            const pdfBytes = preloadedBytes instanceof Uint8Array ? preloadedBytes : await readPdfBytes(file);
+            if (!pdfBytes.byteLength || pdfBytes.byteLength > 20 * 1024 * 1024) {
+                throw new Error('El archivo PDF seleccionado no se pudo leer o supera los 20 MB.');
+            }
+            const uploadFile = new File([pdfBytes], file.name, { type: 'application/pdf' });
             let imported;
             try {
-                imported = await upload('/api/pdf/plans/import/', file);
-                imported._localSourceFile = file;
+                imported = await upload('/api/pdf/plans/import/', uploadFile);
+                imported._localSourceFile = pdfBytes;
             } catch (error) {
                 if (!navigator.onLine) {
                     throw new Error('Sin conexión con la nube. Necesitas conexión para importar y guardar un plano en la nube.');
                 }
                 throw error;
             }
-            return await openPlan(imported, currentRevision);
+            return await openPlan(imported, currentRevision, { versionChecked: true });
         }
         catch (error) { if (currentRevision === revision) { showError(error); status(''); } return false; }
         finally { setBusy(false); }
@@ -646,8 +675,16 @@
     byId('pdfFileInput').addEventListener('change', async (event) => {
         clearPdfPickerContext();
         const file = event.target.files[0];
+        let preloadedBytes = null;
+        if (file && isPdfFile(file) && file.size > 0 && file.size <= 20 * 1024 * 1024) {
+            try {
+                preloadedBytes = await readPdfBytes(file);
+            } catch (error) {
+                console.warn('[Importar PDF] No se pudo precargar el PDF antes de limpiar el selector.', error);
+            }
+        }
         event.target.value = '';
-        await importPdfFile(file);
+        await importPdfFile(file, preloadedBytes);
     });
     byId('btnPdfClosePlan').addEventListener('click', reset);
     byId('btnPdfAddMarker').addEventListener('click', () => setMode('add'));

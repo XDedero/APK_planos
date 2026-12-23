@@ -131,10 +131,19 @@ class PdfPlanViewer {
             phase = 'document';
             const assetBase = new URL('.', new URL(this.options.pdfjsUrl || '/static/mobileApp/vendor/pdfjs/pdf-entry.mjs', location.href)).href;
             let source={url:sourceUrl};
+            let localReadError = null;
             if(localSource) {
                 try {
-                    source={data:new Uint8Array(await localSource.arrayBuffer())};
+                    if (localSource instanceof Uint8Array) {
+                        source={data:localSource.slice()};
+                    } else if (localSource instanceof ArrayBuffer) {
+                        source={data:new Uint8Array(localSource.slice(0))};
+                    } else {
+                        source={data:new Uint8Array(await localSource.arrayBuffer())};
+                    }
                 } catch (_) {
+                    localReadError = _;
+                    console.warn('[Visor PDF] No se pudo leer la copia local del archivo; intentando URL de respaldo.', _);
                     if(!sourceUrl) throw _;
                     source={url:sourceUrl};
                 }
@@ -165,6 +174,7 @@ class PdfPlanViewer {
             return version === this.version;
         } catch (error) {
             if (version !== this.version) return false;
+            if (localReadError && error && !error.localReadError) error.localReadError = localReadError;
             const failure = this.viewerError(error, phase);
             this.showMessage(failure.message);
             this.emit('onError', failure);

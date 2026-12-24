@@ -94,7 +94,7 @@
 .fullscreen-plan-viewport :is(#pdfViewport, #dxfViewport) { width: 100%; height: 100%; min-height: 0; max-height: none; border-radius: 0; border: 0; }
 .plan-view-frame { display: flex; min-width: 0; min-height: 0; overflow: hidden; border-radius: 14px; background: var(--company-pressed, #334155); }
 .plan-view-frame > :is(#pdfViewport, #dxfViewport) { flex: 1; min-width: 0; border-radius: 0; }
-.plan-button-sidebar { position: relative; flex: 0 0 clamp(128px, 24%, 250px); background: var(--company-surface, #f1f5f9); color: var(--company-ink, #172337); border-right: 1px solid var(--company-border, #cbd5e1); }
+.plan-button-sidebar { position: relative; flex: 0 0 clamp(156px, 25%, 260px); background: var(--company-surface, #f1f5f9); color: var(--company-ink, #172337); border-right: 1px solid var(--company-border, #cbd5e1); }
 .plan-button-sidebar.is-collapsed { flex-basis: 44px; }
 .plan-button-sidebar-content { position: absolute; inset: 0; display: flex; flex-direction: column; }
 .plan-button-sidebar-header { display: flex; align-items: center; gap: 6px; padding-right: 6px; border-bottom: 1px solid var(--company-border, #cbd5e1); font-size: .85rem; }
@@ -106,6 +106,7 @@
 .plan-button-sidebar-action:disabled { opacity: .65; }
 .plan-button-sidebar .plan-button-sidebar-action[data-button-action="remove"] { color: #b42334; }
 .plan-button-sidebar .plan-button-sidebar-action[data-button-action="remove"]:enabled:is(:hover, :focus-visible) { background: #fde6e8; }
+.plan-button-sidebar .pdf-marker-filters[hidden] { display: none; }
 .plan-button-sidebar :is(.pdf-marker-list, .motor-list) { flex: 1; max-height: none; align-content: start; padding: 6px; overscroll-behavior: contain; }
 .plan-button-sidebar :is(.pdf-marker-list, .motor-list)[hidden] { display: none; }
 .plan-button-sidebar .motor-list button { overflow-wrap: anywhere; }

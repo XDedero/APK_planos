@@ -63,8 +63,18 @@
 .pdf-mode-action:hover, .pdf-mode-action.active { background: var(--company-soft, #eaf4ff); color: var(--company-hover, #174e83); border-color: var(--company-border, #9fc3e5); }
 .pdf-mode-action.active { box-shadow: inset 0 0 0 1px var(--company-border, #9fc3e5); }
 #viewImportPDF .btn:focus-visible, .pdf-dialog .btn:focus-visible { outline: 3px solid var(--company-primary, #78a9d6); outline-offset: 2px; box-shadow: none; }
+.pdf-marker-filters { display: grid; gap: 6px; padding: 6px; border-bottom: 1px solid var(--company-border, #cbd5e1); flex-shrink: 0; }
+.pdf-marker-filters[hidden] { display: none; }
+.pdf-marker-search, .pdf-marker-category-filter { width: 100%; min-width: 0; min-height: 34px; padding: 4px 8px; border: 1px solid var(--company-border, #cbd5e1); border-radius: 8px; background: var(--company-surface, #fff); color: var(--company-ink, #172337); font-size: .78rem; line-height: 1.3; }
+@media (max-width: 600px) and (pointer: coarse) {
+    .pdf-marker-search, .pdf-marker-category-filter { font-size: 16px; min-height: 38px; }
+}
 .pdf-marker-list { display: grid; gap: 6px; max-height: 170px; overflow: auto; }
-.pdf-marker-list button { text-align: left; padding: 9px; border: 1px solid var(--company-border, #e2e8f0); background: var(--company-surface, white); border-radius: 10px; font-size: .78rem; overflow-wrap: anywhere; }
+.pdf-marker-list button { display: flex; align-items: center; gap: 6px; text-align: left; padding: 8px 9px; border: 1px solid var(--company-border, #e2e8f0); background: var(--company-surface, white); border-radius: 10px; font-size: .78rem; overflow-wrap: anywhere; }
+.pdf-marker-list button .plan-button-color-dot { margin-right: 0; }
+.pdf-marker-item-body { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 6px; row-gap: 1px; min-width: 0; flex: 1; }
+.pdf-marker-item-name { font-weight: 600; color: var(--company-ink, #172337); overflow-wrap: anywhere; min-width: 0; }
+.pdf-marker-item-category { font-size: .71rem; color: var(--company-muted, #64748b); overflow-wrap: anywhere; min-width: 0; }
 .pdf-marker-list button[aria-pressed="true"] { background: var(--company-soft, #eef2ff); border-color: var(--company-primary, #6366f1); }
 .pdf-selection-name { overflow-wrap: anywhere; }
 .pdf-dialog-overlay { position: fixed; inset: 0; z-index: 1800; background: rgba(var(--company-ink-rgb, 15, 23, 42), .6); display: flex; justify-content: center; align-items: center; padding: 14px; }

@@ -5,7 +5,10 @@
     const viewport = byId('pdfViewport');
     const dialog = byId('pdfMarkerDialog');
     const markerList = byId('pdfMarkerList');
+    const markerSearch = byId('pdfMarkerSearch');
+    const markerCategoryFilter = byId('pdfMarkerCategoryFilter');
     const library = byId('pdfWorkbookLibrary');
+    let markerSearchQuery = '', markerCategoryId = '', lastCategoryOptionsSignature = '';
     let plan = null;
     const getPermissions = () => ({...appState.user?.permissions, ...plan?.permissions});
     let selectedId = null;
@@ -147,24 +150,135 @@
         return dot;
     }
 
+    function normalizeSearchText(value) {
+        return String(value || '').trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    }
+
+    function parseNumericLabel(label) {
+        const trimmed = String(label || '').trim();
+        if (!/^\d+(?:[.,]\d+)?$/.test(trimmed)) return null;
+        const parsed = Number(trimmed.replace(',', '.'));
+        return Number.isFinite(parsed) ? parsed : null;
+    }
+
+    function compareMarkers(a, b) {
+        const rawA = (a.label || '').trim();
+        const rawB = (b.label || '').trim();
+        const numA = parseNumericLabel(rawA);
+        const numB = parseNumericLabel(rawB);
+        const groupA = numA !== null ? 0 : rawA !== '' ? 1 : 2;
+        const groupB = numB !== null ? 0 : rawB !== '' ? 1 : 2;
+        if (groupA !== groupB) return groupA - groupB;
+        if (groupA === 0) {
+            return (numA - numB)
+                || rawA.localeCompare(rawB, 'es', { numeric: true, sensitivity: 'base' })
+                || ((a.id || 0) - (b.id || 0));
+        }
+        if (groupA === 1) {
+            return rawA.localeCompare(rawB, 'es', { numeric: true, sensitivity: 'base' })
+                || ((a.id || 0) - (b.id || 0));
+        }
+        return (a.id || 0) - (b.id || 0);
+    }
+
+    function syncCategoryFilterOptions() {
+        if (!markerCategoryFilter) return;
+        const categories = new Map();
+        for (const item of plan?.button_categories || []) {
+            if (item?.id != null && (item.name || '').trim()) {
+                categories.set(String(item.id), item.name.trim());
+            }
+        }
+        let hasUncategorized = false;
+        for (const marker of plan?.markers || []) {
+            const name = (marker.category_name || '').trim();
+            if (marker.category_id != null && String(marker.category_id)) {
+                const key = String(marker.category_id);
+                if (!categories.has(key) && name) categories.set(key, name);
+            } else if (name) {
+                const key = `name:${normalizeSearchText(name)}`;
+                if (!categories.has(key)) categories.set(key, name);
+            } else {
+                hasUncategorized = true;
+            }
+        }
+        const options = [...categories.entries()]
+            .map(([value, label]) => ({ value, label }))
+            .sort((a, b) => a.label.localeCompare(b.label, 'es', { numeric: true, sensitivity: 'base' }));
+        if (hasUncategorized) options.push({ value: '__none__', label: 'Sin categoría' });
+        const signature = JSON.stringify(options);
+        if (signature !== lastCategoryOptionsSignature) {
+            lastCategoryOptionsSignature = signature;
+            markerCategoryFilter.replaceChildren(
+                new Option('Todas las categorías', ''),
+                ...options.map((item) => new Option(item.label, item.value)),
+            );
+        }
+        if (markerCategoryId && !options.some((item) => item.value === markerCategoryId)) {
+            markerCategoryId = '';
+        }
+        markerCategoryFilter.value = markerCategoryId;
+    }
+
+    function markerMatchesCategory(marker, selectedValue) {
+        if (!selectedValue) return true;
+        const name = (marker.category_name || '').trim();
+        if (selectedValue === '__none__') return marker.category_id == null && !name;
+        if (selectedValue.startsWith('name:')) return `name:${normalizeSearchText(name)}` === selectedValue;
+        return marker.category_id != null && String(marker.category_id) === selectedValue;
+    }
+
+    function resetMarkerFilters() {
+        markerSearchQuery = '';
+        markerCategoryId = '';
+        lastCategoryOptionsSignature = '';
+        if (markerSearch) markerSearch.value = '';
+        if (markerCategoryFilter) {
+            markerCategoryFilter.replaceChildren(new Option('Todas las categorías', ''));
+            markerCategoryFilter.value = '';
+        }
+    }
+
     function renderMarkerList() {
+        syncCategoryFilterOptions();
         markerList.replaceChildren();
-        for (const marker of plan?.markers.filter((item) => item.page === page) || []) {
+        const pageMarkers = (plan?.markers || []).filter((item) => item.page === page);
+        const query = normalizeSearchText(markerSearchQuery);
+        const visibleMarkers = pageMarkers
+            .filter((marker) => markerMatchesCategory(marker, markerCategoryId)
+                && (!query || normalizeSearchText(markerName(marker)).includes(query)))
+            .sort(compareMarkers);
+        for (const marker of visibleMarkers) {
             const button = document.createElement('button');
             button.type = 'button';
             button.dataset.markerId = marker.id;
-            button.append(
-                colorDot(marker.button_color),
-                document.createTextNode([markerName(marker), marker.category_name, marker.sheet_name || marker.source_sheet || 'Sin hoja'].filter(Boolean).join(' · ')),
-            );
+            const body = document.createElement('span');
+            body.className = 'pdf-marker-item-body';
+            const nameSpan = document.createElement('span');
+            nameSpan.className = 'pdf-marker-item-name';
+            nameSpan.textContent = markerName(marker);
+            body.append(nameSpan);
+            const categoryName = (marker.category_name || '').trim();
+            if (categoryName) {
+                const categorySpan = document.createElement('span');
+                categorySpan.className = 'pdf-marker-item-category';
+                categorySpan.textContent = categoryName;
+                body.append(categorySpan);
+            }
+            button.append(colorDot(marker.button_color), body);
             button.setAttribute('aria-pressed', String(marker.id === selectedId));
             button.addEventListener('click', () => selectMarker(marker.id));
             markerList.append(button);
         }
-        if (plan && !markerList.childElementCount) {
+        if (plan && !pageMarkers.length) {
             const empty = document.createElement('p');
             empty.className = 'small text-muted mb-0';
             empty.textContent = 'Esta página todavía no tiene botones. Pulse «Añadir botón» para colocar el primero.';
+            markerList.append(empty);
+        } else if (plan && !markerList.childElementCount) {
+            const empty = document.createElement('p');
+            empty.className = 'small text-muted mb-0';
+            empty.textContent = 'No se encontraron botones con ese filtro.';
             markerList.append(empty);
         }
     }
@@ -537,6 +651,7 @@
             byId('pdfSelectedMarker').hidden = true;
         }
         page = samePdf ? Math.max(1, Math.min(plan.pages?.length || 1, page || 1)) : 1;
+        if (!samePdf) resetMarkerFilters();
         byId('pdfPlanSection').hidden = false;
         byId('pdfPlanName').textContent = plan.name;
         if (!samePdf) setMode('explore');
@@ -567,6 +682,7 @@
         plan = null;
         selectedId = null;
         page = 1;
+        resetMarkerFilters();
         byId('pdfPlanSection').hidden = true;
         byId('pdfSelectedMarker').hidden = true;
         byId('pdfSavedList').replaceChildren();
@@ -695,6 +811,22 @@
     byId('btnPdfZoomIn').addEventListener('click', () => viewer.zoom(1.35));
     byId('btnPdfZoomOut').addEventListener('click', () => viewer.zoom(1 / 1.35));
     byId('btnPdfFit').addEventListener('click', () => viewer.fit());
+    markerSearch?.addEventListener('input', () => {
+        markerSearchQuery = markerSearch.value;
+        renderMarkerList();
+    });
+    markerSearch?.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && markerSearch.value) {
+            event.stopPropagation();
+            markerSearch.value = '';
+            markerSearchQuery = '';
+            renderMarkerList();
+        }
+    });
+    markerCategoryFilter?.addEventListener('change', () => {
+        markerCategoryId = markerCategoryFilter.value;
+        renderMarkerList();
+    });
     byId('btnPdfCloseMarkerDialog').addEventListener('click', hideDialog);
     byId('btnPdfSaveMarkerLabel').addEventListener('click', () => markerAction(
         (marker) => updateMarkerWithOfflineFallback(marker, { label: byId('pdfMarkerLabel').value }), 'Nombre del botón guardado.',

@@ -169,3 +169,110 @@ test('plan-excel.js, pdf-workflow.js, and plan-workflow.js support color picker,
   assert.match(projCss, /\.new-button-resume-pill\b/);
   assert.match(projCss, /\.picking-button-color\b/);
 });
+
+function extractFunction(source, signature) {
+  const start = source.indexOf(signature);
+  assert.ok(start >= 0, `Missing ${signature}`);
+  let parenDepth = 0;
+  let bodySearch = start;
+  for (let i = start; i < source.length; i++) {
+    if (source[i] === '(') parenDepth++;
+    else if (source[i] === ')') {
+      parenDepth--;
+      if (parenDepth === 0) {
+        bodySearch = i + 1;
+        break;
+      }
+    }
+  }
+  let depth = 0;
+  let started = false;
+  for (let i = bodySearch; i < source.length; i++) {
+    if (source[i] === '{') {
+      depth++;
+      started = true;
+    } else if (source[i] === '}') {
+      depth--;
+      if (started && depth === 0) return source.slice(start, i + 1);
+    }
+  }
+  throw new Error(`Unclosed function ${signature}`);
+}
+
+test('pdf-workflow sorts button list numerically ascending, supports search + category filter, omits sheet name, and preserves DXF sidebar (3608e0e)', () => {
+  const pdfJs = read(path.join(STATIC_DIR, 'pdf-workflow.js'));
+  const pdfCss = read(path.join(STATIC_DIR, 'pdf-workflow.css'));
+  const projJs = read(path.join(STATIC_DIR, 'project-workflow.js'));
+  const projCss = read(path.join(STATIC_DIR, 'project-workflow.css'));
+  const html = read(TEMPLATE_PATH);
+
+  // HTML + CSS parity
+  assert.ok(html.includes('id="pdfMarkerFilters"'));
+  assert.ok(html.includes('id="pdfMarkerSearch"'));
+  assert.ok(html.includes('id="pdfMarkerCategoryFilter"'));
+  assert.match(pdfCss, /\.pdf-marker-filters\b/);
+  assert.match(pdfCss, /\.pdf-marker-item-name\b/);
+  assert.match(pdfCss, /\.pdf-marker-item-category\b/);
+  assert.match(projCss, /clamp\(156px,\s*25%,\s*260px\)/);
+  assert.match(projCss, /\.plan-button-sidebar \.pdf-marker-filters\[hidden\]/);
+  assert.match(projCss, /\.plan-button-sidebar :is\(\.pdf-marker-list, \.motor-list\)/);
+
+  // APK-specific guards: filters mounted only for PDF (never stolen by DXF) and preserved across samePdf live reloads
+  const mountFn = extractFunction(projJs, 'function mountButtonList(');
+  assert.ok(mountFn.includes("const filters = kind === 'pdf' ? byId('pdfMarkerFilters') : null;"));
+  assert.ok(mountFn.includes('if (filters) filters.hidden = collapsed;'));
+  assert.ok(mountFn.includes('if (filters) sidebar.firstElementChild.append(filters);'));
+  assert.ok(pdfJs.includes('if (!samePdf) resetMarkerFilters();'));
+  assert.ok(pdfJs.includes("event.key === 'Escape' && markerSearch.value"));
+  assert.ok(pdfJs.includes('event.stopPropagation();'));
+
+  // Simplified row rendering omits sheet names
+  const renderSrc = extractFunction(pdfJs, 'function renderMarkerList(');
+  assert.doesNotMatch(renderSrc, /Sin hoja/);
+  assert.doesNotMatch(renderSrc, /sheet_name/);
+  assert.doesNotMatch(renderSrc, /source_sheet/);
+  assert.match(renderSrc, /pdf-marker-item-category/);
+  assert.match(renderSrc, /No se encontraron botones con ese filtro\./);
+
+  // VM functional check for sorting, accent-insensitive search, and category matching
+  const normSrc = extractFunction(pdfJs, 'function normalizeSearchText(');
+  const parseSrc = extractFunction(pdfJs, 'function parseNumericLabel(');
+  const compareSrc = extractFunction(pdfJs, 'function compareMarkers(');
+  const matchCatSrc = extractFunction(pdfJs, 'function markerMatchesCategory(');
+  const ctx = { Number, String };
+  vm.runInNewContext(`${normSrc}\n${parseSrc}\n${compareSrc}\n${matchCatSrc}`, ctx);
+
+  const sample = [
+    { id: 1, label: '30', category_id: 10, category_name: 'Motores' },
+    { id: 2, label: '', category_id: null, category_name: '' },
+    { id: 3, label: 'Bomba 10', category_id: 10, category_name: 'Motores' },
+    { id: 4, label: '48', category_id: 20, category_name: 'Válvulas' },
+    { id: 5, label: '24', category_id: 10, category_name: 'Motores' },
+    { id: 6, label: 'Bomba 2', category_id: null, category_name: 'Válvulas' },
+    { id: 7, label: '100', category_id: 10, category_name: 'Motores' },
+    { id: 8, label: '5', category_id: 20, category_name: 'Válvulas' },
+    { id: 9, label: '24,5', category_id: 20, category_name: 'Válvulas' },
+    { id: 10, label: '', category_id: null, category_name: '' },
+  ];
+
+  const sorted = [...sample].sort(ctx.compareMarkers).map((m) => `${m.id}:${m.label}`);
+  assert.deepEqual(sorted, [
+    '8:5',
+    '5:24',
+    '9:24,5',
+    '1:30',
+    '4:48',
+    '7:100',
+    '6:Bomba 2',
+    '3:Bomba 10',
+    '2:',
+    '10:',
+  ]);
+
+  assert.equal(ctx.normalizeSearchText('  Válvulas  '), 'valvulas');
+  assert.equal(ctx.markerMatchesCategory(sample[0], '10'), true);
+  assert.equal(ctx.markerMatchesCategory(sample[0], '20'), false);
+  assert.equal(ctx.markerMatchesCategory(sample[1], '__none__'), true);
+  assert.equal(ctx.markerMatchesCategory(sample[5], '__none__'), false);
+  assert.equal(ctx.markerMatchesCategory(sample[5], 'name:valvulas'), true);
+});

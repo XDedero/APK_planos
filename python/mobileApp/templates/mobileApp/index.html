@@ -458,6 +458,12 @@
                             <button type="button" id="btnPdfFit" class="btn pdf-tool-action pdf-fit-action"><i class="bi bi-arrows-fullscreen" aria-hidden="true"></i><span>Ajustar</span></button>
                         </div>
                         <p class="small text-muted mt-2">Pulse un botón para seleccionarlo y vuelva a pulsarlo para abrir su ficha.</p>
+                        <div id="pdfMarkerFilters" class="pdf-marker-filters" aria-label="Buscar y filtrar botones">
+                            <input type="search" id="pdfMarkerSearch" class="pdf-marker-search" placeholder="Buscar botón…" aria-label="Buscar botón por nombre o número" autocomplete="off">
+                            <select id="pdfMarkerCategoryFilter" class="pdf-marker-category-filter" aria-label="Filtrar botones por categoría">
+                                <option value="">Todas las categorías</option>
+                            </select>
+                        </div>
                         <div id="pdfMarkerList" class="pdf-marker-list" aria-label="Botones de esta página"></div>
                     </section>
                     <section id="pdfSelectedMarker" class="card border-0 shadow-sm rounded-4 p-3 mb-3" hidden>

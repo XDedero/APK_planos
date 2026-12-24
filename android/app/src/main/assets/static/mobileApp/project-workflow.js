@@ -1153,6 +1153,7 @@
     function mountButtonList({kind, viewport}) {
         if (viewport.parentElement.classList.contains('plan-view-frame')) return;
         const list = byId(kind === 'pdf' ? 'pdfMarkerList' : 'motorList');
+        const filters = kind === 'pdf' ? byId('pdfMarkerFilters') : null;
         const frame = document.createElement('div');
         frame.className = 'plan-view-frame';
         const sidebar = document.createElement('aside');
@@ -1174,6 +1175,7 @@
         function collapse(collapsed) {
             sidebar.classList.toggle('is-collapsed', collapsed);
             list.hidden = heading.hidden = collapsed;
+            if (filters) filters.hidden = collapsed;
             toggle.setAttribute('aria-expanded', String(!collapsed));
             toggle.setAttribute('aria-label', collapsed ? 'Mostrar listado de botones' : 'Minimizar listado de botones');
             toggle.title = toggle.getAttribute('aria-label');
@@ -1183,6 +1185,7 @@
             button.onclick = () => selectedActions?.[button.dataset.buttonAction]?.();
         }
         collapse(false);
+        if (filters) sidebar.firstElementChild.append(filters);
         sidebar.firstElementChild.append(list);
         viewport.before(frame);
         frame.append(sidebar, viewport);

@@ -20,8 +20,11 @@ test('inbox.revision throttles pruneExpired/ensureOwnAlerts within 60s while ref
     const s = sql.replace(/\s+/g, ' ').trim();
     if (s.includes('information_schema.columns') && s.includes('created_at')) return [{ ok: 1 }];
     if (s.includes('information_schema.tables') && s.includes('defectrepair')) return [{ ok: 1 }];
-    if (s.startsWith('DELETE FROM')) {
+    if (s.startsWith('SELECT n.id FROM "tenant_a"."mobileApp_maintenancenotification" n') && s.includes('LIMIT 1')) {
       deleteCalls += 1;
+      return [{ id: 1 }];
+    }
+    if (s.startsWith('DELETE FROM')) {
       return [];
     }
     if (s.includes('SELECT DISTINCT ON (b.maintenance_key)')) {

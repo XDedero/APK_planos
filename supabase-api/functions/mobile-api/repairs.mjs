@@ -1,4 +1,6 @@
 /** Defect alerts, repair assignments, independent validation, and repair history. */
+import {deleteNotificationsSafe} from './tenant_cleanup.mjs';
+
 const dates = "to_char(now() AT TIME ZONE 'America/Santiago','YYYY-MM-DD')";
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const driveId = /^[A-Za-z0-9_-]{8,128}$/;
@@ -657,7 +659,7 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       const today = await todaySantiago(tx);
       const noticesTable = model(user, 'maintenancenotification');
       const withCreatedAt = await hasNotificationCreatedAt(user, tx);
-      await tx.unsafe(`DELETE FROM ${noticesTable} WHERE repair_id=$1::uuid AND kind='inspect'`, [task.id]);
+      await deleteNotificationsSafe(tx, table, tenant(user), "repair_id=$1::uuid AND kind='inspect'", [task.id]);
       for (const reviewer of reviewers) {
         await tx.unsafe(`INSERT INTO ${noticesTable}
           (kind, repair_id, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
@@ -844,8 +846,7 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
                 [current.id, task.performed_day, nextDue]);
             }
             const notices = model(user, 'maintenancenotification');
-            await tx.unsafe(`DELETE FROM ${notices} WHERE maintenance_key=$1::uuid AND NOT button_deleted
-              AND kind IN ('alert','reminder','retry')`, [task.maintenance_key]);
+            await deleteNotificationsSafe(tx, table, tenant(user), "maintenance_key=$1::uuid AND NOT button_deleted AND kind IN ('alert','reminder','retry')", [task.maintenance_key]);
             const today = await todaySantiago(tx);
             const withCreatedAt = await hasNotificationCreatedAt(user, tx);
             for (const recipient of [...affected].sort()) {
@@ -885,7 +886,7 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       const released = await releaseEvidence(user, tx, task.id);
       const notices = model(user, 'maintenancenotification');
       const inspectRows = await tx.unsafe(`SELECT recipient_id FROM ${notices} WHERE repair_id=$1::uuid AND kind='inspect'`, [task.id]);
-      await tx.unsafe(`DELETE FROM ${notices} WHERE repair_id=$1::uuid AND kind='inspect'`, [task.id]);
+      await deleteNotificationsSafe(tx, table, tenant(user), "repair_id=$1::uuid AND kind='inspect'", [task.id]);
       const today = await todaySantiago(tx);
       const reviewer = reviewers.find(r => String(r.id) === String(uid));
       const reviewerName = reviewer ? displayName(reviewer) : (user.first_name || user.last_name ? displayName(user) : task.assigner_name);
@@ -896,16 +897,10 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
         ...inspectRows.map(r => r.recipient_id),
       ].filter(Boolean);
       if (fixed) {
-        await tx.unsafe(`DELETE FROM ${notices} WHERE repair_id=$1::uuid AND kind='repair'`, [task.id]);
+        await deleteNotificationsSafe(tx, table, tenant(user), "repair_id=$1::uuid AND kind='repair'", [task.id]);
         const defectRows = task.maintenance_key
-          ? await tx.unsafe(`DELETE FROM ${notices} WHERE kind='defect' AND NOT button_deleted
-              AND ((maintenance_key=$1::uuid AND title=$2) OR (plan_name=$3 AND button_name=$4 AND message LIKE $5))
-              RETURNING recipient_id`,
-              [task.maintenance_key, String(task.piece || '').slice(0, 120), task.plan_name, task.button_name, `%· ${task.piece} ·%`])
-          : await tx.unsafe(`DELETE FROM ${notices} WHERE kind='defect' AND NOT button_deleted
-              AND plan_name=$1 AND button_name=$2 AND message LIKE $3
-              RETURNING recipient_id`,
-              [task.plan_name, task.button_name, `%· ${task.piece} ·%`]);
+          ? await deleteNotificationsSafe(tx, table, tenant(user), "kind='defect' AND NOT button_deleted AND ((maintenance_key=$1::uuid AND title=$2) OR (plan_name=$3 AND button_name=$4 AND message LIKE $5))", [task.maintenance_key, String(task.piece || '').slice(0, 120), task.plan_name, task.button_name, `%· ${task.piece} ·%`], { returning: 'recipient_id' })
+          : await deleteNotificationsSafe(tx, table, tenant(user), "kind='defect' AND NOT button_deleted AND plan_name=$1 AND button_name=$2 AND message LIKE $3", [task.plan_name, task.button_name, `%· ${task.piece} ·%`], { returning: 'recipient_id' });
         if (task.assignee_id) {
           const withCreatedAt = await hasNotificationCreatedAt(user, tx);
           await tx.unsafe(`INSERT INTO ${notices}
@@ -946,7 +941,7 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       const released = await releaseEvidence(user, tx, task.id);
       const notices = model(user, 'maintenancenotification');
       const inspectRows = await tx.unsafe(`SELECT recipient_id FROM ${notices} WHERE repair_id=$1::uuid AND kind='inspect'`, [task.id]);
-      await tx.unsafe(`DELETE FROM ${notices} WHERE repair_id=$1::uuid`, [task.id]);
+      await deleteNotificationsSafe(tx, table, tenant(user), 'repair_id=$1::uuid', [task.id]);
       if (task.assigned_by_id) {
         const today = await todaySantiago(tx);
         const withCreatedAt = await hasNotificationCreatedAt(user, tx);
@@ -1066,7 +1061,7 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       check(task, 'El registro de historial no existe.', 404);
       const released = await releaseEvidence(user, tx, task.id);
       await detachPartUsages(user, tx, task.id);
-      await tx.unsafe(`DELETE FROM ${model(user, 'maintenancenotification')} WHERE repair_id=$1::uuid`, [task.id]);
+      await deleteNotificationsSafe(tx, table, tenant(user), 'repair_id=$1::uuid', [task.id]);
       await inbox.touch(user, [task.assignee_id, task.assigned_by_id].filter(Boolean), tx);
       await tx.unsafe(`DELETE FROM ${model(user, 'defectrepair')} WHERE id=$1::uuid AND status='done'`, [task.id]);
       return released;

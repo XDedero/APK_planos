@@ -598,15 +598,30 @@ async function administration(user:any,action:string,req:Request) {
   if(action==='categories') {
     if(!value.action)value.action=value.id?'update':'create';
     requireValue(value.action==='create'||value.action==='update'||value.action==='delete','Acción de categoría no válida.');
-    if(value.action==='delete') await q(`DELETE FROM ${table(schema,'mobileApp_buttoncategory')} WHERE id=$1::uuid`,[value.id]);
-    else {
-      const name=String(value.name||'').trim();requireValue(name&&name.length<=80,'Ingresa un nombre de categoría válido.');
-      requireValue(typeof value.maintenance_required==='boolean','Elige si la categoría requiere mantención.');
+    const uuidPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if(value.action==='delete') {
+      requireValue(uuidPattern.test(String(value.id||'')),'La categoría seleccionada no es válida.');
+      await db.begin(async tx=>{
+        for(const childTable of ['mobileApp_pdfmarker','mobileApp_savedmotor','mobileApp_sparepart','mobileApp_motor']) {
+          const [exists]=await tx.unsafe("SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2 AND column_name='category_id'",[schema,childTable]);
+          if(exists) await tx.unsafe(`UPDATE ${table(schema,childTable)} SET category_id=NULL WHERE category_id=$1::uuid`,[value.id]);
+        }
+        await tx.unsafe(`DELETE FROM ${table(schema,'mobileApp_buttoncategory')} WHERE id=$1::uuid`,[value.id]);
+      });
+      return {deleted:true};
+    }
+    const name=String(value.name||'').trim();requireValue(name&&name.length<=80,'Ingresa un nombre de categoría válido.');
+    requireValue(typeof value.maintenance_required==='boolean','Elige si la categoría requiere mantención.');
+    if(value.action==='update') requireValue(uuidPattern.test(String(value.id||'')),'La categoría seleccionada no es válida.');
+    try {
       if(value.action==='create') await q(`INSERT INTO ${table(schema,'mobileApp_buttoncategory')}(id,name,maintenance_required) VALUES($1::uuid,$2,$3)`,[crypto.randomUUID(),name,value.maintenance_required]);
       else await q(`UPDATE ${table(schema,'mobileApp_buttoncategory')} SET name=$2,maintenance_required=$3 WHERE id=$1::uuid`,[value.id,name,value.maintenance_required]);
+    } catch(error:any) {
+      if(error?.code==='23505') throw new PublicError('Ya existe una categoría con ese nombre.',409);
+      throw error;
     }
-    if(value.action==='delete')return {deleted:true};
-    const saved=await q(`SELECT id::text,name,maintenance_required FROM ${table(schema,'mobileApp_buttoncategory')} WHERE lower(name)=lower($1)`,[String(value.name).trim()]);
+    const saved=await q(`SELECT id::text,name,maintenance_required FROM ${table(schema,'mobileApp_buttoncategory')} WHERE lower(name)=lower($1)`,[name]);
+    requireValue(saved.length,'La categoría seleccionada no existe.',404);
     return saved[0];
   }
   if(action==='requests') {
@@ -807,7 +822,7 @@ Deno.serve(async(req:Request)=>{
     throw new PublicError('Operación no disponible.',404);
   } catch(error) {
     if(error instanceof PublicError)return response({error:error.message},error.status);
-    console.error('mobile-api failure',error instanceof Error?error.name:'unknown',error?.code||'',error?.constraint_name||'');
+    console.error('mobile-api failure',error instanceof Error?error.name:'unknown',error?.code||'',error?.constraint||error?.constraint_name||'');
     return response({error:'No se pudo completar la operación compartida. Tus documentos locales se conservan.'},503);
   }
 });

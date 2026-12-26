@@ -252,7 +252,7 @@ export function createPublications(d) {
         await tx.unsafe(`DELETE FROM ${table(schema,'pdf_plans')} WHERE ($1 <> '' AND drive_file_id=$1) OR ($2 <> '' AND association_key=$2)`,[src,key]);
       }
       if(wb||key) {
-        await tx.unsafe(`DELETE FROM ${table(schema,'workbook_documents')} WHERE (($1 <> '' AND drive_file_id=$1) OR ($2 <> '' AND association_key=$2)) AND NOT EXISTS(SELECT 1 FROM ${table(schema,'pdf_plans')} WHERE workbook_id=${table(schema,'workbook_documents')}.id OR listing_id=${table(schema,'workbook_documents')}.id) AND NOT EXISTS(SELECT 1 FROM ${table(schema,'pdf_markers')} WHERE workbook_id=${table(schema,'workbook_documents')}.id)`,[wb,key]);
+        await tx.unsafe(`DELETE FROM ${table(schema,'workbook_documents')} WHERE (($1 <> '' AND drive_file_id=$1) OR ($2 <> '' AND association_key=$2)) AND NOT EXISTS(SELECT 1 FROM ${table(schema,'pdf_plans')} WHERE workbook_id=${table(schema,'workbook_documents')}.id OR listing_id=${table(schema,'workbook_documents')}.id) AND NOT EXISTS(SELECT 1 FROM ${table(schema,'pdf_markers')} WHERE workbook_id=${table(schema,'workbook_documents')}.id) AND NOT EXISTS(SELECT 1 FROM ${table(schema,'saved_motors')} WHERE workbook_id=${table(schema,'workbook_documents')}.id)`,[wb,key]);
       }
       await purgeTenantPlan(tx,table,tenantSchema,{projectKey:key,source:src});
       await tx.unsafe('DELETE FROM app_mobile.projects WHERE company_id=$1::uuid AND project_key=$2',[user.company_id,item.projectKey]);

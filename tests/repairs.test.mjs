@@ -252,7 +252,13 @@ function createHarness() {
         return e && r ? [{drive_id: e.drive_id, assignee_id: r.assignee_id, assigned_by_id: r.assigned_by_id, maintenance_key: r.maintenance_key}] : [];
       }
     }
+    if (s.includes('mobileApp_devicepushdelivery"')) {
+      return [];
+    }
     if (s.includes('mobileApp_maintenancenotification"')) {
+      if (s.startsWith('UPDATE') && s.includes('SET reply_to_id=NULL')) {
+        return [];
+      }
       if (s.startsWith('INSERT INTO')) {
         if (s.includes("VALUES ('inspect'")) {
           state.notifications.push({

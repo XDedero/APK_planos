@@ -154,9 +154,18 @@ function createSpareHarness() {
         }];
       }
       if (s.startsWith('DELETE FROM')) {
+        const partId = args[0];
+        const hasChild = state.movements.some(m => m.spare_part_id === partId)
+          || state.partUsages.some(u => u.spare_part_id === partId)
+          || state.notifications.some(n => n.spare_part_id === partId);
+        if (hasChild) {
+          const err = new Error('update or delete on table "mobileApp_sparepart" violates foreign key constraint');
+          err.code = '23503';
+          throw err;
+        }
         const before = state.spareParts.length;
-        state.spareParts = state.spareParts.filter(p => p.id !== args[0]);
-        return state.spareParts.length < before ? [{id: args[0]}] : [];
+        state.spareParts = state.spareParts.filter(p => p.id !== partId);
+        return state.spareParts.length < before ? [{id: partId}] : [];
       }
       if (s.startsWith('INSERT INTO')) {
         if (state.spareParts.some(p => p.name_key === args[1])) {
@@ -198,6 +207,10 @@ function createSpareHarness() {
       return filterParts(s, args);
     }
     if (s.includes('mobileApp_sparepartmovement"')) {
+      if (s.startsWith('DELETE FROM') && s.includes('WHERE spare_part_id=$1')) {
+        state.movements = state.movements.filter(m => m.spare_part_id !== args[0]);
+        return [];
+      }
       if (s.startsWith('INSERT INTO')) {
         state.movements.push({
           id: ++state.nextId, spare_part_id: args[0], movement_type: args[1],
@@ -215,6 +228,12 @@ function createSpareHarness() {
         });
     }
     if (s.includes('mobileApp_maintenancepartusage"')) {
+      if (s.startsWith('UPDATE') && s.includes('SET spare_part_id=NULL')) {
+        for (const u of state.partUsages) {
+          if (u.spare_part_id === args[0]) u.spare_part_id = null;
+        }
+        return [];
+      }
       if (s.startsWith('INSERT INTO')) {
         state.partUsages.push({
           id: ++state.nextId, submission_id: args[0], repair_id: args[1], maintenance_key: args[2],
@@ -440,6 +459,12 @@ function createSpareHarness() {
             };
           });
       }
+      if (s.startsWith('UPDATE') && s.includes('SET spare_part_id=NULL')) {
+        for (const n of state.notifications) {
+          if (n.spare_part_id === args[0]) n.spare_part_id = null;
+        }
+        return [];
+      }
       if (s.startsWith('UPDATE') && s.includes("WHERE kind='alert'")) {
         return [];
       }
@@ -584,6 +609,21 @@ test('spare parts CRUD, mandatory/optional rules, category sorting, and low_stoc
   assert.equal(afterRestock.part.stock, 6);
   assert.equal(afterRestock.part.low_stock_alert_active, false);
   assert.equal(afterRestock.movements[0].type, 'restock');
+
+  // Deleting a spare part with movements, maintenance usages, and low_stock notifications must succeed
+  // (CASCADE movements, SET_NULL part usages and notifications — matching Django on_delete semantics).
+  state.partUsages.push({
+    id: 900, submission_id: null, repair_id: null, maintenance_key: MAINT_KEY,
+    spare_part_id: motorRes.part.id, part_name: 'Rodamiento SKF', part_code: 'SKF-6205',
+    category_name: 'Motores', is_mandatory: true, quantity: 1, stock_deducted: true, status: 'applied',
+  });
+  const delRes = await spareParts.manage(ownerUser, 1, {action: 'delete', id: motorRes.part.id});
+  assert.equal(delRes.deleted, true);
+  assert.equal(state.spareParts.some(p => p.id === motorRes.part.id), false);
+  assert.equal(state.movements.some(m => m.spare_part_id === motorRes.part.id), false);
+  assert.equal(state.partUsages.find(u => u.id === 900)?.spare_part_id, null);
+  assert.equal(state.notifications.filter(n => n.kind === 'low_stock' && n.spare_part_id === motorRes.part.id).length, 0);
+  assert.equal(state.notifications.filter(n => n.kind === 'low_stock' && n.spare_part_id === null).length, 3);
 });
 
 test('inbox /changes generates own alerts, keeps primary admin in dual supervisors, and keeps stock deducted on reject (1389d97)', async () => {

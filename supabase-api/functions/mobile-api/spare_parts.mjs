@@ -61,6 +61,28 @@ export function createSpareParts({db, q, table, tenant, requireValue: check, inb
   const knownTables = new Set();
   const knownUsedPartsCol = new Set();
   const knownNoticeCreatedAt = new Map();
+  const knownNoticeSparePartCol = new Map();
+
+  async function hasTable(user, name, tx) {
+    const key = `${tenant(user)}:${name}`;
+    if (knownTables.has(key)) return true;
+    const rows = await query(tx, `SELECT 1 FROM information_schema.tables
+      WHERE table_schema=$1 AND table_name=$2`, [tenant(user), name]);
+    if (rows.length) knownTables.add(key);
+    return rows.length > 0;
+  }
+
+  async function hasNoticeSparePartColumn(user, tx) {
+    const schema = tenant(user);
+    if (knownNoticeSparePartCol.get(schema) === true) return true;
+    const rows = await query(tx, `SELECT 1 FROM information_schema.columns
+      WHERE table_schema=$1 AND table_name='mobileApp_maintenancenotification' AND column_name='spare_part_id'`, [schema]);
+    if (rows?.length) {
+      knownNoticeSparePartCol.set(schema, true);
+      return true;
+    }
+    return false;
+  }
 
   async function hasNotificationCreatedAt(user, tx) {
     if (inbox?.hasCreatedAtColumn) {
@@ -483,6 +505,17 @@ export function createSpareParts({db, q, table, tenant, requireValue: check, inb
 
     return db.begin(async tx => {
       if (action === 'delete') {
+        const existing = await tx.unsafe(`SELECT id FROM ${model(user, 'sparepart')} WHERE id=$1 FOR UPDATE`, [partId]);
+        check(existing.length, 'El repuesto seleccionado no existe.', 404);
+        if (await hasTable(user, 'mobileApp_sparepartmovement', tx)) {
+          await tx.unsafe(`DELETE FROM ${model(user, 'sparepartmovement')} WHERE spare_part_id=$1`, [partId]);
+        }
+        if (await hasTable(user, 'mobileApp_maintenancepartusage', tx)) {
+          await tx.unsafe(`UPDATE ${model(user, 'maintenancepartusage')} SET spare_part_id=NULL WHERE spare_part_id=$1`, [partId]);
+        }
+        if (await hasNoticeSparePartColumn(user, tx)) {
+          await tx.unsafe(`UPDATE ${model(user, 'maintenancenotification')} SET spare_part_id=NULL WHERE spare_part_id=$1`, [partId]);
+        }
         const removed = await tx.unsafe(`DELETE FROM ${model(user, 'sparepart')} WHERE id=$1 RETURNING id`, [partId]);
         check(removed.length, 'El repuesto seleccionado no existe.', 404);
         return {deleted: true, summary: await summary(user, tx)};

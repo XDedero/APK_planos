@@ -129,7 +129,8 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
             `DELETE FROM ${table(schema, 'workbook_documents')}
              WHERE (($1 <> '' AND drive_file_id=$1) OR ($2 <> '' AND association_key=$2))
                AND NOT EXISTS(SELECT 1 FROM ${table(schema, 'pdf_plans')} WHERE workbook_id=${table(schema, 'workbook_documents')}.id OR listing_id=${table(schema, 'workbook_documents')}.id)
-               AND NOT EXISTS(SELECT 1 FROM ${table(schema, 'pdf_markers')} WHERE workbook_id=${table(schema, 'workbook_documents')}.id)`,
+               AND NOT EXISTS(SELECT 1 FROM ${table(schema, 'pdf_markers')} WHERE workbook_id=${table(schema, 'workbook_documents')}.id)
+               AND NOT EXISTS(SELECT 1 FROM ${table(schema, 'saved_motors')} WHERE workbook_id=${table(schema, 'workbook_documents')}.id)`,
             [wb, key],
           );
         }

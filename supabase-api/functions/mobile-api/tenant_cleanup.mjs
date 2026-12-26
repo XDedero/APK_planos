@@ -1,4 +1,33 @@
-/* FK-safe removal of a deleted or orphaned plan and its child records inside a tenant schema. */
+/* FK-safe removal helpers for Django-managed tenant schemas (no ON DELETE CASCADE/SET NULL in Postgres DDL). */
+export async function deleteNotificationsSafe(tx, table, tenantSchema, whereSql, args = [], { returning = '', alias = '' } = {}) {
+  const notices = table(tenantSchema, 'mobileApp_maintenancenotification');
+  const tblRef = alias ? `${notices} ${alias}` : notices;
+  const idRef = alias ? `${alias}.id` : 'id';
+  const pushRows = await tx.unsafe(
+    "SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_devicepushdelivery'",
+    [tenantSchema],
+  );
+  if (pushRows?.length) {
+    await tx.unsafe(
+      `DELETE FROM ${table(tenantSchema, 'mobileApp_devicepushdelivery')}
+       WHERE notification_id IN (SELECT ${idRef} FROM ${tblRef} WHERE ${whereSql})`,
+      args,
+    );
+  }
+  const replyColRows = await tx.unsafe(
+    "SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='mobileApp_maintenancenotification' AND column_name='reply_to_id'",
+    [tenantSchema],
+  );
+  if (replyColRows?.length) {
+    await tx.unsafe(
+      `UPDATE ${notices} SET reply_to_id=NULL
+       WHERE reply_to_id IN (SELECT ${idRef} FROM ${tblRef} WHERE ${whereSql})`,
+      args,
+    );
+  }
+  return tx.unsafe(`DELETE FROM ${tblRef} WHERE ${whereSql}${returning ? ' RETURNING ' + returning : ''}`, args);
+}
+
 export async function purgeTenantPlan(tx, table, tenantSchema, { projectKey, source } = {}) {
   const key = String(projectKey || '').trim();
   const origin = String(source || '').trim();
@@ -88,10 +117,7 @@ export async function purgeTenantPlan(tx, table, tenantSchema, { projectKey, sou
   const hasLatest = await hasTable('mobileApp_latestmaintenance');
 
   if (hasNotif && maintKeys.length) {
-    await tx.unsafe(
-      `DELETE FROM ${table(tenantSchema, 'mobileApp_maintenancenotification')} WHERE maintenance_key = ANY($1::uuid[])`,
-      [maintKeys],
-    );
+    await deleteNotificationsSafe(tx, table, tenantSchema, 'maintenance_key = ANY($1::uuid[])', [maintKeys]);
   }
 
   if (hasRepair) {
@@ -109,9 +135,11 @@ export async function purgeTenantPlan(tx, table, tenantSchema, { projectKey, sou
     }
     if (repairWhere) {
       if (hasNotif && await hasColumn('mobileApp_maintenancenotification', 'repair_id')) {
-        await tx.unsafe(
-          `DELETE FROM ${table(tenantSchema, 'mobileApp_maintenancenotification')}
-           WHERE repair_id IN (SELECT id FROM ${table(tenantSchema, 'mobileApp_defectrepair')} WHERE ${repairWhere})`,
+        await deleteNotificationsSafe(
+          tx,
+          table,
+          tenantSchema,
+          `repair_id IN (SELECT id FROM ${table(tenantSchema, 'mobileApp_defectrepair')} WHERE ${repairWhere})`,
           repairArgs,
         );
       }

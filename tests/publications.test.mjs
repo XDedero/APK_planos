@@ -175,6 +175,19 @@ test('index.ts registration approval checks can_delete_plans column before inser
  assert.ok(reqBlock.includes('can_delete_plans) VALUES($1::uuid,$2,$3,$4,$5,$6,false)'));
 });
 
+test('index.ts category delete detaches child category_id references before removing buttoncategory and handles 23505',()=>{
+ const source=readFileSync(new URL('../supabase-api/functions/mobile-api/index.ts',import.meta.url),'utf8');
+ const catStart=source.indexOf("if(action==='categories')");
+ const catEnd=source.indexOf("if(action==='requests')",catStart);
+ const catBlock=source.slice(catStart,catEnd);
+ assert.ok(catBlock.includes("mobileApp_pdfmarker"));
+ assert.ok(catBlock.includes("mobileApp_savedmotor"));
+ assert.ok(catBlock.includes("mobileApp_sparepart"));
+ assert.ok(catBlock.includes("SET category_id=NULL"));
+ assert.ok(catBlock.includes("error?.code==='23505'"));
+ assert.ok(catBlock.includes("uuidPattern.test"));
+});
+
 test('commit() verifies metadata and patches appProperties concurrently for source and workbook',async()=>{
  const md5Src='a'.repeat(32);
  const md5Wb='c'.repeat(32);

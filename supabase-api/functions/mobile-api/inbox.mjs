@@ -1,3 +1,5 @@
+import {deleteNotificationsSafe} from './tenant_cleanup.mjs';
+
 const dates = "to_char(now() AT TIME ZONE 'America/Santiago','YYYY-MM-DD')";
 const actions = ['alert', 'reminder', 'retry'];
 const operationId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -179,7 +181,17 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
       : `n.kind='update'`;
     const params = uid ? [uid] : [];
     const recipientClause = uid ? ' AND n.recipient_id=$1' : '';
-    const removed = await q(`DELETE FROM ${notices} n WHERE ${whereClause}${recipientClause} RETURNING n.recipient_id`, params);
+    const candidate = await q(`SELECT n.id FROM ${notices} n WHERE ${whereClause}${recipientClause} LIMIT 1`, params);
+    if (!candidate?.length) return;
+    const runDelete = async (tx) => deleteNotificationsSafe(
+      tx,
+      table,
+      tenant(user),
+      `${whereClause}${recipientClause}`,
+      params,
+      { alias: 'n', returning: 'n.recipient_id' },
+    );
+    const removed = db?.begin ? await db.begin(runDelete) : await runDelete({ unsafe: q });
     if (removed?.length) {
       await touch(user, removed.map(r => r.recipient_id));
     }
@@ -605,7 +617,15 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
       const response = await drive(user,'/files/'+file,{method:'DELETE'});
       if (!response.ok && response.status !== 404) return;
     }
-    await q(`DELETE FROM ${model(user,'maintenancesubmission')} WHERE id=$1 AND status='cleanup'`,[id]);
+    const runCleanup = async (tx) => {
+      if (await hasTable(user, 'mobileApp_maintenancepartusage', tx)) {
+        await tx.unsafe(`UPDATE ${model(user, 'maintenancepartusage')} SET submission_id=NULL WHERE submission_id=$1`, [id]);
+      }
+      await deleteNotificationsSafe(tx, table, tenant(user), 'review_report_id=$1', [id]);
+      await tx.unsafe(`DELETE FROM ${model(user, 'maintenancesubmission')} WHERE id=$1 AND status='cleanup'`, [id]);
+    };
+    if (db?.begin) await db.begin(runCleanup);
+    else await runCleanup({ unsafe: q });
   }
 
   async function decide(user, uid, id, decision) {
@@ -645,7 +665,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
         }
         await tx.unsafe(`UPDATE ${model(user,current.marker)} SET last_maintenance=$2,next_maintenance=$3 WHERE id=$1`,
           [current.id,report.performed,next.due]);
-        await tx.unsafe(`DELETE FROM ${notices} WHERE maintenance_key=$1 AND NOT button_deleted AND kind IN ('alert','reminder','retry')`,[report.maintenance_key]);
+        await deleteNotificationsSafe(tx, table, tenant(user), "maintenance_key=$1 AND NOT button_deleted AND kind IN ('alert','reminder','retry')", [report.maintenance_key]);
         for (const recipient of new Set(affected.filter(Boolean).map(String))) {
           const message=String(report.submitted_by_id)===recipient?'Tu mantención fue aceptada con éxito.':'';
           const createdAtSql = await hasCreatedAtColumn(user, tx) ? ', created_at=now()' : '';
@@ -661,13 +681,16 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
           await spareParts.confirmUsage(user, {submissionId: report.id}, tx);
         }
         if (current.due_day && assigned.responsible.some(member=>String(member.id)===String(report.submitted_by_id))) {
-          await tx.unsafe(`DELETE FROM ${notices} WHERE maintenance_key=$1 AND recipient_id=$2
-            AND NOT button_deleted AND kind IN ('alert','reminder','retry')`,[report.maintenance_key,report.submitted_by_id]);
+          await deleteNotificationsSafe(
+            tx, table, tenant(user),
+            "maintenance_key=$1 AND recipient_id=$2 AND NOT button_deleted AND kind IN ('alert','reminder','retry')",
+            [report.maintenance_key, report.submitted_by_id],
+          );
           await insertNotice(user,tx,'retry',report.submitted_by_id,
             {...report,last_maintenance:current.last_day,due_date:current.due_day,plan_name:current.plan_name},'Completa la mantención y vuelve a enviar el informe.');
         }
       }
-      await tx.unsafe(`DELETE FROM ${notices} WHERE review_report_id=$1`,[id]);
+      await deleteNotificationsSafe(tx, table, tenant(user), 'review_report_id=$1', [id]);
       await tx.unsafe(`UPDATE ${model(user,'maintenancesubmission')} SET status='cleanup',title='',description='',
         submitted_by_id=NULL,plan_name='',button_name='',responsible_name='' WHERE id=$1`,[id]);
       await touch(user,affected,tx);
@@ -683,9 +706,12 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
       const condition = repairTables
         ? `(n.repair_id IS NULL OR EXISTS (SELECT 1 FROM ${model(user,'defectrepair')} r WHERE r.id=n.repair_id AND r.status='done'))`
         : 'true';
-      const removed=await tx.unsafe(`DELETE FROM ${model(user,'maintenancenotification')} n
-        WHERE n.id=$1 AND n.recipient_id=$2 AND ${condition}
-          AND (n.button_deleted OR n.kind NOT IN ('alert','reminder','retry','review','defect')) RETURNING n.id`,[id,uid]);
+      const removed = await deleteNotificationsSafe(
+        tx, table, tenant(user),
+        `n.id=$1 AND n.recipient_id=$2 AND ${condition} AND (n.button_deleted OR n.kind NOT IN ('alert','reminder','retry','review','defect'))`,
+        [id, uid],
+        { alias: 'n', returning: 'n.id' },
+      );
       check(removed.length,'Esta notificación no se puede quitar.',404);
       await touch(user,[uid],tx);
     });
@@ -712,8 +738,8 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
         }
       }
       const deleted = (notice.maintenance_key && notice.title)
-        ? await tx.unsafe(`DELETE FROM ${notices} WHERE kind='defect' AND NOT button_deleted AND (id=$1 OR (maintenance_key=$2::uuid AND title=$3)) RETURNING recipient_id`, [notice.id, notice.maintenance_key, notice.title])
-        : await tx.unsafe(`DELETE FROM ${notices} WHERE kind='defect' AND NOT button_deleted AND (id=$1 OR (plan_name=$2 AND button_name=$3 AND message=$4 AND description=$5)) RETURNING recipient_id`, [notice.id, notice.plan_name, notice.button_name, notice.message, notice.description]);
+        ? await deleteNotificationsSafe(tx, table, tenant(user), "kind='defect' AND NOT button_deleted AND (id=$1 OR (maintenance_key=$2::uuid AND title=$3))", [notice.id, notice.maintenance_key, notice.title], { returning: 'recipient_id' })
+        : await deleteNotificationsSafe(tx, table, tenant(user), "kind='defect' AND NOT button_deleted AND (id=$1 OR (plan_name=$2 AND button_name=$3 AND message=$4 AND description=$5))", [notice.id, notice.plan_name, notice.button_name, notice.message, notice.description], { returning: 'recipient_id' });
       await touch(user, deleted.map(r => r.recipient_id), tx);
     });
     return {confirmed: true};

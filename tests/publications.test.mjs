@@ -131,16 +131,18 @@ test('delete permanently removes project and tombstones without inserting into m
  const iParent=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_pdfplan"')&&!s.includes('draft_of_id IS NOT NULL'));
  const iNotifMk=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_maintenancenotification"')&&s.includes('maintenance_key'));
  const iNotifRep=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_maintenancenotification"')&&s.includes('repair_id'));
+ const iEvidDetach=idx(s=>s.includes('UPDATE "tenant_a"."mobileApp_repairevidence"')&&s.includes('SET repair_id=NULL'));
+ const iPartDetach=idx(s=>s.includes('UPDATE "tenant_a"."mobileApp_maintenancepartusage"')&&s.includes('SET repair_id=NULL'));
  const iRepair=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_defectrepair"'));
  const iLatest=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_latestmaintenance"'));
  const iGrant=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_planeditgrant"'));
  const iTomb=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_deletedplanrecord"'));
  const iMobile=idx(s=>s.includes('DELETE FROM app_mobile.projects'));
- for(const i of [iMarker,iSaved,iLive,iRole,iDraft,iParent,iNotifMk,iNotifRep,iRepair,iLatest,iGrant,iTomb,iMobile]){
+ for(const i of [iMarker,iSaved,iLive,iRole,iDraft,iParent,iNotifMk,iNotifRep,iEvidDetach,iPartDetach,iRepair,iLatest,iGrant,iTomb,iMobile]){
   assert.ok(i>=0,`Expected SQL step to execute (got ${i})`);
  }
  assert.ok(iMarker<iParent&&iSaved<iParent&&iLive<iParent&&iRole<iParent&&iDraft<iParent,'Child rows and drafts must be deleted before mobileApp_pdfplan');
- assert.ok(iNotifMk<iRepair&&iNotifRep<iRepair,'Notifications must be deleted before defectrepair');
+ assert.ok(iNotifMk<iRepair&&iNotifRep<iRepair&&iEvidDetach<iRepair&&iPartDetach<iRepair,'Notifications, evidence, and part usages must be detached/deleted before defectrepair');
  assert.equal(executed[iParent].sql.includes("COALESCE(source,'')=''"),false,'Full PWA plans must be deleted along with APK stubs');
  assert.deepEqual(executed[iParent].args,[[318,319]]);
 });

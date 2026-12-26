@@ -87,37 +87,53 @@ export async function purgeTenantPlan(tx, table, tenantSchema, { projectKey, sou
   const hasRepair = await hasTable('mobileApp_defectrepair');
   const hasLatest = await hasTable('mobileApp_latestmaintenance');
 
-  if (hasNotif) {
-    if (maintKeys.length) {
-      await tx.unsafe(
-        `DELETE FROM ${table(tenantSchema, 'mobileApp_maintenancenotification')} WHERE maintenance_key = ANY($1::uuid[])`,
-        [maintKeys],
-      );
-    }
-    if (hasRepair && key && await hasColumn('mobileApp_maintenancenotification', 'repair_id')) {
-      await tx.unsafe(
-        `DELETE FROM ${table(tenantSchema, 'mobileApp_maintenancenotification')}
-         WHERE repair_id IN (SELECT id FROM ${table(tenantSchema, 'mobileApp_defectrepair')} WHERE plan_key=$1)`,
-        [key],
-      );
-    }
+  if (hasNotif && maintKeys.length) {
+    await tx.unsafe(
+      `DELETE FROM ${table(tenantSchema, 'mobileApp_maintenancenotification')} WHERE maintenance_key = ANY($1::uuid[])`,
+      [maintKeys],
+    );
   }
 
   if (hasRepair) {
+    let repairWhere = '';
+    let repairArgs = [];
     if (maintKeys.length && key) {
-      await tx.unsafe(
-        `DELETE FROM ${table(tenantSchema, 'mobileApp_defectrepair')} WHERE maintenance_key = ANY($1::uuid[]) OR plan_key=$2`,
-        [maintKeys, key],
-      );
+      repairWhere = 'maintenance_key = ANY($1::uuid[]) OR plan_key=$2';
+      repairArgs = [maintKeys, key];
     } else if (maintKeys.length) {
-      await tx.unsafe(
-        `DELETE FROM ${table(tenantSchema, 'mobileApp_defectrepair')} WHERE maintenance_key = ANY($1::uuid[])`,
-        [maintKeys],
-      );
+      repairWhere = 'maintenance_key = ANY($1::uuid[])';
+      repairArgs = [maintKeys];
     } else if (key) {
+      repairWhere = 'plan_key=$1';
+      repairArgs = [key];
+    }
+    if (repairWhere) {
+      if (hasNotif && await hasColumn('mobileApp_maintenancenotification', 'repair_id')) {
+        await tx.unsafe(
+          `DELETE FROM ${table(tenantSchema, 'mobileApp_maintenancenotification')}
+           WHERE repair_id IN (SELECT id FROM ${table(tenantSchema, 'mobileApp_defectrepair')} WHERE ${repairWhere})`,
+          repairArgs,
+        );
+      }
+      if (await hasTable('mobileApp_repairevidence')) {
+        await tx.unsafe(
+          `UPDATE ${table(tenantSchema, 'mobileApp_repairevidence')}
+           SET repair_id=NULL
+           WHERE repair_id IN (SELECT id FROM ${table(tenantSchema, 'mobileApp_defectrepair')} WHERE ${repairWhere})`,
+          repairArgs,
+        );
+      }
+      if (await hasTable('mobileApp_maintenancepartusage')) {
+        await tx.unsafe(
+          `UPDATE ${table(tenantSchema, 'mobileApp_maintenancepartusage')}
+           SET repair_id=NULL
+           WHERE repair_id IN (SELECT id FROM ${table(tenantSchema, 'mobileApp_defectrepair')} WHERE ${repairWhere})`,
+          repairArgs,
+        );
+      }
       await tx.unsafe(
-        `DELETE FROM ${table(tenantSchema, 'mobileApp_defectrepair')} WHERE plan_key=$1`,
-        [key],
+        `DELETE FROM ${table(tenantSchema, 'mobileApp_defectrepair')} WHERE ${repairWhere}`,
+        repairArgs,
       );
     }
   }

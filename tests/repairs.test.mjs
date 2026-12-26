@@ -45,6 +45,7 @@ function createHarness() {
     repairs: [],
     resolved: new Set(),
     evidences: [],
+    partUsages: [],
     notifications: [],
     latest: new Map(),
     projects: [],
@@ -203,9 +204,30 @@ function createHarness() {
         return [];
       }
       if (s.startsWith('DELETE FROM')) {
-        state.repairs = state.repairs.filter(r => r.id !== args[0]);
+        const repairId = args[0];
+        const hasLinkedChild = state.notifications.some(n => n.repair_id === repairId)
+          || state.evidences.some(e => e.repair_id === repairId)
+          || state.partUsages.some(u => u.repair_id === repairId);
+        if (hasLinkedChild) {
+          const err = new Error('update or delete on table "mobileApp_defectrepair" violates foreign key constraint');
+          err.code = '23503';
+          throw err;
+        }
+        state.repairs = state.repairs.filter(r => r.id !== repairId);
         return [];
       }
+    }
+    if (s.includes('mobileApp_maintenancepartusage"')) {
+      if (s.startsWith('UPDATE') && s.includes('SET repair_id=NULL')) {
+        for (const usage of state.partUsages) {
+          if (usage.repair_id === args[0]) usage.repair_id = null;
+        }
+        return [];
+      }
+      if (s.includes('WHERE repair_id = ANY($1::uuid[])')) {
+        return state.partUsages.filter(u => args[0].includes(u.repair_id) && u.status === 'applied');
+      }
+      return [];
     }
     if (s.includes('mobileApp_repairevidence"')) {
       if (s.includes('WHERE repair_id = ANY($1::uuid[])')) {
@@ -519,8 +541,15 @@ test('defect alerts, repair lifecycle, independent validation, and history delet
   assert.equal(hist.items.length, 1);
   assert.equal(hist.items[0].piece, 'Rodamiento');
 
+  state.partUsages.push({
+    id: 12, repair_id: REPAIR_ID, part_name: 'Rodamiento SKF', part_code: 'R-12',
+    quantity: 1, category_name: 'Motores', is_mandatory: false, status: 'applied', stock_deducted: true,
+  });
   await repairs.deleteHistory(ownerUser, 1, REPAIR_ID, {confirm: 'yes'});
   assert.equal(state.repairs.length, 0);
+  assert.equal(state.partUsages.length, 1);
+  assert.equal(state.partUsages[0].repair_id, null);
+  assert.equal(state.partUsages[0].status, 'applied');
   assert.ok(state.resolved.has(REPAIR_ID));
 
   // Verify active defect cannot be dismissed, update notices are pruned/excluded, and confirmDefect removes siblings
@@ -555,8 +584,13 @@ test('declining assigned repair unlocks defect and notifies assigner', async () 
   await db.begin(tx => repairs.syncPublishedProject(ownerUser, tx, op, {source: {id: 'pdf_s'}, workbook: {id: 'wb_s'}}, 'rev_s'));
   state.projects.push({company_id: COMPANY, project_key: 'project_sur', manifest: structuredClone(op.payload.manifest)});
 
+  state.partUsages.push({
+    id: 13, repair_id: REPAIR_ID, part_name: 'Bobina aux', part_code: 'B-13',
+    quantity: 1, category_name: 'Motores', is_mandatory: false, status: 'restored', stock_deducted: true,
+  });
   await repairs.decline(adminTwo, 2, REPAIR_ID);
   assert.equal(state.repairs.length, 0);
+  assert.equal(state.partUsages[0].repair_id, null);
   assert.equal(state.pdfmarkers[0].maintenance_defects[0].repair_id, undefined);
   assert.equal(state.projects[0].manifest.markers[0].maintenance_defects[0].repair_id, undefined);
   assert.ok(state.notifications.some(n => n.kind === 'general' && n.recipient_id === 1 && n.title === 'Solicitud de arreglo eliminada'));

@@ -745,6 +745,13 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
     return photos;
   }
 
+  async function detachPartUsages(user, tx, repairId) {
+    if (await hasTable(user, 'mobileApp_maintenancepartusage', tx)) {
+      await tx.unsafe(`UPDATE ${model(user, 'maintenancepartusage')}
+        SET repair_id=NULL WHERE repair_id=$1::uuid`, [repairId]);
+    }
+  }
+
   async function cleanupEvidenceDrive(user, photos) {
     for (const photo of photos) {
       if (!driveId.test(photo.drive_id)) continue;
@@ -951,6 +958,7 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
            `${task.assignee_name} declinó el arreglo de ${task.piece} en ${task.button_name} del plano ${task.plan_name}.`]);
       }
       await inbox.touch(user, [task.assignee_id, task.assigned_by_id, ...inspectRows.map(r => r.recipient_id)].filter(Boolean), tx);
+      await detachPartUsages(user, tx, task.id);
       await tx.unsafe(`DELETE FROM ${model(user, 'defectrepair')} WHERE id=$1::uuid`, [task.id]);
       return released;
     });
@@ -1057,6 +1065,7 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
         WHERE id=$1::uuid AND status='done' FOR UPDATE`, [repairId]);
       check(task, 'El registro de historial no existe.', 404);
       const released = await releaseEvidence(user, tx, task.id);
+      await detachPartUsages(user, tx, task.id);
       await tx.unsafe(`DELETE FROM ${model(user, 'maintenancenotification')} WHERE repair_id=$1::uuid`, [task.id]);
       await inbox.touch(user, [task.assignee_id, task.assigned_by_id].filter(Boolean), tx);
       await tx.unsafe(`DELETE FROM ${model(user, 'defectrepair')} WHERE id=$1::uuid AND status='done'`, [task.id]);

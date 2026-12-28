@@ -209,3 +209,115 @@ test('all notification INSERTs include created_at and now() when column exists, 
     assert.match(sql, /now\(\)/, `Missing now() value in INSERT: ${sql}`);
   }
 });
+
+test('primary admin (company_owner) receives pending submissions without review notice row and gets confirmed updates', async () => {
+  const MKEY = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const owner = { company_id: 'comp-2', principal_id: 'owner:comp-2', username: 'company_owner', role: 'administrator', primary_administrator: true, first_name: 'Luis', last_name: 'Owner' };
+  const members = [
+    // Simulate a tenant row where is_primary_administrator was accidentally false on company_owner!
+    { id: 1, username: 'company_owner', first_name: 'Luis', last_name: 'Owner', role: 'administrator', primary: false, primary_administrator: false },
+    { id: 2, username: 'company_member_2', first_name: 'Vicente', last_name: 'Tech', role: 'worker', primary: false, primary_administrator: false },
+  ];
+  const buttonRow = {
+    id: 77, plan_pk: 5, kind: 'pdf', marker: 'pdfmarker', maintenance_key: MKEY,
+    last_day: '2026-11-28', due_day: '2026-12-28', maintenance_interval: 1, maintenance_unit: 'months',
+    plan_name: 'Motores.pdf', label: 'M1', category_id: null, category_name: '',
+    button_creator: 'company_member_2', maintenance_responsibles: ['company_member_2', 'company_owner'],
+    maintenance_supervisors: ['company_member_2'], imported_by_id: 2, owner_username: 'company_member_2',
+  };
+  let ensuredCalled = 0;
+  let confirmedUpdateSql = '';
+  let confirmedUpdateArgs = null;
+  const touched = [];
+  const q = async (sql, args = []) => {
+    const s = sql.replace(/\s+/g, ' ').trim();
+    if (s.includes('information_schema.columns') && s.includes("column_name='created_at'")) return [{ ok: 1 }];
+    if (s.includes('information_schema.tables')) return [{ ok: 1 }];
+    if (s.includes('maintenanceinboxstate') && s.startsWith('SELECT')) {
+      return [{ day: '2026-12-28', revision: 'rev-o1', total: 1, latest_id: '501', latest_at: '2026-12-28T10:00:00Z', pending_sig: '88' }];
+    }
+    if (s.startsWith('INSERT INTO') && s.includes('maintenanceinboxstate')) {
+      touched.push(args[0]);
+      return [];
+    }
+    if (s.includes('FROM "tenant_b"."mobileApp_maintenancenotification" n') && s.includes('ORDER BY n.day DESC')) {
+      return [{
+        id: 501, pk: 501, kind: 'confirmed', recipient_id: 1, responsible_id: 2, responsible_name: 'Vicente Tech',
+        maintenance_key: MKEY, last_maintenance: '2026-12-28', due_date: '2027-01-28', day: '2026-12-28',
+        plan_name: 'Motores.pdf', button_name: 'M1', category_name: '', button_deleted: false,
+        latest_title: 'Cambio sello', latest_description: 'OK', latest_date: '2026-12-28', latest_used_parts: [],
+        created_at_key: '20261228103000123456',
+      }];
+    }
+    if (s.includes('FROM "tenant_b"."mobileApp_maintenancesubmission"') && s.includes("WHERE status='pending'")) {
+      return [{
+        pk: 88, maintenance_key: MKEY, title: 'Lista mantención', description: 'Listo',
+        plan_name: 'Motores.pdf', button_name: 'M1', responsible_name: 'Vicente Tech',
+        created_at: '2026-12-28T12:00:00Z', last_day: '2026-11-28', due_day: '2026-12-28', photos: 1,
+      }];
+    }
+    if (s.includes('FROM "tenant_b"."mobileApp_maintenancesubmission" WHERE id=$1')) {
+      return [{
+        id: 88, maintenance_key: MKEY, submitted_by_id: 2, status: 'pending',
+        last_day: '2026-11-28', due_day: '2026-12-28', last_maintenance: '2026-11-28', due_date: '2026-12-28',
+        performed: '2026-12-28', plan_name: 'Motores.pdf', button_name: 'M1', responsible_name: 'Vicente Tech',
+        title: 'Segundo informe', description: 'Todo ok', drive_images: [],
+      }];
+    }
+    if (s.includes('SELECT recipient_id FROM') && s.includes('review_report_id=$1')) {
+      return [{ recipient_id: 99 }];
+    }
+    if (s.includes('FROM "tenant_b"."mobileApp_pdfmarker" b JOIN')) return [buttonRow];
+    if (s.includes('FROM "tenant_b"."auth_user" u LEFT JOIN')) return members;
+    if (s.includes('FROM "tenant_b"."mobileApp_planrole"')) return [];
+    if (s.includes('AS due')) return [{ due: '2027-01-28' }];
+    if (s.startsWith('UPDATE') && s.includes("kind='confirmed'")) {
+      confirmedUpdateSql = s;
+      confirmedUpdateArgs = args;
+      return [{ id: 501 }];
+    }
+    return [];
+  };
+  const inbox = createInbox({
+    db: { begin: async cb => cb({ unsafe: q }), json: v => v },
+    q,
+    table: (s, t) => `"${s}"."${t}"`,
+    tenant: () => 'tenant_b',
+    userId: async () => 1,
+    drive: async () => new Response('{}', { status: 200 }),
+    credentials: async () => ({}),
+    requireValue: (cond, msg, status = 400) => {
+      if (!cond) throw Object.assign(new Error(msg), { status });
+    },
+    ensureCompanyOwner: async () => { ensuredCalled += 1; return 1; },
+  });
+
+  const snap = await inbox.snapshot(owner, 1);
+  assert.ok(ensuredCalled >= 1, 'Expected ensureCompanyOwner to be invoked');
+  assert.equal(snap.reviews.length, 1, 'Pending submission must appear even without kind=review notice');
+  assert.equal(snap.reviews[0].pk, 88);
+  assert.equal(snap.events.length, 2);
+  assert.equal(snap.events[0].kind, 'confirmed');
+  assert.ok(snap.events[0].id.endsWith(':20261228103000123456'), 'Expected confirmed event id to include created_at_key');
+  assert.equal(snap.events[1].kind, 'review');
+  assert.equal(snap.events[1].report_pk, 88);
+
+  const roles = await inbox.roles(owner, buttonRow, null, members);
+  assert.equal(roles.supervisors.length, 1);
+  assert.equal(roles.supervisors[0].id, 1, 'company_owner must be recognized as primary supervisor');
+  assert.equal(roles.responsible.some(m => m.id === 1), false, 'company_owner must be excluded from responsible');
+
+  await inbox.decide(owner, 1, 88, 'accept');
+  assert.match(confirmedUpdateSql, /title=\$10,description=\$11/);
+  assert.equal(confirmedUpdateArgs[9], 'Segundo informe');
+  assert.equal(confirmedUpdateArgs[10], 'Todo ok');
+  assert.ok(touched.includes('1') && touched.includes('2') && touched.includes('99'), 'Expected primary admin, worker, and previous reviewer to be touched');
+});
+
+test('index.ts wires ensureCompanyOwner, ensureWorkspaceUser, and publications liveState', () => {
+  const indexSrc = fs.readFileSync(path.join(ROOT, 'supabase-api/functions/mobile-api/index.ts'), 'utf8');
+  assert.match(indexSrc, /async function ensureCompanyOwner\(/);
+  assert.match(indexSrc, /async function ensureWorkspaceUser\(/);
+  assert.match(indexSrc, /createInbox\(\{[^}]*ensureCompanyOwner/);
+  assert.match(indexSrc, /createPublications\(\{[^}]*liveState/);
+});

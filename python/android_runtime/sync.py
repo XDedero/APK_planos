@@ -643,6 +643,13 @@ def merge_project_conflict(base_snapshot, local_manifest, local_book_bytes, remo
             merged_markers.append(dict(remote_markers[uid]))
         elif not in_b and in_l and in_r:
             if l_dig != r_dig:
+                if uid.startswith('sh:'):
+                    merged_markers.append(dict(remote_markers[uid]))
+                    added = dict(local_markers[uid])
+                    added['_force_new_sheet'] = True
+                    added_local_markers.append(added)
+                    merged_markers.append(added)
+                    continue
                 return None
             merged_markers.append(dict(remote_markers[uid]))
 
@@ -663,8 +670,21 @@ def merge_project_conflict(base_snapshot, local_manifest, local_book_bytes, remo
     copied_sheet_map = {}
 
     for added in added_local_markers:
+        force_new_sheet = bool(added.pop('_force_new_sheet', False))
         orig_sheet = str(added.get('sheet') or '').strip()
         if not orig_sheet:
+            continue
+        if force_new_sheet:
+            if orig_sheet not in local_sheet_hashes:
+                return None
+            merged_book_bytes, actual_name = append_sheet(merged_book_bytes, local_book_bytes, orig_sheet, requested=orig_sheet)
+            added['sheet'] = actual_name
+            meta_row = dict(local_sheets_meta.get(orig_sheet) or {
+                'name': actual_name, 'is_listing': False, 'is_primary': False, 'is_protected': False, 'listing_order': 0,
+            })
+            meta_row['name'] = actual_name
+            merged_sheets.append(meta_row)
+            merged_sheets_by_name[actual_name] = meta_row
             continue
         if orig_sheet in copied_sheet_map:
             added['sheet'] = copied_sheet_map[orig_sheet]

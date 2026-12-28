@@ -227,9 +227,133 @@ async function body(req:Request) {
   try { return JSON.parse(text||"{}"); } catch { throw new PublicError('Solicitud no válida.'); }
 }
 function admin(user:any) { requireValue(user.role==="administrator","Solo los administradores pueden realizar esta operación.",403); }
+const ensuredOwners = new Set<string>();
+async function ensureCompanyOwner(user: any, tx: any = null) {
+  if (user.company_id === LEGACY) return null;
+  const schema = tenant(user);
+  if (ensuredOwners.has(schema)) return null;
+  const queryFn = (text: string, values: any[] = []) => tx ? tx.unsafe(text, values) : q(text, values);
+  const existing = await queryFn(
+    `SELECT u.id, coalesce(p.is_primary_administrator, false) AS is_primary
+     FROM ${table(schema, 'auth_user')} u
+     LEFT JOIN ${table(schema, 'mobileApp_userprofile')} p ON p.user_id=u.id
+     WHERE u.username='company_owner' AND u.is_active LIMIT 1`,
+  );
+  if (existing.length && existing[0].is_primary) {
+    if (!tx) ensuredOwners.add(schema);
+    return existing[0].id;
+  }
+  const setupRows = await queryFn(
+    `SELECT rut, first_name, last_name FROM ${central('companyadminsetup')} WHERE company_id=$1::uuid LIMIT 1`,
+    [user.company_id],
+  );
+  if (!setupRows.length) return existing[0]?.id || null;
+  const setup = setupRows[0];
+  const tables = await queryFn(
+    `SELECT table_name FROM information_schema.tables WHERE table_schema=$1 AND table_name IN ('auth_user','mobileApp_userprofile')`,
+    [schema],
+  );
+  if (tables.length < 2) return existing[0]?.id || null;
+  const [userRow] = await queryFn(
+    `INSERT INTO ${table(schema, 'auth_user')}
+     (password,username,first_name,last_name,email,is_staff,is_superuser,is_active,date_joined)
+     VALUES ($1,'company_owner',$2,$3,'',true,false,true,now())
+     ON CONFLICT (username) DO UPDATE SET first_name=EXCLUDED.first_name,last_name=EXCLUDED.last_name,is_staff=true,is_active=true
+     RETURNING id`,
+    ['!' + randomToken(), setup.first_name || '', setup.last_name || ''],
+  );
+  const [hasProfileCol] = await queryFn(
+    "SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='mobileApp_userprofile' AND column_name='can_delete_plans'",
+    [schema],
+  );
+  if (hasProfileCol) {
+    await queryFn(
+      `INSERT INTO ${table(schema, 'mobileApp_userprofile')}
+       (user_id,rut,role,is_primary_administrator,can_delete_plans,cloud_id,cloud_revision,rut_is_test)
+       VALUES ($1,$2,'administrator',true,true,NULL,0,false)
+       ON CONFLICT (user_id) DO UPDATE SET rut=EXCLUDED.rut,role='administrator',is_primary_administrator=true,can_delete_plans=true`,
+      [userRow.id, setup.rut],
+    );
+  } else {
+    await queryFn(
+      `INSERT INTO ${table(schema, 'mobileApp_userprofile')}
+       (user_id,rut,role,is_primary_administrator,cloud_id,cloud_revision,rut_is_test)
+       VALUES ($1,$2,'administrator',true,NULL,0,false)
+       ON CONFLICT (user_id) DO UPDATE SET rut=EXCLUDED.rut,role='administrator',is_primary_administrator=true`,
+      [userRow.id, setup.rut],
+    );
+  }
+  await queryFn(
+    `INSERT INTO ${table(schema, 'auth_user_user_permissions')}(user_id,permission_id)
+     SELECT $1,p.id FROM ${table(schema, 'auth_permission')} p
+     JOIN ${table(schema, 'django_content_type')} c ON c.id=p.content_type_id
+     WHERE c.app_label='mobileApp' AND p.codename='administer_application'
+     ON CONFLICT DO NOTHING`,
+    [userRow.id],
+  );
+  if (!tx) ensuredOwners.add(schema);
+  return userRow.id;
+}
+async function ensureWorkspaceUser(user: any) {
+  const schema = tenant(user);
+  if (user.source === 'owner' && user.company_id !== LEGACY) {
+    const ensuredId = await ensureCompanyOwner(user);
+    if (ensuredId) return ensuredId;
+  }
+  const rows = await q(`SELECT id FROM ${table(schema,'auth_user')} WHERE username=$1 AND is_active`, [user.username]);
+  if (rows[0]?.id) return rows[0].id;
+  if (user.company_id !== LEGACY && user.source === 'member') {
+    const tables = await q(
+      `SELECT table_name FROM information_schema.tables WHERE table_schema=$1 AND table_name IN ('auth_user','mobileApp_userprofile')`,
+      [schema],
+    );
+    if (tables.length < 2) return null;
+    const isAdmin = user.role === 'administrator';
+    const [userRow] = await q(
+      `INSERT INTO ${table(schema, 'auth_user')}
+       (password,username,first_name,last_name,email,is_staff,is_superuser,is_active,date_joined)
+       VALUES ($1,$2,$3,$4,'',$5,false,true,now())
+       ON CONFLICT (username) DO UPDATE SET first_name=EXCLUDED.first_name,last_name=EXCLUDED.last_name,is_staff=EXCLUDED.is_staff,is_active=true
+       RETURNING id`,
+      ['!' + randomToken(), user.username, user.first_name || '', user.last_name || '', isAdmin],
+    );
+    const [hasProfileCol] = await q(
+      "SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='mobileApp_userprofile' AND column_name='can_delete_plans'",
+      [schema],
+    );
+    if (hasProfileCol) {
+      await q(
+        `INSERT INTO ${table(schema, 'mobileApp_userprofile')}
+         (user_id,rut,role,is_primary_administrator,can_delete_plans,cloud_id,cloud_revision,rut_is_test)
+         VALUES ($1,$2,$3,false,$4,NULL,0,false)
+         ON CONFLICT (user_id) DO UPDATE SET rut=EXCLUDED.rut,role=EXCLUDED.role,can_delete_plans=EXCLUDED.can_delete_plans`,
+        [userRow.id, user.rut || '', user.role, Boolean(user.can_delete_plans)],
+      );
+    } else {
+      await q(
+        `INSERT INTO ${table(schema, 'mobileApp_userprofile')}
+         (user_id,rut,role,is_primary_administrator,cloud_id,cloud_revision,rut_is_test)
+         VALUES ($1,$2,$3,false,NULL,0,false)
+         ON CONFLICT (user_id) DO UPDATE SET rut=EXCLUDED.rut,role=EXCLUDED.role`,
+        [userRow.id, user.rut || '', user.role],
+      );
+    }
+    if (isAdmin) {
+      await q(
+        `INSERT INTO ${table(schema, 'auth_user_user_permissions')}(user_id,permission_id)
+         SELECT $1,p.id FROM ${table(schema, 'auth_permission')} p
+         JOIN ${table(schema, 'django_content_type')} c ON c.id=p.content_type_id
+         WHERE c.app_label='mobileApp' AND p.codename='administer_application'
+         ON CONFLICT DO NOTHING`,
+        [userRow.id],
+      );
+    }
+    return userRow.id;
+  }
+  return null;
+}
 async function userId(user:any) {
-  const rows=await q(`SELECT id FROM ${table(tenant(user),'auth_user')} WHERE username=$1 AND is_active`,[user.username]);
-  return rows[0]?.id||null;
+  return ensureWorkspaceUser(user);
 }
 
 function recipientKeyFor(companyId: string, row: any) {
@@ -240,9 +364,10 @@ function recipientKeyFor(companyId: string, row: any) {
 }
 
 async function directory(user:any, tx?: any) {
+  await ensureCompanyOwner(user, tx);
   const queryFn = (text: string, values: any[] = []) => tx ? tx.unsafe(text, values) : q(text, values);
   const rows = await queryFn(`SELECT u.id, u.username,u.first_name,u.last_name,u.is_active,p.rut,p.role,p.rut_is_test,
-    coalesce(p.is_primary_administrator,false) AS primary_administrator
+    (coalesce(p.is_primary_administrator,false) OR u.username='company_owner') AS primary_administrator
     FROM ${table(tenant(user),'auth_user')} u JOIN ${table(tenant(user),'mobileApp_userprofile')} p ON u.id=p.user_id
     WHERE u.is_active ORDER BY u.first_name,u.last_name,u.id`);
   return rows.map((row: any) => ({...row, recipient_key: recipientKeyFor(user.company_id, row)}));
@@ -678,13 +803,13 @@ async function pieceCatalog(user:any) {
   return {file:id,index,deleted:deletedIds,revision:await digest(JSON.stringify([id,index,deletedIds]))};
 }
 const spareParts=createSpareParts({db,q,table,tenant,requireValue,inbox:{touch:(user:any,ids:any,tx?:any)=>inbox.touch(user,ids,tx),hasCreatedAtColumn:(user:any,tx?:any)=>inbox.hasCreatedAtColumn(user,tx)}});
-const inbox=createInbox({q,db,table,tenant,userId,drive,credentials,requireValue,spareParts});
+const inbox=createInbox({q,db,table,tenant,userId,drive,credentials,requireValue,spareParts,ensureCompanyOwner});
 const repairs=createRepairs({db,q,table,tenant,drive,credentials,requireValue,PublicError,inbox,directory,recipientKeyFor,spareParts});
 const findProject=async(user:any,key:string)=>{
   try { return await project(user,key,{versionOnly:true}); }
   catch(error:any) { if(error?.status===404) return null; throw error; }
 };
-const publications=createPublications({q,db,table,mirror,tenant,project,projects,findProject,canEdit,drive,credentials,requireValue,PublicError,digest,repairs,computeMetadataRevision,spareParts});
+const publications=createPublications({q,db,table,mirror,tenant,project,projects,findProject,canEdit,drive,credentials,requireValue,PublicError,digest,repairs,computeMetadataRevision,spareParts,liveState});
 
 async function administration(user:any,action:string,req:Request) {
   admin(user);

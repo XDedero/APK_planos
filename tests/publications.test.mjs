@@ -213,6 +213,7 @@ test('commit() verifies metadata and patches appProperties concurrently for sour
  let maxGetConcurrency=0;
  let maxPatchConcurrency=0;
  const tx={unsafe:async(sql)=>{
+  if(sql.includes('SELECT p.drive_file_id,w.drive_file_id AS workbook'))return [{drive_file_id:'src_1',workbook:'wb_1'}];
   if(sql.includes('INSERT INTO "tenant_a"."workbook_documents"'))return [{id:11}];
   if(sql.includes('INSERT INTO "tenant_a"."pdf_plans"'))return [{id:22}];
   return [];
@@ -514,4 +515,62 @@ test('delete without local mobileApp_pdfplan row still cascades by projectKey an
  assert.deepEqual(planNotifDel.args,[['Plano Fantasma']]);
  assert.ok(executed.some(e=>e.sql.includes('DELETE FROM "tenant_a"."mobileApp_maintenancesubmission"')));
  assert.ok(executed.some(e=>e.sql.includes('INSERT INTO "tenant_a"."mobileApp_maintenanceinboxstate"')));
+});
+
+test('supersedes_operation_id keeps request_hash invariant and releases only the scoped lease',async()=>{
+ const priorOpId='11111111-2222-4333-8444-555555555555';
+ const updates=[];
+ const {api,rows}=fixture({
+  q:async(sql,args=[])=>{
+   if(sql.startsWith("UPDATE app_mobile.operations SET state='conflict' WHERE id=$1::uuid")){
+    updates.push({sql,args});
+    return [];
+   }
+   if(sql.startsWith('INSERT INTO app_mobile.operations')){
+    rows.push({id:args[0],company_id:args[1],principal_id:args[2],entity:args[3],kind:args[4],payload:structuredClone(args[6]),uploads:{},state:'reserved'});
+    return [];
+   }
+   if(sql.startsWith('SELECT * FROM app_mobile.operations'))return rows.filter(r=>r.id===args[0]&&(!sql.includes('company_id=$2')||(r.company_id===args[1]&&r.principal_id===args[2])));
+   return [];
+  },
+ });
+ await api.begin(user,{...value,supersedes_operation_id:priorOpId});
+ assert.equal(updates.length,1);
+ assert.deepEqual(updates[0].args,[priorOpId,user.company_id,user.principal_id,value.project_key]);
+ // Replaying without supersedes_operation_id must match the exact same request_hash!
+ const replay=await api.begin(user,value);
+ assert.deepEqual(replay,{operation_id:id,resumed:true});
+ // Invalid supersedes_operation_id is rejected cleanly.
+ await assert.rejects(api.begin(user,{...value,operation_id:'99999999-1111-4111-8111-111111111111',supersedes_operation_id:'bad-id'}),e=>e.status===400);
+});
+
+test('commit attaches live_revision and content_revision when liveState is provided',async()=>{
+ const md5Src='a'.repeat(32);
+ const md5Wb='c'.repeat(32);
+ const opRow={
+  id,company_id:user.company_id,principal_id:user.principal_id,entity:value.project_key,kind:'project',state:'uploaded',
+  payload:{...value,owner_username:'owner',existing:{id:'src_1',source:'src_1',workbook:'wb_1',revision:'v1',sourceMetadata:{id:'src_1',size:'4',md5Checksum:md5Src,appProperties:{associationKey:value.project_key}},workbookMetadata:{id:'wb_1',size:'4',md5Checksum:md5Wb,appProperties:{associationKey:value.project_key}}}},
+  uploads:{
+   source:{file:{id:'src_1',size:'4',md5Checksum:md5Src,appProperties:{associationKey:value.project_key}}},
+   workbook:{file:{id:'wb_1',size:'4',md5Checksum:md5Wb,appProperties:{associationKey:value.project_key}}},
+  },
+ };
+ const tx={unsafe:async(sql)=>{
+  if(sql.includes('SELECT p.drive_file_id,w.drive_file_id AS workbook'))return [{drive_file_id:'src_1',workbook:'wb_1'}];
+  if(sql.includes('INSERT INTO "tenant_a"."workbook_documents"'))return [{id:11}];
+  if(sql.includes('INSERT INTO "tenant_a"."pdf_plans"'))return [{id:22}];
+  return [];
+ }};
+ const {api}=fixture({
+  tenant:()=>'tenant_a',
+  q:async(sql,args)=>{
+   if(sql.startsWith('SELECT * FROM app_mobile.operations'))return args[0]===id?[opRow]:[];
+   return [];
+  },
+  db:{json:v=>v,begin:async cb=>cb(tx)},
+  liveState:async()=>({revision:'1:5:content-hash',content_revision:'content-hash'}),
+ });
+ const receipt=await api.commit(user,{operation_id:id});
+ assert.equal(receipt.live_revision,'1:5:content-hash');
+ assert.equal(receipt.content_revision,'content-hash');
 });

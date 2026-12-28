@@ -98,18 +98,36 @@ def prepare_item(item, user_pk=None, *, is_admin=False):
         item['get_kind_display'] = 'Notificación'
 
 
+def _parse_iso_datetime(value):
+    if isinstance(value, str) and value:
+        try:
+            return datetime.fromisoformat(value.replace('Z', '+00:00') if value.endswith('Z') else value)
+        except ValueError:
+            return value
+    return value
+
+
 def delivery_events(data):
     template = get_template('mobileApp/maintenance_notice_text.html')
     items = {str(item['pk']): item for item in data.get('items', [])}
+    reviews_by_pk = {
+        str(report.get('pk')): report
+        for report in data.get('reviews', [])
+        if isinstance(report, dict) and report.get('pk') is not None
+    }
     # The snapshot appends each review and its corresponding event in the same order.
     reviews = iter(data.get('reviews', []))
     for event in data.get('events', []):
         if event['kind'] == 'review':
-            report = next(reviews, None)
+            report = (
+                reviews_by_pk.get(str(event['report_pk']))
+                if event.get('report_pk') is not None else None
+            )
+            if report is None:
+                report = next(reviews, None)
             if report is None:
                 continue
-            if isinstance(report.get('created_at'), str) and report['created_at']:
-                report['created_at'] = datetime.fromisoformat(report['created_at'])
+            report['created_at'] = _parse_iso_datetime(report.get('created_at'))
             context = {'report': report}
         else:
             item = items.get(event['id'].split(':', 1)[0])
@@ -302,8 +320,7 @@ def _build_inbox_context(request, raw_data, *, page_number=None, review_page_num
             item['repair']['status'] = 'review'
             item['message'] = 'Arreglo guardado en este dispositivo. Se enviará cuando haya conexión.'
     for report in data.get('reviews', []):
-        if isinstance(report.get('created_at'), str) and report['created_at']:
-            report['created_at'] = datetime.fromisoformat(report['created_at'])
+        report['created_at'] = _parse_iso_datetime(report.get('created_at'))
         report.setdefault('active_parts', [])
     return {
         'page': Paginator(data.get('items', []), 25).get_page(page_number),

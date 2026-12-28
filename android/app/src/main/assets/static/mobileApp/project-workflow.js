@@ -157,6 +157,15 @@
         conflictRefreshBtn.textContent = 'Actualizando…';
         try {
             await request(target.discardUrl, { method: 'POST' });
+        } catch (err) {
+            if (err?.status !== 404) {
+                conflictTextEl.textContent = err?.message || 'No se pudo actualizar el plano desde la nube.';
+                conflictRefreshBtn.disabled = false;
+                conflictRefreshBtn.textContent = 'Actualizar desde la nube';
+                return;
+            }
+        }
+        try {
             const refreshUrl = target.refreshUrl || active?.plan?.refresh_url;
             if (refreshUrl) {
                 const data = await request(refreshUrl, { method: 'POST' });
@@ -507,7 +516,7 @@
         autoSaveHideTimer = setTimeout(() => { if (autoSaveJobId === jobId) hideAutoSaveBar(); }, hideAfterMs);
     }
     function isRetryableCloudError(message) {
-        return /sin conexión con la nube|no se pudo completar el envío|otra operación en curso|no se pudo conectar al servicio compartido|servidor temporalmente/i.test(String(message || ''));
+        return /sin conexión con la nube|no se pudo completar el envío|otra operación en curso|no se pudo conectar al servicio compartido|servidor temporalmente|reintentando subida|ya tiene otro contenido/i.test(String(message || ''));
     }
     async function awaitAutoSaveCloud(jobId, plan, targetRevision, startedAt, doneLabel) {
         const kind = plan.kind;
@@ -824,7 +833,10 @@
     let liveIdleCount = 0;
     function scheduleReceiveChanges(delayMs) {
         clearTimeout(livePollTimer);
-        const wait = delayMs ?? (liveIdleCount >= 6 ? 4000 : liveIdleCount >= 3 ? 2500 : liveIdleCount >= 1 ? 1500 : 1200);
+        const defaultWait = window.planosNative
+            ? (liveIdleCount >= 5 ? 2500 : liveIdleCount >= 2 ? 1800 : 1200)
+            : (liveIdleCount >= 6 ? 4000 : liveIdleCount >= 3 ? 2500 : liveIdleCount >= 1 ? 1500 : 1200);
+        const wait = delayMs ?? defaultWait;
         livePollTimer = setTimeout(() => {
             livePollTimer = null;
             receiveChanges();

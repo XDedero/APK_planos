@@ -1,5 +1,6 @@
 import json, logging, re, threading
 from time import monotonic
+from uuid import uuid4
 from django.db import connections, transaction
 from django.db.models.signals import post_save
 
@@ -300,6 +301,7 @@ def saved_project(sender, instance, **kwargs):
         **({'edit_sector_id': sector_id} if sector_id else {}),
         'base_revision': reference.revision if reference else '',
         'base_metadata_revision': str((reference.metadata or {}).get('metadata_revision') or '') if reference else '',
+        'cloud_operation_id': str(uuid4()),
         'company_id': principal['user']['company_id'], 'principal_id': principal['user']['principal_id'],
     }
     snap = getattr(instance, '_live_snapshot', None)

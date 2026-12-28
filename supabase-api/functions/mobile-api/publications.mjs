@@ -1,7 +1,7 @@
 /* Canonical PDF/XLSX publication. OAuth credentials and upload URLs stay here. */
 import {purgeTenantPlan} from './tenant_cleanup.mjs';
 export function createPublications(d) {
-  const {q,db,table,mirror,tenant,project,projects,findProject,canEdit,drive,credentials,requireValue:check,PublicError,digest,repairs,computeMetadataRevision,spareParts=null}=d;
+  const {q,db,table,mirror,tenant,project,projects,findProject,canEdit,drive,credentials,requireValue:check,PublicError,digest,repairs,computeMetadataRevision,spareParts=null,liveState=null}=d;
   const fields='id,name,size,md5Checksum,sha256Checksum,parents,modifiedTime,version,trashed,appProperties';
   const MULTIPART_LIMIT=4*1024*1024;
   const uuid=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
@@ -17,7 +17,10 @@ export function createPublications(d) {
     check(rows[0].state!=='conflict','El proyecto cambió en la nube o la subida expiró. Tu copia local se conserva.',409);
     return rows[0];
   }
-  async function reserve(user,id,key,kind,base,payload) {
+  async function reserve(user,id,key,kind,base,payload,supersedesId=null) {
+    if(supersedesId&&uuid(supersedesId)&&supersedesId!==id) {
+      await q("UPDATE app_mobile.operations SET state='conflict' WHERE id=$1::uuid AND company_id=$2::uuid AND principal_id=$3 AND entity=$4 AND kind='project' AND state IN ('reserved','uploaded')",[supersedesId,user.company_id,user.principal_id,key]);
+    }
     await q("UPDATE app_mobile.operations SET state='conflict' WHERE company_id=$1::uuid AND entity=$2 AND expires_at<now() AND state IN ('reserved','uploaded')",[user.company_id,key]);
     try {
       await q('INSERT INTO app_mobile.operations(id,company_id,principal_id,entity,kind,base_revision,payload) VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,$7::jsonb)',[id,user.company_id,user.principal_id,key,kind,base,db.json(payload)]);
@@ -47,37 +50,39 @@ export function createPublications(d) {
   }
   async function begin(user,value) {
     check(['worker','administrator'].includes(user.role),'No tienes permiso para guardar planos.',403);
-    validate(value);
-    const fingerprint=await digest(JSON.stringify(value));
-    const prior=await q('SELECT * FROM app_mobile.operations WHERE id=$1::uuid',[value.operation_id]);
+    const {supersedes_operation_id:supersedesId,...canonicalValue}=value;
+    if(supersedesId!==undefined) check(uuid(supersedesId),'Identificación de operación previa no válida.');
+    validate(canonicalValue);
+    const fingerprint=await digest(JSON.stringify(canonicalValue));
+    const prior=await q('SELECT * FROM app_mobile.operations WHERE id=$1::uuid',[canonicalValue.operation_id]);
     if(prior.length) {
-      const op=await ownedOperation(user,value.operation_id);
+      const op=await ownedOperation(user,canonicalValue.operation_id);
       check(op.kind==='project'&&op.payload.request_hash===fingerprint,'La operación ya tiene otro contenido. Guarda nuevamente el plano.',409);
       return op.state==='committed'?{committed:true,receipt:op.receipt}:{operation_id:op.id,resumed:true};
     }
     let existing;
-    if(findProject) existing=await findProject(user,value.project_key);
+    if(findProject) existing=await findProject(user,canonicalValue.project_key);
     else {
-      const listed=(await projects(user)).find(p=>p.projectKey===value.project_key);
+      const listed=(await projects(user)).find(p=>p.projectKey===canonicalValue.project_key);
       existing=listed?await project(user,listed.id,{versionOnly:true}):null;
     }
     if(existing) {
       const allowed=existing.edit_level!==undefined
-        ?(existing.edit_level==='sector'?Boolean(existing.edit_sector_id)&&existing.edit_sector_id===value.edit_sector_id:existing.edit_level!==null)
-        :await canEdit(user,value.project_key,existing.owner_username,value.edit_sector_id);
+        ?(existing.edit_level==='sector'?Boolean(existing.edit_sector_id)&&existing.edit_sector_id===canonicalValue.edit_sector_id:existing.edit_level!==null)
+        :await canEdit(user,canonicalValue.project_key,existing.owner_username,canonicalValue.edit_sector_id);
       check(allowed,'El permiso de edición cambió. Se conserva tu copia local.',403);
-      check(value.base_revision===existing.revision||value.base_revision===existing.legacy_revision,'El proyecto cambió en la nube. Se conserva tu copia local para revisar los cambios.',409);
-      if(value.base_metadata_revision&&existing.metadata_revision&&value.base_metadata_revision!==existing.metadata_revision) {
+      check(canonicalValue.base_revision===existing.revision||canonicalValue.base_revision===existing.legacy_revision,'El proyecto cambió en la nube. Se conserva tu copia local para revisar los cambios.',409);
+      if(canonicalValue.base_metadata_revision&&existing.metadata_revision&&canonicalValue.base_metadata_revision!==existing.metadata_revision) {
         throw new PublicError('El proyecto cambió en la nube. Se conserva tu copia local para revisar los cambios.',409);
       }
-      check(existing.sourceMetadata.md5Checksum===value.files.source.md5&&Number(existing.sourceMetadata.size)===value.files.source.size,'El PDF original cambió. Importa el nuevo PDF como otro proyecto.',409);
-    } else check(!value.base_revision,'El proyecto fue eliminado de la nube. Tu copia local se conserva.',409);
+      check(existing.sourceMetadata.md5Checksum===canonicalValue.files.source.md5&&Number(existing.sourceMetadata.size)===canonicalValue.files.source.size,'El PDF original cambió. Importa el nuevo PDF como otro proyecto.',409);
+    } else check(!canonicalValue.base_revision,'El proyecto fue eliminado de la nube. Tu copia local se conserva.',409);
     const owner=existing?(existing.owner_username||'remote-owner-unknown'):user.username;
-    check(matchingOwner(value.manifest.owner_username,owner),'El propietario del plano no coincide con su registro.',403);
-    const payload={...value,request_hash:fingerprint,owner_username:owner,existing};
-    if(value.metadata_only===true) {
+    check(matchingOwner(canonicalValue.manifest.owner_username,owner),'El propietario del plano no coincide con su registro.',403);
+    const payload={...canonicalValue,request_hash:fingerprint,owner_username:owner,existing};
+    if(canonicalValue.metadata_only===true) {
       check(existing,'El proyecto fue eliminado de la nube. Tu copia local se conserva.',409);
-      check(existing.workbookMetadata&&existing.workbookMetadata.md5Checksum===value.files.workbook.md5&&Number(existing.workbookMetadata.size)===value.files.workbook.size,
+      check(existing.workbookMetadata&&existing.workbookMetadata.md5Checksum===canonicalValue.files.workbook.md5&&Number(existing.workbookMetadata.size)===canonicalValue.files.workbook.size,
         'El proyecto cambió en la nube. Se conserva tu copia local para revisar los cambios.',409);
       const schema=tenant?tenant(user):mirror(user);
       const [hasPdfTbl]=await q("SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_pdfplan'",[schema]);
@@ -85,19 +90,19 @@ export function createPublications(d) {
         const [hasSavedTbl]=await q("SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_savedproject'",[schema]);
         const [tenantRow]=await q(`SELECT COALESCE(source,'') AS source${hasSavedTbl?`, EXISTS(SELECT 1 FROM ${table(schema,'mobileApp_savedproject')} sp WHERE sp.pdf_plan_id=p.id) AS has_saved`:', false AS has_saved'}
           FROM ${table(schema,'mobileApp_pdfplan')} p WHERE cloud_key=$1 OR (cloud_origin=$2 AND draft_of_id IS NULL)
-          ORDER BY (cloud_key=$1) DESC, id DESC LIMIT 1`,[value.project_key,existing.sourceMetadata.id]);
+          ORDER BY (cloud_key=$1) DESC, id DESC LIMIT 1`,[canonicalValue.project_key,existing.sourceMetadata.id]);
         if(!tenantRow||(!tenantRow.source&&!tenantRow.has_saved)) {
           return {require_workbook:true};
         }
       }
       const files={source:existing.sourceMetadata,workbook:existing.workbookMetadata};
-      const revision=await pairRevision(value.project_key,files.source,files.workbook);
-      const op={id:value.operation_id,entity:value.project_key,payload};
-      const receipt=await commitTransaction(user,op,files,revision,{insertCommittedOp:true});
+      const revision=await pairRevision(canonicalValue.project_key,files.source,files.workbook);
+      const op={id:canonicalValue.operation_id,entity:canonicalValue.project_key,payload};
+      const receipt=await commitTransaction(user,op,files,revision,{insertCommittedOp:true,supersedesId});
       return {committed:true,receipt};
     }
-    await reserve(user,value.operation_id,value.project_key,'project',value.base_revision||'',payload);
-    return {operation_id:value.operation_id};
+    await reserve(user,canonicalValue.operation_id,canonicalValue.project_key,'project',canonicalValue.base_revision||'',payload,supersedesId);
+    return {operation_id:canonicalValue.operation_id};
   }
   function matchingOwner(actual,expected){return actual===expected;}
   function existingSource(op,role) {
@@ -223,7 +228,7 @@ export function createPublications(d) {
     check(total===length,'El bloque se recibió incompleto.');
     const bytes=new Uint8Array(total);let at=0;for(const value of parts){bytes.set(value,at);at+=value.length;}return bytes;
   }
-  async function commitTransaction(user,op,files,revision,{insertCommittedOp=false}={}) {
+  async function commitTransaction(user,op,files,revision,{insertCommittedOp=false,supersedesId=null}={}) {
     const m=op.payload.manifest,schema=mirror(user),{folders}=await credentials(user);
     const receipt={id:files.source.id,projectKey:op.entity,revision,name:op.payload.name,kind:'pdf',files,source:files.source.id,workbook:files.workbook.id,owner_username:op.payload.owner_username};
     try {
@@ -309,6 +314,9 @@ export function createPublications(d) {
         await tx.unsafe(`INSERT INTO app_mobile.projects(company_id,project_key,revision,name,kind,owner_username,manifest,files) VALUES($1::uuid,$2,$3::uuid,$4,'pdf',$5,$6::jsonb,$7::jsonb)
           ON CONFLICT(company_id,project_key) DO UPDATE SET revision=EXCLUDED.revision,name=EXCLUDED.name,manifest=EXCLUDED.manifest,files=EXCLUDED.files,updated_at=now(),deleted_at=NULL`,[user.company_id,op.entity,crypto.randomUUID(),op.payload.name,op.payload.owner_username,db.json(m),db.json(files)]);
         if(insertCommittedOp) {
+          if(supersedesId&&uuid(supersedesId)&&supersedesId!==op.id) {
+            await tx.unsafe("UPDATE app_mobile.operations SET state='conflict' WHERE id=$1::uuid AND company_id=$2::uuid AND principal_id=$3 AND entity=$4 AND kind='project' AND state IN ('reserved','uploaded')",[supersedesId,user.company_id,user.principal_id,op.entity]);
+          }
           await tx.unsafe("UPDATE app_mobile.operations SET state='conflict' WHERE company_id=$1::uuid AND entity=$2 AND expires_at<now() AND state IN ('reserved','uploaded')",[user.company_id,op.entity]);
           await tx.unsafe("INSERT INTO app_mobile.operations(id,company_id,principal_id,entity,kind,base_revision,payload,state,receipt) VALUES($1::uuid,$2::uuid,$3,$4,'project',$5,$6::jsonb,'committed',$7::jsonb)",
             [op.id,user.company_id,user.principal_id,op.entity,op.payload.base_revision||'',db.json(op.payload),db.json(receipt)]);
@@ -319,6 +327,15 @@ export function createPublications(d) {
     } catch(error) {
       if(insertCommittedOp&&error.code==='23505')throw new PublicError('Este proyecto tiene otra operación en curso. Se reintentará automáticamente.',423);
       throw error;
+    }
+    if(typeof liveState==='function') {
+      try {
+        const ls=await liveState(user,op.entity);
+        if(ls?.revision) {
+          receipt.live_revision=ls.revision;
+          receipt.content_revision=ls.content_revision||'';
+        }
+      } catch(_) {}
     }
     return receipt;
   }

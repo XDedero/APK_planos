@@ -80,6 +80,24 @@ def _synchronize(work,only_ids):
     pending=PendingOperation.objects.using(alias).publishable()
     # Recover the one deliberately disabled rollout state from the old prototype.
     pending.filter(state='conflict',error__contains='publicación se habilitará').update(state='pending',error='')
+    heal_qs=pending.filter(kind='project',state='conflict',error__icontains='ya tiene otro contenido')
+    if only_ids is not None:heal_qs=heal_qs.filter(pk__in=only_ids)
+    for stuck in list(heal_qs):
+        retry_op_attempts=int((stuck.payload or {}).get('retry_op_attempts') or 0)
+        if retry_op_attempts>=3:continue
+        prev_op_id=str((stuck.payload or {}).get('cloud_operation_id') or stuck.pk)
+        stuck.payload={
+            **(stuck.payload or {}),
+            'cloud_operation_id':str(uuid4()),
+            'supersedes_operation_id':prev_op_id,
+            'retry_op_attempts':retry_op_attempts+1,
+        }
+        stuck.state='pending'
+        stuck.error=''
+        stuck.save(using=alias,update_fields=['payload','state','error'])
+        SavedProject.objects.using(alias).filter(
+            pk=stuck.payload.get('saved_id'),saved_at=stuck.payload.get('saved_at')
+        ).update(cloud_status='pending',cloud_stage='preparing',cloud_progress=10,cloud_error='')
     queue=pending.exclude(state__in=['done','conflict'])
     if only_ids is not None:queue=queue.filter(pk__in=only_ids)
     blocked=set()
@@ -148,22 +166,49 @@ def _synchronize(work,only_ids):
                 operation.save(using=alias, update_fields=['state', 'error'])
                 continue
             if operation.kind!='project':raise CloudError('Esta sincronización no es un guardado de plano. Se conserva pendiente para revisar su adaptación.',409)
-            pub_meta={}
-            try:
-                receipt=publish_project(operation,work,client,progress,first_attempt=(operation.attempts<=1),out_meta=pub_meta)
-            except CloudError as first_exc:
-                err_lower=str(first_exc).lower()
-                is_cloud_drift=(first_exc.status==409 and ('cambió en la nube' in err_lower or 'cambió antes de iniciar la subida' in err_lower))
-                if not is_cloud_drift or int(operation.payload.get('rebase_attempts') or 0)>=2:
-                    raise
-                rebased=_try_rebase_project_operation(operation,work,client,alias,progress)
-                if not rebased:
-                    raise
-                operation.refresh_from_db(using=alias)
-                target=(SavedProject.objects.using(alias).filter(pk=operation.payload.get('saved_id'),saved_at=operation.payload.get('saved_at'))
-                        if operation.kind=='project' else SavedProject.objects.using(alias).none())
+            loop_idx=0
+            while True:
                 pub_meta={}
-                receipt=publish_project(operation,work,client,progress,first_attempt=True,out_meta=pub_meta)
+                attempt_first=(operation.attempts<=1) if loop_idx==0 else True
+                try:
+                    receipt=publish_project(operation,work,client,progress,first_attempt=attempt_first,out_meta=pub_meta)
+                    break
+                except CloudError as first_exc:
+                    err_lower=str(first_exc).lower()
+                    retry_op_attempts=int(operation.payload.get('retry_op_attempts') or 0)
+                    is_content_mismatch=(
+                        first_exc.status==409
+                        and ('ya tiene otro contenido' in err_lower
+                             or ('expir' in err_lower and not operation.payload.get('base_revision')))
+                    )
+                    if is_content_mismatch and retry_op_attempts<3:
+                        prev_op_id=str(operation.payload.get('cloud_operation_id') or operation.pk)
+                        operation.payload={
+                            **operation.payload,
+                            'cloud_operation_id':str(uuid4()),
+                            'supersedes_operation_id':prev_op_id,
+                            'retry_op_attempts':retry_op_attempts+1,
+                        }
+                        operation.error=''
+                        operation.save(using=alias,update_fields=['payload','error'])
+                        loop_idx+=1
+                        continue
+                    is_cloud_drift=(
+                        first_exc.status==409
+                        and ('cambió en la nube' in err_lower
+                             or 'cambió antes de iniciar la subida' in err_lower
+                             or 'el registro del proyecto cambió' in err_lower)
+                    )
+                    if not is_cloud_drift or int(operation.payload.get('rebase_attempts') or 0)>=4:
+                        raise
+                    rebased=_try_rebase_project_operation(operation,work,client,alias,progress)
+                    if not rebased:
+                        raise
+                    operation.refresh_from_db(using=alias)
+                    target=(SavedProject.objects.using(alias).filter(pk=operation.payload.get('saved_id'),saved_at=operation.payload.get('saved_at'))
+                            if operation.kind=='project' else SavedProject.objects.using(alias).none())
+                    loop_idx+=1
+                    continue
             prior_ref=RemoteReference.objects.using(alias).filter(pk=operation.entity).first()
             merged_meta=dict(prior_ref.metadata or {}) if prior_ref and isinstance(prior_ref.metadata,dict) else {}
             merged_meta.update(receipt)
@@ -189,6 +234,10 @@ def _synchronize(work,only_ids):
                 merged_meta['source_name']=pub_meta['source_name']
             if receipt.get('metadata_revision'):
                 merged_meta['metadata_revision']=receipt['metadata_revision']
+            if receipt.get('live_revision'):
+                merged_meta['live_revision']=receipt['live_revision']
+            if receipt.get('content_revision'):
+                merged_meta['content_revision']=receipt['content_revision']
             if pub_meta.get('sync_base'):merged_meta['sync_base']=pub_meta['sync_base']
             RemoteReference.objects.using(alias).update_or_create(pk=operation.entity,defaults={'revision':receipt['revision'],'metadata':merged_meta})
             target.update(cloud_status='synced',cloud_stage='done',cloud_progress=100,cloud_error='',cloud_receipt=receipt)
@@ -198,7 +247,13 @@ def _synchronize(work,only_ids):
             # Saves made while this immutable snapshot was uploading form a chain.
             for later in pending.filter(entity=operation.entity,state='pending',created_at__gt=operation.created_at):
                 if later.payload.get('base_revision')==operation.payload.get('base_revision'):
-                    updated_payload={**later.payload,'base_revision':receipt['revision']}
+                    prev_later_op_id=str(later.payload.get('cloud_operation_id') or later.pk)
+                    updated_payload={
+                        **later.payload,
+                        'base_revision':receipt['revision'],
+                        'cloud_operation_id':str(uuid4()),
+                        'supersedes_operation_id':prev_later_op_id,
+                    }
                     if receipt.get('metadata_revision'):
                         updated_payload['base_metadata_revision']=receipt['metadata_revision']
                     later.payload=updated_payload
@@ -347,7 +402,10 @@ def _try_rebase_project_operation(operation, work, client, alias, progress):
     if not remote_item or not remote_item.get('can_edit'):
         return False
     remote_rev = remote_item.get('revision') or ''
-    if not remote_rev or remote_rev == payload.get('base_revision'):
+    remote_meta_rev = str(remote_item.get('metadata_revision') or '')
+    same_rev = bool(remote_rev and remote_rev == payload.get('base_revision'))
+    same_meta = (not remote_meta_rev) or (remote_meta_rev == str(payload.get('base_metadata_revision') or ''))
+    if not remote_rev or (same_rev and same_meta):
         return False
     remote_src_meta = remote_item.get('sourceMetadata') or {}
     remote_src_md5 = str(remote_item.get('source_md5') or remote_src_meta.get('md5Checksum') or '').lower()
@@ -444,6 +502,7 @@ def _try_rebase_project_operation(operation, work, client, alias, progress):
                         'saved_at': new_saved_at,
                         'base_revision': remote_rev,
                         'base_metadata_revision': str(remote_item.get('metadata_revision') or ''),
+                        'supersedes_operation_id': str(payload.get('cloud_operation_id') or operation.pk),
                         'cloud_operation_id': str(uuid4()),
                         'rebase_attempts': int(payload.get('rebase_attempts') or 0) + 1,
                     }
@@ -488,6 +547,9 @@ def publish_project(operation,work=None,client=None,progress=lambda *_:None,firs
     skip_source=bool(payload.get('base_revision'))
     base_meta_rev=str(payload.get('base_metadata_revision') or '')
     cloud_op_id=str(payload.get('cloud_operation_id') or operation.pk)
+    supersedes_op_id=str(payload.get('supersedes_operation_id') or '')
+    def _supersedes_field():
+        return {'supersedes_operation_id':supersedes_op_id} if supersedes_op_id and supersedes_op_id!=cloud_op_id else {}
     is_manifest_v1=payload.get('snapshot_format')=='manifest_v1' and bool(payload.get('manifest_ref'))
     fast_chunk_size=4*1024*1024
     with tempfile.TemporaryDirectory(prefix='planos-transfer-') as temporary:
@@ -567,6 +629,7 @@ def publish_project(operation,work=None,client=None,progress=lambda *_:None,firs
                 meta_begin=client.request('/publications/begin',{'protocol':2,'operation_id':cloud_op_id,'project_key':operation.entity,
                     'base_revision':payload.get('base_revision',''),
                     **({'base_metadata_revision':base_meta_rev} if base_meta_rev else {}),
+                    **_supersedes_field(),
                     'metadata_only':True,
                     'name':payload['name'],'kind':payload['kind'],
                     **({'edit_sector_id': payload['edit_sector_id']} if payload.get('edit_sector_id') else {}),
@@ -574,6 +637,14 @@ def publish_project(operation,work=None,client=None,progress=lambda *_:None,firs
                 if meta_begin.get('committed'):return meta_begin['receipt']
                 if not meta_begin.get('require_workbook'):
                     raise CloudError('La nube no confirmó el guardado rápido de metadatos. Se reintentará.',503)
+                prev_op_id=cloud_op_id
+                cloud_op_id=str(uuid4())
+                supersedes_op_id=prev_op_id
+                operation.payload={**operation.payload,'cloud_operation_id':cloud_op_id,'supersedes_operation_id':supersedes_op_id}
+                if alias:
+                    operation.save(using=alias,update_fields=['payload'])
+                else:
+                    operation.save(update_fields=['payload'])
             shutil.copyfile(wb_source_path,book_path)
             if not skip_source and not source_path.exists():
                 local_pdf=(media/source_name).resolve() if source_name else None
@@ -618,6 +689,7 @@ def publish_project(operation,work=None,client=None,progress=lambda *_:None,firs
         begin=client.request('/publications/begin',{'protocol':2,'operation_id':cloud_op_id,'project_key':operation.entity,
             'base_revision':payload.get('base_revision',''),
             **({'base_metadata_revision':base_meta_rev} if base_meta_rev else {}),
+            **_supersedes_field(),
             'name':payload['name'],'kind':payload['kind'],
             **({'edit_sector_id': payload['edit_sector_id']} if payload.get('edit_sector_id') else {}),
             'manifest':manifest,'pages':pages,'files':{'source':source_info,'workbook':book_info}})

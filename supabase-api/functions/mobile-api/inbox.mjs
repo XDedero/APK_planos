@@ -8,7 +8,7 @@ const photoLimit = 5 * 1024 * 1024;
 
 const repairSchemaCache = new Set();
 
-export function createInbox({db, q, table, tenant, userId, drive, credentials, requireValue: check, spareParts = null}) {
+export function createInbox({db, q, table, tenant, userId, drive, credentials, requireValue: check, spareParts = null, ensureCompanyOwner = null}) {
   const model = (user, name) => table(tenant(user), 'mobileApp_' + name);
   const query = (tx, text, args = []) => tx ? tx.unsafe(text, args) : q(text, args);
   const displayName = user => [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username;
@@ -51,17 +51,20 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     return null;
   }
 
+  const isPrimaryMember = member => Boolean(member && (member.primary || member.primary_administrator || member.username === 'company_owner'));
+
   async function activeMembers(user, tx) {
+    if (ensureCompanyOwner) await ensureCompanyOwner(user, tx);
     return query(tx, `SELECT u.id,u.username,u.first_name,u.last_name,
         coalesce(p.role,CASE WHEN u.is_superuser OR u.is_staff THEN 'administrator' ELSE 'viewer' END) role,
-        coalesce(p.is_primary_administrator,false) primary
+        (coalesce(p.is_primary_administrator,false) OR u.username='company_owner') primary
         FROM ${table(tenant(user), 'auth_user')} u LEFT JOIN ${model(user, 'userprofile')} p ON p.user_id=u.id
-        WHERE u.is_active ORDER BY coalesce(p.is_primary_administrator,false) DESC,u.id`);
+        WHERE u.is_active ORDER BY (coalesce(p.is_primary_administrator,false) OR u.username='company_owner') DESC,u.id`);
   }
 
   function resolveSupervisorsList(requested, admins) {
     const byName = new Map(admins.map(member => [member.username, member]));
-    const primary = admins.find(member => member.primary || member.primary_administrator) || null;
+    const primary = admins.find(member => isPrimaryMember(member)) || null;
     const collect = names => {
       const chosen = [], seen = new Set();
       for (const username of names) {
@@ -92,7 +95,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     const allowed = current.maintenance_responsibles ?? [current.button_creator];
     const responsible = [];
     for (const member of members) {
-      if (!allowed.includes(member.username) || member.primary || member.primary_administrator || !['worker','administrator'].includes(member.role)) continue;
+      if (!allowed.includes(member.username) || isPrimaryMember(member) || !['worker','administrator'].includes(member.role)) continue;
       if (member.role === 'worker' && !(await mayView(user, member.id, current, tx))) continue;
       responsible.push(member);
     }
@@ -105,7 +108,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     const members = cachedMembers || await activeMembers(user, tx);
     const admins = members.filter(member => member.role === 'administrator');
     const byId = new Map(admins.map(member => [String(member.id), member]));
-    const primary = admins.find(member => member.primary || member.primary_administrator) || null;
+    const primary = admins.find(member => isPrimaryMember(member)) || null;
     const assigner = task.assigned_by_id ? (byId.get(String(task.assigned_by_id)) || null) : null;
     const buttonSupervisors = current ? resolveSupervisorsList(current.maintenance_supervisors, admins) : [];
     if (primary) {
@@ -223,7 +226,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     }
     const withCreatedAt = await hasCreatedAtColumn(user);
     const pendingSql = user.role === 'administrator'
-      ? `coalesce((SELECT string_agg(sub.id::text, ',') FROM (SELECT id FROM ${model(user,'maintenancesubmission')} WHERE status='pending' ORDER BY id LIMIT 50) sub), '')`
+      ? `coalesce((SELECT string_agg(sub.id::text, ',') FROM (SELECT id FROM ${model(user,'maintenancesubmission')} WHERE status='pending' ORDER BY id LIMIT 100) sub), '')`
       : "''";
     const [row] = await q(`SELECT ${dates} AS day,
        coalesce((SELECT revision::text FROM ${model(user,'maintenanceinboxstate')} WHERE user_id=$1),'') AS revision,
@@ -246,9 +249,11 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
 
   async function snapshot(user, uid) {
     const initial = await revision(user, uid, {forceCheck: true});
+    const withCreatedAt = await hasCreatedAtColumn(user);
     const rows = await q(`SELECT n.*, n.id AS pk, n.day::text AS day, n.due_date::text AS due_date,
       n.last_maintenance::text AS last_maintenance, l.title AS latest_title, l.description AS latest_description,
-      l.performed_on::text AS latest_date, coalesce(to_jsonb(l)->'used_parts', '[]'::jsonb) AS latest_used_parts
+      l.performed_on::text AS latest_date, coalesce(to_jsonb(l)->'used_parts', '[]'::jsonb) AS latest_used_parts,
+      ${withCreatedAt ? "coalesce(to_char(n.created_at, 'YYYYMMDDHH24MISSUS'), '')" : "''"} AS created_at_key
       FROM ${model(user,'maintenancenotification')} n
       LEFT JOIN ${model(user,'latestmaintenance')} l ON l.maintenance_key=n.maintenance_key
       WHERE n.recipient_id=$1 AND n.kind <> 'update' AND (n.button_deleted OR n.kind NOT IN ('alert','reminder','retry') OR n.responsible_id=$1)
@@ -341,16 +346,21 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
       return awaitingCache.get(cacheKey);
     };
     const items = [], reviews = [], events = [];
+    const seenReviewIds = new Set();
     for (const row of rows) {
-      const {latest_date, latest_title, latest_description, latest_used_parts, push_state: _push, ...item} = row;
+      const {latest_date, latest_title, latest_description, latest_used_parts, created_at_key, push_state: _push, ...item} = row;
       let repairTask = null;
+      let reviewReportPk = null;
       if (row.kind === 'review') {
         if (user.role !== 'administrator') continue;
+        if (seenReviewIds.has(String(row.review_report_id))) continue;
         const [report] = await q(`SELECT id AS pk, maintenance_key, title,description,plan_name,button_name,responsible_name,
           created_at, jsonb_array_length(drive_images) AS photos FROM ${model(user,'maintenancesubmission')}
           WHERE id=$1 AND status='pending'`, [row.review_report_id]);
         const currentBtn = report ? await getButton(report.maintenance_key) : null;
         if (!report || !(await accessToReview(user, uid, report, null, currentBtn, await getMembers(), getRoles))) continue;
+        seenReviewIds.add(String(report.pk));
+        reviewReportPk = report.pk;
         reviews.push({
           ...report,
           drive_images: Array.from({length: report.photos}, () => true),
@@ -410,8 +420,50 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
         items.push(item);
       }
       const eventParts = [row.id, row.kind, row.day, row.last_maintenance, row.due_date];
+      if (row.kind === 'confirmed' && created_at_key) eventParts.push(created_at_key);
       if (repairTask) eventParts.push(repairTask.status, repairTask.attempt);
-      events.push({id: eventParts.join(':'), kind: row.kind});
+      if (row.kind === 'review' && reviewReportPk != null) {
+        events.push({id: eventParts.join(':'), kind: row.kind, report_pk: reviewReportPk});
+      } else {
+        events.push({id: eventParts.join(':'), kind: row.kind});
+      }
+    }
+    if (user.role === 'administrator') {
+      const directPending = await q(`SELECT id AS pk, maintenance_key, title, description, plan_name, button_name, responsible_name,
+          created_at, last_maintenance::text AS last_day, due_date::text AS due_day,
+          jsonb_array_length(drive_images) AS photos
+        FROM ${model(user,'maintenancesubmission')}
+        WHERE status='pending'
+        ORDER BY created_at ASC, id ASC LIMIT 100`);
+      const missing = (directPending || []).filter(report => report && report.pk != null && !seenReviewIds.has(String(report.pk)));
+      if (missing.length) {
+        const missingPartsMap = spareParts
+          ? await spareParts.reservedUsageForSubmissions(user, missing.map(report => report.pk))
+          : new Map();
+        for (const report of missing) {
+          const currentBtn = await getButton(report.maintenance_key);
+          if (!(await accessToReview(user, uid, report, null, currentBtn, await getMembers(), getRoles))) continue;
+          seenReviewIds.add(String(report.pk));
+          reviews.push({
+            pk: report.pk,
+            maintenance_key: report.maintenance_key,
+            title: report.title,
+            description: report.description,
+            plan_name: report.plan_name,
+            button_name: report.button_name,
+            responsible_name: report.responsible_name,
+            created_at: report.created_at,
+            photos: report.photos,
+            drive_images: Array.from({length: report.photos || 0}, () => true),
+            active_parts: missingPartsMap.get(String(report.pk)) || [],
+          });
+          events.push({
+            id: ['review-sub', report.pk, report.last_day || '', report.due_day || ''].join(':'),
+            kind: 'review',
+            report_pk: report.pk,
+          });
+        }
+      }
     }
     return {revision: initial, items, reviews, events};
   }
@@ -500,6 +552,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     if (user.role !== 'administrator' || !report) return false;
     current ??= await button(user, report.maintenance_key, tx);
     if (!current) return false;
+    if (user.primary_administrator) return true;
     const assigned = resolveRoles ? await resolveRoles(current) : await roles(user, current, tx, cachedMembers);
     return assigned.supervisors.some(member => String(member.id) === String(uid));
   }
@@ -598,7 +651,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
        plan_name,button_name,category_name,sender_name,message,title,description,button_deleted,push_state,review_report_id${withCreatedAt ? ',created_at' : ''})
       VALUES ($1,$2,$3,$4,$5,$6,$7,(${dates})::date,$8,$9,'','',$10,$11,$12,false,'pending',$13${withCreatedAt ? ',now()' : ''})
       ON CONFLICT DO NOTHING`, [kind, recipient, value.submitted_by_id, value.responsible_name, value.maintenance_key,
-      value.last_maintenance, value.due_date, value.plan_name, value.button_name, message,
+      value.last_day ?? value.last_maintenance, value.due_day ?? value.due_date, value.plan_name, value.button_name, message,
       kind === 'confirmed' ? value.title : '', kind === 'confirmed' ? value.description : '', reportId]);
   }
 
@@ -670,8 +723,9 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
       check(report,'Esta mantención ya fue revisada.',409);
       check(current && await accessToReview(user,uid,report,tx,current),'Solo un supervisor asignado puede revisar este informe.',403);
       const assigned=await roles(user,current,tx);
-      const affected=[...assigned.supervisors,...assigned.responsible].map(member=>member.id).concat(report.submitted_by_id);
       const notices=model(user,'maintenancenotification');
+      const previousReviewers=await tx.unsafe(`SELECT recipient_id FROM ${notices} WHERE review_report_id=$1`,[id]);
+      const affected=[...assigned.supervisors.map(member=>member.id),...assigned.responsible.map(member=>member.id),...(previousReviewers||[]).map(row=>row.recipient_id),uid,report.submitted_by_id].filter(Boolean);
       if(decision==='accept') {
         check(matches(current,report),'Cambió la programación. Rechaza el informe para cerrar la revisión.',409);
         const confirmedParts = spareParts ? await spareParts.confirmUsage(user, {submissionId: report.id}, tx) : [];
@@ -700,9 +754,9 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
           const message=String(report.submitted_by_id)===recipient?'Tu mantención fue aceptada con éxito.':'';
           const createdAtSql = await hasCreatedAtColumn(user, tx) ? ', created_at=now()' : '';
           const updated=await tx.unsafe(`UPDATE ${notices} SET responsible_id=$3,responsible_name=$4,last_maintenance=$5,
-            due_date=$6,day=(${dates})::date, plan_name=$7,button_name=$8,button_deleted=false,message=$9,push_state='pending'${createdAtSql}
+            due_date=$6,day=(${dates})::date, plan_name=$7,button_name=$8,button_deleted=false,message=$9,title=$10,description=$11,push_state='pending'${createdAtSql}
             WHERE kind='confirmed' AND maintenance_key=$1 AND recipient_id=$2 RETURNING id`,
-            [report.maintenance_key,recipient,report.submitted_by_id,report.responsible_name,report.performed,next.due,current.plan_name,report.button_name,message]);
+            [report.maintenance_key,recipient,report.submitted_by_id,report.responsible_name,report.performed,next.due,current.plan_name,report.button_name,message,report.title||'',report.description||'']);
           if(!updated.length) await insertNotice(user,tx,'confirmed',recipient,
             {...report,last_maintenance:report.performed,due_date:next.due,plan_name:current.plan_name},message);
         }

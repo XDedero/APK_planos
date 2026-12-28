@@ -135,8 +135,9 @@ def public_cloud_error(message):
     return message.replace('Google Drive', 'la nube').replace('Drive', 'la nube').replace('Supabase', 'la base de datos')
 
 
-def local_copy_data(kind, plan, user):
-    marker_count = getattr(plan, 'marker_count', None)
+def local_copy_data(kind, plan, user, marker_count=None):
+    if marker_count is None:
+        marker_count = getattr(plan, 'marker_count', None)
     if marker_count is None and kind == 'pdf' and hasattr(plan, 'markers'):
         try:
             marker_count = plan.markers.count()
@@ -153,12 +154,13 @@ def local_copy_data(kind, plan, user):
     }
 
 
-def saved_data(saved, user, live_states=None):
+def saved_data(saved, user, live_states=None, marker_counts=None):
     kind = 'pdf' if saved.pdf_plan_id else 'dxf'
     plan = saved.pdf_plan if saved.pdf_plan_id else saved.cad_plan
     live_rev, live_arch = (live_states or {}).get((kind, plan.pk), (0, 0))
+    marker_count = (marker_counts.get(plan.pk, 0) if (marker_counts is not None and kind == 'pdf') else None)
     return {
-        **local_copy_data(kind, plan, user), 'id': saved.pk,
+        **local_copy_data(kind, plan, user, marker_count=marker_count), 'id': saved.pk,
         'date': saved.saved_at.isoformat(),
         'cloud_status': saved.cloud_status, 'cloud_error': public_cloud_error(saved.cloud_error),
         'cloud_stage': saved.cloud_stage, 'cloud_progress': saved.cloud_progress,
@@ -209,11 +211,12 @@ def saved_projects(request):
             selected |= Q(**{'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': state['id']})
         projects = projects.filter(selected)
     from .live_plans import resume_backups
-    resume_backups()
+    resume_backups([availability['pdf']['id']] if (status_only and 'pdf' in availability and 'dxf' not in availability) else None)
     retry_cloud_registrations(projects.values('pk') if status_only else None)
     from .authorization import prefetch_plan_edit_keys
-    prefetch_plan_edit_keys(request.user)
     project_list = list(projects)
+    if not status_only or project_list:
+        prefetch_plan_edit_keys(request.user)
     pdf_ids = [item.pdf_plan_id for item in project_list if item.pdf_plan_id]
     cad_ids = [item.cad_plan_id for item in project_list if item.cad_plan_id]
     if status_only:
@@ -222,9 +225,10 @@ def saved_projects(request):
         if 'dxf' in availability and availability['dxf']['id'] not in cad_ids:
             cad_ids.append(availability['dxf']['id'])
     live_states = {}
+    marker_counts = {}
     if pdf_ids or cad_ids:
-        from django.db.models import Q
-        from .models import LivePlanState
+        from django.db.models import Count, Q
+        from .models import LivePlanState, PdfMarker
         for st in LivePlanState.objects.filter(
             Q(pdf_plan_id__in=pdf_ids) | Q(cad_plan_id__in=cad_ids)
         ).values('pdf_plan_id', 'cad_plan_id', 'revision', 'archived_revision'):
@@ -232,6 +236,9 @@ def saved_projects(request):
                 live_states[('pdf', st['pdf_plan_id'])] = (st['revision'], st['archived_revision'])
             if st['cad_plan_id']:
                 live_states[('dxf', st['cad_plan_id'])] = (st['revision'], st['archived_revision'])
+        if not status_only and pdf_ids:
+            for row in PdfMarker.objects.filter(plan_id__in=pdf_ids).values('plan_id').annotate(c=Count('id')):
+                marker_counts[row['plan_id']] = row['c']
     if status_only:
         for kind, state in availability.items():
             rev, arch = live_states.get((kind, state['id']), (0, 0))
@@ -240,11 +247,11 @@ def saved_projects(request):
     from django.conf import settings
     # Check working plans as well as saved copies: a newly imported plan is
     # intentionally absent from the library until the user saves it.
-    return JsonResponse({'plans': [saved_data(saved, request.user, live_states) for saved in project_list
+    return JsonResponse({'plans': [saved_data(saved, request.user, live_states, marker_counts) for saved in project_list
                                   if can_access_plan(request.user, saved.pdf_plan if saved.pdf_plan_id else saved.cad_plan)],
                          'cached': [] if mine or status_only else cached_projects(request.user), 'availability': availability,
                          'cloud_mode': bool(settings.PLANOS_CLOUD_MODE or getattr(settings, 'PLANOS_ANDROID', False)),
-                         'can_delete_plans': user_can_delete_plans(request.user)})
+                         'can_delete_plans': None if status_only else user_can_delete_plans(request.user)})
 
 
 def cached_projects(user):

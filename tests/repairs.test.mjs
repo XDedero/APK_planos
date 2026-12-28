@@ -115,15 +115,36 @@ function createHarness() {
       state.pdfmarkers = state.pdfmarkers.filter(m => m.plan_id !== args[0]);
       return [];
     }
+    if (s.includes('mobileApp_buttoncategory"')) {
+      state.categories = state.categories || new Map();
+      if (s.startsWith('INSERT INTO')) {
+        for (let i = 0; i < args.length; i += 2) {
+          const cid = args[i], cname = args[i + 1];
+          if (!state.categories.has(cid)) state.categories.set(cid, {id: cid, name: cname});
+        }
+        return [];
+      }
+      if (s.startsWith('SELECT id::text AS id')) {
+        const ids = new Set((args[0] || []).map(x => String(x).toLowerCase()));
+        const names = new Set((args[1] || []).map(x => String(x).toLowerCase()));
+        return [...state.categories.values()]
+          .filter(c => ids.has(String(c.id).toLowerCase()) || names.has(c.name.toLowerCase()))
+          .map(c => ({id: c.id, lname: c.name.toLowerCase()}));
+      }
+    }
     if (s.startsWith('INSERT INTO') && s.includes('mobileApp_pdfmarker"')) {
-      const m = {
-        id: ++state.nextId, plan_id: args[0], page: args[1], x: args[2], y: args[3], label: args[4],
-        sheet_name: args[5], button_creator: args[22], last_maintenance: args[23], maintenance_interval: args[24],
-        maintenance_key: args[25], maintenance_unit: args[26], next_maintenance: args[27],
-        maintenance_responsibles: args[28], maintenance_supervisors: args[29],
-        sector_id: args[30], maintenance_defects: args[31],
-      };
-      state.pdfmarkers.push(m);
+      const colMatch = s.match(/mobileApp_pdfmarker"\(([^)]+)\)/);
+      const stride = colMatch ? colMatch[1].split(',').length : 32;
+      for (let offset = 0; offset < args.length; offset += stride) {
+        const m = {
+          id: ++state.nextId, plan_id: args[offset + 0], page: args[offset + 1], x: args[offset + 2], y: args[offset + 3], label: args[offset + 4],
+          sheet_name: args[offset + 5], category_id: args[offset + 7], button_creator: args[offset + 22], last_maintenance: args[offset + 23], maintenance_interval: args[offset + 24],
+          maintenance_key: args[offset + 25], maintenance_unit: args[offset + 26], next_maintenance: args[offset + 27],
+          maintenance_responsibles: args[offset + 28], maintenance_supervisors: args[offset + 29],
+          sector_id: stride > 30 ? args[offset + 30] : null, maintenance_defects: stride > 31 ? args[offset + 31] : [],
+        };
+        state.pdfmarkers.push(m);
+      }
       return [];
     }
     if (s.startsWith('SELECT id::text AS id FROM') && s.includes('mobileApp_resolveddefect"')) {
@@ -725,4 +746,33 @@ test('syncPublishedProject keeps cloud_origin empty for source-less stubs and pr
   state.pdfplans[0].source = 'plans/real.pdf';
   await db.begin(tx => repairs.syncPublishedProject(ownerUser, tx, op, {source: {id: 'pdf_stub_1'}, workbook: {id: 'wb_stub_1'}}, 'rev_3'));
   assert.equal(state.pdfplans[0].cloud_origin, 'pdf_stub_1');
+});
+
+test('syncPublishedProject deduplicates categories and batches mobileApp_pdfmarker inserts', async () => {
+  const {state, db, repairs} = createHarness();
+  const catId = '44444444-4444-4444-8444-444444444444';
+  const markers = Array.from({length: 10}, (_, i) => ({
+    page: 1, x: 0.1 + i * 0.05, y: 0.25, label: `M${i + 1}`, sheet: `Hoja ${i + 1}`,
+    category_id: catId, category_name: 'Motores',
+  }));
+  const manifest = {
+    format: 'motor-plan-project', version: 3, kind: 'pdf', name: 'Batch Test',
+    owner_username: 'company_owner', auto_save: true, sectors: [], display_settings: {}, markers,
+  };
+  const op = {entity: 'project_batch_sync', payload: {name: 'Batch Test', owner_username: 'company_owner', manifest, pages: [{width: 600, height: 800}], files: {source: {size: 100}}}};
+  const seenSql = [];
+  const origBegin = db.begin;
+  await origBegin(async tx => {
+    const spyTx = {unsafe: (sql, args) => { seenSql.push({sql: sql.replace(/\s+/g, ' ').trim(), args}); return tx.unsafe(sql, args); }};
+    await repairs.syncPublishedProject(ownerUser, spyTx, op, {source: {id: 'pdf_b1'}, workbook: {id: 'wb_b1'}}, 'rev_b1');
+  });
+  const catInserts = seenSql.filter(e => e.sql.startsWith('INSERT INTO') && e.sql.includes('mobileApp_buttoncategory"'));
+  const catSelects = seenSql.filter(e => e.sql.startsWith('SELECT id::text AS id') && e.sql.includes('mobileApp_buttoncategory"'));
+  const markerInserts = seenSql.filter(e => e.sql.startsWith('INSERT INTO') && e.sql.includes('mobileApp_pdfmarker"'));
+  assert.equal(catInserts.length, 1);
+  assert.equal(catInserts[0].args.length, 2);
+  assert.equal(catSelects.length, 1);
+  assert.equal(markerInserts.length, 1);
+  assert.equal(state.pdfmarkers.length, 10);
+  assert.ok(state.pdfmarkers.every(m => m.category_id === catId));
 });

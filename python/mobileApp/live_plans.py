@@ -101,8 +101,11 @@ def changed(plan, user, immediate=False):
     return state.revision
 
 
-def resume_backups():
-    for pk in LivePlanState.objects.filter(revision__gt=F('archived_revision')).values_list('pk', flat=True)[:50]:
+def resume_backups(pdf_plan_ids=None):
+    qs = LivePlanState.objects.filter(revision__gt=F('archived_revision'))
+    if pdf_plan_ids is not None:
+        qs = qs.filter(pdf_plan_id__in=pdf_plan_ids)
+    for pk in qs.values_list('pk', flat=True)[:50]:
         transaction.on_commit(lambda pk=pk: queue_backup(pk))
 
 

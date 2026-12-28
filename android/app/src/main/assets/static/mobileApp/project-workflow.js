@@ -38,8 +38,6 @@
           <button type="button" data-project-action="add">Agregar botón</button>
           <button type="button" data-project-action="move" id="fullscreenMoveMarker">Mover botón</button>
           <button type="button" data-project-action="saved-motors">Importar pieza guardada</button>
-          <button type="button" data-project-action="assign-listing">Añadir listado</button>
-          <button type="button" data-project-action="open-listing" id="fullscreenOpenListing">Ver listados</button>
           <button type="button" data-project-action="export">Exportar proyecto</button>
           <button type="button" data-project-action="absolute" id="fullscreenAbsolute">Plano absoluto</button>
           <button type="button" data-project-action="permissions" id="fullscreenPermissions" hidden>Permisos de edición</button>
@@ -516,7 +514,7 @@
         const originalId = plan.original_plan_id || plan.id;
         const statusUrl = `/api/projects/?status=1&${encodeURIComponent(kind)}=${encodeURIComponent(originalId)}`;
         const deadline = Date.now() + 120_000;
-        const pollDelays = [150, 150, 200, 250, 400];
+        const pollDelays = [250, 400, 650, 950, 1300];
         let uploadedSince = 0, pollIndex = 0, errorGraceUntil = 0;
         while (autoSaveJobId === jobId && Date.now() < deadline) {
             const delayMs = pollDelays[Math.min(pollIndex++, pollDelays.length - 1)];
@@ -731,7 +729,8 @@
         for (const button of byId('savedPlansContainer').querySelectorAll('[data-delete-plan]')) button.disabled = isBusy();
         for (const [kind, prefix] of [['pdf', 'Pdf'], ['dxf', 'Cad']]) {
             const listing = active?.kind === kind ? active.plan.listing : null;
-            if (active?.kind === kind) byId(`btn${prefix}OpenListing`).hidden = !listing;
+            const openListingBtn = byId(`btn${prefix}OpenListing`);
+            if (active?.kind === kind && openListingBtn) openListingBtn.hidden = !listing;
             const copy = byId(`btn${prefix}CopyButton`);
             copy.hidden = rights(kind).can_copy_button !== true;
             copy.disabled = copy.hidden || !selectedActions || isBusy();
@@ -741,10 +740,12 @@
         byId('fullscreenAddMarker').hidden = !editable;
         fullMenu.querySelector('[data-project-action="export"]').hidden = rights().can_export === false;
         fullMenu.querySelector('[data-project-action="add"]').hidden = !editable;
-        for (const action of ['saved-motors', 'assign-listing']) fullMenu.querySelector(`[data-project-action="${action}"]`).hidden = !rights().can_change_plan;
+        const savedMotorsBtn = fullMenu.querySelector('[data-project-action="saved-motors"]');
+        if (savedMotorsBtn) savedMotorsBtn.hidden = !rights().can_change_plan;
         for (const prefix of ['Pdf', 'Cad']) {
             const kind = prefix === 'Pdf' ? 'pdf' : 'dxf';
-            byId(`btn${prefix}AssignListing`).hidden = !rights(kind).can_change_plan;
+            const assignListingBtn = byId(`btn${prefix}AssignListing`);
+            if (assignListingBtn) assignListingBtn.hidden = !rights(kind).can_change_plan;
             byId(`btn${prefix}ExportProject`).hidden = rights(kind).can_export === false;
             byId(`btnDelete${prefix}Plan`).hidden = active?.kind !== kind || !canDelete(kind);
         }
@@ -778,7 +779,6 @@
         const owner = active.plan.owner_name || 'Sin información';
         byId(active.kind === 'pdf' ? 'pdfPlanOwner' : 'cadPlanOwner').textContent = owner;
         byId('fullscreenPlanOwner').textContent = owner;
-        byId('fullscreenOpenListing').hidden = !active.plan.listing;
         byId('fullscreenMoveMarker').hidden = !canMove();
         const pageSelect = byId('fullscreenPage');
         pageSelect.hidden = active.kind !== 'pdf';
@@ -1435,7 +1435,9 @@
             const data = await request(`/api/projects/?${parameters}`);
             if (version !== libraryRequestVersion || appState.user?.id !== userId) return;
             if (typeof data.cloud_mode === 'boolean') serverCloudMode = data.cloud_mode;
-            syncUserDeletePermission(data.can_delete_plans);
+            if (!statusOnly && typeof data.can_delete_plans === 'boolean') {
+                syncUserDeletePermission(data.can_delete_plans);
+            }
             const missing = Object.entries(data.availability || {}).filter(([, state]) => state.exists === false);
             if (missing.length && !isBusy() && !window.relOffline?.syncing) {
                 for (const [kind, state] of missing) {
@@ -1462,6 +1464,9 @@
                 const sectorScopeChanged = current.plan.permissions?.allowed_sector_id !== currentSaved.permissions?.allowed_sector_id
                     || current.plan.permissions?.can_create_sectors !== currentSaved.permissions?.can_create_sectors;
                 if (currentSaved.permissions && !current.plan.workbook_error) {
+                    if (typeof currentSaved.permissions.can_delete_pdf_plan === 'boolean') {
+                        syncUserDeletePermission(currentSaved.permissions.can_delete_pdf_plan);
+                    }
                     current.plan.permissions = {...currentSaved.permissions};
                     if (fullEditChanged || sectorScopeChanged) {
                         for (const button of current.plan.markers || current.plan.motors) {
@@ -2063,9 +2068,7 @@
             if (action === 'move' && !canMove()) return;
             active.setMode(action);
             status(action === 'add' ? 'Toque el plano donde desea agregar el botón.' : action === 'move' ? 'Arrastre el botón que desea mover.' : 'Arrastre para recorrer el plano.');
-        } else if (action === 'assign-listing') configureListing();
-        else if (action === 'saved-motors') window.pieceLibrary?.chooseForTarget();
-        else if (action === 'open-listing') openListing();
+        } else if (action === 'saved-motors') window.pieceLibrary?.chooseForTarget();
         else if (action === 'export') exportActive();
         else if (action === 'absolute') enterAbsolute();
         else if (action === 'permissions') managePermissions();
@@ -2102,8 +2105,8 @@
         byId(`btn${prefix}Fullscreen`).addEventListener('click', enterFullscreen);
         byId(`btnDelete${prefix}Plan`).addEventListener('click', () => deletePlan());
         byId(`btn${prefix}ExportProject`).addEventListener('click', exportActive);
-        byId(`btn${prefix}AssignListing`).addEventListener('click', configureListing);
-        byId(`btn${prefix}OpenListing`).addEventListener('click', openListing);
+        byId(`btn${prefix}AssignListing`)?.addEventListener('click', configureListing);
+        byId(`btn${prefix}OpenListing`)?.addEventListener('click', openListing);
     }
     byId('btnSavedPlans').addEventListener('click', showSaved);
     byId('btnImportProject').addEventListener('click', () => byId('projectFileInput').click());

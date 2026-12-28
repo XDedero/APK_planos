@@ -277,9 +277,13 @@ def active_notices(button):
                                                   kind__in=ACTION_KINDS, button_deleted=False)
 
 
-def refresh_button_inboxes(button, previous=None, *, users=None):
+def refresh_button_inboxes(button, previous=None, *, users=None, created=False):
     if not button.maintenance_key:
         return
+    if created and previous is None:
+        from .maintenance_alerts import REMINDER_LEAD_TIME
+        if not button.next_maintenance or button.next_maintenance > timezone.localdate() + REMINDER_LEAD_TIME:
+            return
     if users is None:
         users = eligible_users(sync=True)
     responsible, supervisors = roles_for_button(button, users)

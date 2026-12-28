@@ -1,17 +1,20 @@
 """Optional button notes. Template values follow the last edit of the linked cell or note."""
 from collections import OrderedDict
 from hashlib import blake2b
+from io import BytesIO
 from pathlib import Path
 import re
 from threading import Lock
 import unicodedata
 from uuid import uuid4
+from xml.etree import ElementTree as ET
+from zipfile import BadZipFile, ZipFile
 
 from django.core.exceptions import ValidationError
 from django.db.models import Q
 
 from .models import Motor, PdfMarker, WorkbookDocument
-from .workbook_service import extract_single_sheet_zip, formatted_value, load_document
+from .workbook_service import _sheet_paths, extract_single_sheet_zip, formatted_value, load_document
 
 
 # The location is relative to the matching label on the standard motor form.
@@ -39,7 +42,30 @@ def label_key(value):
 
 _TEMPLATE_VALUES_CACHE = OrderedDict()
 _TEMPLATE_VALUES_LOCK = Lock()
-_MAX_TEMPLATE_CACHE = 256
+_MAX_TEMPLATE_CACHE = 512
+
+
+def _workbook_epoch_flag(wb_bytes):
+    try:
+        root = ET.fromstring(wb_bytes)
+    except ET.ParseError:
+        return b'\x00'
+    for elem in root.iter():
+        if elem.tag.rsplit('}', 1)[-1] == 'workbookPr':
+            return b'\x01' if (elem.get('date1904') or '').strip().lower() in ('1', 'true') else b'\x00'
+    return b'\x00'
+
+
+def _store_template_cache(value, *keys):
+    payload = dict(value)
+    with _TEMPLATE_VALUES_LOCK:
+        for cache_key in keys:
+            if cache_key is None:
+                continue
+            _TEMPLATE_VALUES_CACHE[cache_key] = dict(payload)
+            _TEMPLATE_VALUES_CACHE.move_to_end(cache_key)
+        while len(_TEMPLATE_VALUES_CACHE) > _MAX_TEMPLATE_CACHE:
+            _TEMPLATE_VALUES_CACHE.popitem(last=False)
 
 
 class TemplateReader:
@@ -48,6 +74,7 @@ class TemplateReader:
     def __init__(self, document=None):
         self.documents = {document.pk: document} if document is not None else {}
         self.books = {}
+        self.packages = {}
         self.values = {}
 
     def __enter__(self):
@@ -56,11 +83,37 @@ class TemplateReader:
     def __exit__(self, *args):
         for book in self.books.values():
             book.close()
+        for entry in self.packages.values():
+            entry[1].close()
+        self.packages.clear()
 
     def document(self, identifier):
         if identifier not in self.documents:
             self.documents[identifier] = WorkbookDocument.objects.get(pk=identifier)
         return self.documents[identifier]
+
+    def _package(self, identifier):
+        if identifier not in self.packages:
+            doc = self.document(identifier)
+            raw = bytes(doc.content)
+            archive = ZipFile(BytesIO(raw))
+            try:
+                namelist = archive.namelist()
+                names = set(namelist)
+                by_lower = {entry.lower(): entry for entry in namelist}
+                paths = _sheet_paths(archive)
+                shared_member = by_lower.get('xl/sharedstrings.xml')
+                styles_member = by_lower.get('xl/styles.xml')
+                wb_member = by_lower.get('xl/workbook.xml')
+                strings_digest = blake2b(archive.read(shared_member), digest_size=8).digest() if shared_member else b''
+                styles_bytes = archive.read(styles_member) if styles_member else b''
+                epoch_flag = _workbook_epoch_flag(archive.read(wb_member)) if wb_member else b'\x00'
+                styles_digest = blake2b(styles_bytes + epoch_flag, digest_size=8).digest()
+            except Exception:
+                archive.close()
+                raise
+            self.packages[identifier] = (raw, archive, paths, names, by_lower, strings_digest, styles_digest)
+        return self.packages[identifier]
 
     def read(self, identifier, name):
         if not identifier or not name:
@@ -70,22 +123,38 @@ class TemplateReader:
             try:
                 doc = self.document(identifier)
                 ref = doc.__dict__.get('content')
-                raw = None
-                if isinstance(ref, str) and ref:
-                    content_key = ref
-                else:
-                    raw = bytes(doc.content)
-                    content_key = blake2b(raw, digest_size=16).digest()
-                cache_key = (content_key, name)
+                ref_key = ('ref', ref, name) if isinstance(ref, str) and ref else None
+                if ref_key is not None:
+                    with _TEMPLATE_VALUES_LOCK:
+                        cached_ref = _TEMPLATE_VALUES_CACHE.get(ref_key)
+                        if cached_ref is not None:
+                            _TEMPLATE_VALUES_CACHE.move_to_end(ref_key)
+                            self.values[key] = dict(cached_ref)
+                            return self.values[key]
+
+                raw, archive, paths, names, by_lower, strings_digest, styles_digest = self._package(identifier)
+                xml_path = paths.get(name)
+                if xml_path and xml_path not in names:
+                    xml_path = by_lower.get(xml_path.lower())
+                if not xml_path or xml_path not in names:
+                    self.values[key] = {}
+                    if ref_key is not None:
+                        _store_template_cache({}, ref_key)
+                    return {}
+                sheet_digest = blake2b(archive.read(xml_path), digest_size=16).digest()
+                content_key = ('sheet', sheet_digest, strings_digest, styles_digest)
                 with _TEMPLATE_VALUES_LOCK:
-                    cached = _TEMPLATE_VALUES_CACHE.get(cache_key)
+                    cached = _TEMPLATE_VALUES_CACHE.get(content_key)
                     if cached is not None:
-                        _TEMPLATE_VALUES_CACHE.move_to_end(cache_key)
+                        _TEMPLATE_VALUES_CACHE.move_to_end(content_key)
+                        if ref_key is not None:
+                            _TEMPLATE_VALUES_CACHE[ref_key] = dict(cached)
+                            _TEMPLATE_VALUES_CACHE.move_to_end(ref_key)
+                            while len(_TEMPLATE_VALUES_CACHE) > _MAX_TEMPLATE_CACHE:
+                                _TEMPLATE_VALUES_CACHE.popitem(last=False)
                         self.values[key] = dict(cached)
                         return self.values[key]
 
-                if raw is None:
-                    raw = bytes(doc.content)
                 single = extract_single_sheet_zip(raw, name)
                 if single is None:
                     extracted = {}
@@ -95,13 +164,9 @@ class TemplateReader:
                         extracted = template_values(book[name], book.epoch) if name in book.sheetnames else {}
                     finally:
                         book.close()
-                with _TEMPLATE_VALUES_LOCK:
-                    _TEMPLATE_VALUES_CACHE[cache_key] = dict(extracted)
-                    _TEMPLATE_VALUES_CACHE.move_to_end(cache_key)
-                    if len(_TEMPLATE_VALUES_CACHE) > _MAX_TEMPLATE_CACHE:
-                        _TEMPLATE_VALUES_CACHE.popitem(last=False)
+                _store_template_cache(extracted, content_key, ref_key)
                 self.values[key] = dict(extracted)
-            except (WorkbookDocument.DoesNotExist, ValidationError, OSError):
+            except (WorkbookDocument.DoesNotExist, ValidationError, OSError, KeyError, BadZipFile, ET.ParseError, TypeError, ValueError):
                 self.values[key] = {}
         return self.values[key]
 

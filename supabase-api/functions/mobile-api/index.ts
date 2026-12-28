@@ -578,7 +578,11 @@ async function pieceCatalog(user:any) {
 const spareParts=createSpareParts({db,q,table,tenant,requireValue,inbox:{touch:(user:any,ids:any,tx?:any)=>inbox.touch(user,ids,tx),hasCreatedAtColumn:(user:any,tx?:any)=>inbox.hasCreatedAtColumn(user,tx)}});
 const inbox=createInbox({q,db,table,tenant,userId,drive,credentials,requireValue,spareParts});
 const repairs=createRepairs({db,q,table,tenant,drive,credentials,requireValue,PublicError,inbox,directory,recipientKeyFor,spareParts});
-const publications=createPublications({q,db,table,mirror,tenant,project,projects,canEdit,drive,credentials,requireValue,PublicError,digest,repairs});
+const findProject=async(user:any,key:string)=>{
+  try { return await project(user,key,{versionOnly:true}); }
+  catch(error:any) { if(error?.status===404) return null; throw error; }
+};
+const publications=createPublications({q,db,table,mirror,tenant,project,projects,findProject,canEdit,drive,credentials,requireValue,PublicError,digest,repairs});
 
 async function administration(user:any,action:string,req:Request) {
   admin(user);

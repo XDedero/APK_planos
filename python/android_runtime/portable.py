@@ -93,7 +93,7 @@ def attach_manifest(path,manifest,source,project_key,*,source_sha256=None):
             types=append(types,'Types','Override',f'PartName="/{part}" ContentType="application/xml"')
         from zipfile import ZIP_DEFLATED,ZipInfo
         temporary=path.with_suffix('.publishing.xlsx')
-        with ZipFile(temporary,'w',ZIP_DEFLATED) as output:
+        with ZipFile(temporary,'w',ZIP_DEFLATED,compresslevel=1) as output:
             for info in original.infolist():
                 if info.filename not in (part,rels,'[Content_Types].xml'):
                     output.writestr(info,original.read(info.filename))

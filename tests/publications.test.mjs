@@ -240,3 +240,101 @@ test('commit() verifies metadata and patches appProperties concurrently for sour
  assert.equal(maxGetConcurrency,2,'Expected source and workbook metadata checks to run concurrently');
  assert.equal(maxPatchConcurrency,2,'Expected source and workbook appProperties PATCH calls to run concurrently');
 });
+
+test('begin() uses findProject without scanning projects() and upload() passes versionOnly',async()=>{
+ let projectsCalls=0;
+ let findCalls=[];
+ let projectOpts=[];
+ const sourceMetadata={id:'pdf',size:'4',md5Checksum:value.files.source.md5,appProperties:{associationKey:value.project_key}};
+ const existing={id:'pdf',source:'pdf',workbook:'book',revision:'v1',owner_username:'owner',sourceMetadata};
+ const {api}=fixture({
+  projects:async()=>{projectsCalls++;return[];},
+  findProject:async(_u,key)=>{findCalls.push(key);return existing;},
+  project:async(_u,_id,opts)=>{projectOpts.push(opts);return existing;},
+  drive:async(_u,path)=>{
+   if(path.includes('/generateIds'))return new Response(JSON.stringify({ids:['wb_gen']}),{status:200});
+   return new Response('{}',{status:200,headers:{location:'https://www.googleapis.com/upload/drive/v3/files/wb_gen?uploadType=resumable&upload_id=1'}});
+  },
+ });
+ await api.begin(user,{...value,base_revision:'v1'});
+ assert.equal(projectsCalls,0,'begin() should not call projects() when findProject is provided');
+ assert.deepEqual(findCalls,[value.project_key]);
+ const req=new Request('https://test.invalid',{method:'PUT',headers:{'Content-Range':'bytes 0-3/4'},body:new Uint8Array([1,2,3,4])});
+ // First chunk should check revision with {versionOnly:true} and fail gracefully on mock upload response.
+ await assert.rejects(()=>api.upload(user,id,'workbook',req),()=>true);
+ assert.deepEqual(projectOpts,[{versionOnly:true}]);
+});
+
+test('commit() batches sheets, deduplicates categories, markers, and description refs',async()=>{
+ const md5Src='a'.repeat(32);
+ const md5Wb='c'.repeat(32);
+ const cat1='44444444-4444-4444-8444-444444444444';
+ const cat2='55555555-5555-4555-8555-555555555555';
+ const richValue={
+  ...value,
+  manifest:{
+   ...value.manifest,
+   sheets:[
+    {name:'Hoja 1',is_listing:false,is_primary:false,listing_order:0},
+    {name:'Hoja 2',is_listing:false,is_primary:false,listing_order:1},
+    {name:'Hoja 3',is_listing:false,is_primary:false,listing_order:2},
+   ],
+   markers:Array.from({length:10},(_,i)=>({
+    page:1,x:0.1+i*0.05,y:0.2,label:'B'+i,sheet:'Hoja '+((i%3)+1),
+    category_id:i%2===0?cat1:cat2,
+    category_name:i%2===0?'Motores':'Bombas',
+    descriptions:[{key:'k',value:'v'+i}],
+   })),
+  },
+ };
+ const opRow={
+  id,company_id:user.company_id,principal_id:user.principal_id,entity:value.project_key,kind:'project',state:'uploaded',
+  payload:{...richValue,owner_username:'owner',existing:null},
+  uploads:{
+   source:{file:{id:'src_batch',size:'4',md5Checksum:md5Src,appProperties:{associationKey:value.project_key}}},
+   workbook:{file:{id:'wb_batch',size:'4',md5Checksum:md5Wb,appProperties:{associationKey:value.project_key}}},
+  },
+ };
+ const executed=[];
+ const tx={unsafe:async(sql,args=[])=>{
+  executed.push({sql,args});
+  if(sql.includes('INSERT INTO "tenant_a"."workbook_documents"'))return [{id:11}];
+  if(sql.includes('INSERT INTO "tenant_a"."pdf_plans"'))return [{id:22}];
+  if(sql.includes('SELECT id::text AS id, lower(name) AS lname FROM "tenant_a"."button_categories"')){
+   return [{id:cat1,lname:'motores'},{id:cat2,lname:'bombas'}];
+  }
+  return [];
+ }};
+ const {api}=fixture({
+  tenant:()=>'tenant_a',
+  q:async(sql,args)=>{
+   if(sql.startsWith('SELECT * FROM app_mobile.operations'))return args[0]===id?[opRow]:[];
+   return [];
+  },
+  db:{json:v=>v,begin:async cb=>cb(tx)},
+  drive:async(_u,path)=>{
+   const isSrc=path.includes('src_batch');
+   return new Response(JSON.stringify({
+    id:isSrc?'src_batch':'wb_batch',size:'4',md5Checksum:isSrc?md5Src:md5Wb,trashed:false,
+    appProperties:{associationKey:value.project_key},
+   }),{status:200});
+  },
+ });
+ await api.commit(user,{operation_id:id});
+ const sheetInserts=executed.filter(e=>e.sql.startsWith('INSERT INTO "tenant_a"."plan_workbook_sheets"'));
+ const catInserts=executed.filter(e=>e.sql.startsWith('INSERT INTO "tenant_a"."button_categories"'));
+ const catSelects=executed.filter(e=>e.sql.includes('FROM "tenant_a"."button_categories"'));
+ const markerInserts=executed.filter(e=>e.sql.startsWith('INSERT INTO "tenant_a"."pdf_markers"'));
+ const descInserts=executed.filter(e=>e.sql.startsWith('INSERT INTO "tenant_a"."workbook_button_description_refs"'));
+ assert.equal(sheetInserts.length,1);
+ assert.equal(sheetInserts[0].args.length,3*7);
+ assert.equal(catInserts.length,1);
+ assert.equal(catInserts[0].args.length,2*2);
+ assert.equal(catSelects.length,1);
+ assert.equal(markerInserts.length,1);
+ assert.equal(markerInserts[0].args.length,10*17);
+ assert.equal(markerInserts[0].args[7],cat1);
+ assert.equal(markerInserts[0].args[17+7],cat2);
+ assert.equal(descInserts.length,1);
+ assert.equal(descInserts[0].args.length,10*3);
+});

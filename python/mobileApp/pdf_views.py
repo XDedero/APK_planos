@@ -447,7 +447,7 @@ def create_marker(request, plan_id):
             initialize_button(marker, request.user, origin, upload)
             if marker.maintenance_key and not plan.draft_of_id:
                 from .maintenance_reports import refresh_button_inboxes
-                refresh_button_inboxes(marker)
+                refresh_button_inboxes(marker, created=True)
     except SectorPermissionDenied as exc:
         return error_response(exc, status=403)
     except ValidationError as exc:

@@ -112,6 +112,9 @@ def auth_login(request):
     form = AuthenticationForm(request, data={'username': local_user.username, 'password': password})
     if not form.is_valid():
         return JsonResponse({'error': 'RUT o contraseña incorrectos, o cuenta inactiva.'}, status=401)
+    from .tenant_runtime import legacy_workspace_disabled
+    if legacy_workspace_disabled():
+        return JsonResponse({'error': 'La empresa asociada a esta cuenta ya no está disponible.'}, status=403)
     from .company_access import SESSION_KEY
     request.session.pop(SESSION_KEY, None)
     django_login(request, form.get_user())

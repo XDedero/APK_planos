@@ -53,7 +53,7 @@ def package(content):
 
 def packed(parts):
     output = BytesIO()
-    with ZipFile(output, 'w', compression=ZIP_DEFLATED) as archive:
+    with ZipFile(output, 'w', compression=ZIP_DEFLATED, compresslevel=1) as archive:
         for name, content in parts.items():
             archive.writestr(name, content)
     return output.getvalue()

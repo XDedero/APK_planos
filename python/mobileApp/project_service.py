@@ -97,39 +97,48 @@ def open_plan_source(kind, plan):
     raise ValidationError('El archivo original del plano no está disponible y no hay una copia válida en el proyecto guardado. Vuelva a importar el plano.', code='plan_source_missing')
 
 
-def export_project(kind, plan, *, source=None):
-    from .display_settings import clean_display
+def build_project_manifest(plan, *, document=None):
     from .button_descriptions import TemplateReader, snapshot_details
+    from .display_settings import clean_display
     from .maintenance import export_schedule
     from .plan_workbook import ensure_workbook
     from .xlsx_package import sheet_names
-    document = ensure_workbook(plan)
+
+    if document is None:
+        document = ensure_workbook(plan)
     indexed = {row.name: row for row in document.plan_sheets.all()}
     rows = [indexed[name] for name in sheet_names(document.content) if name in indexed]
-    with TemplateReader(document) as reader:
-        if kind == 'pdf':
-            markers = [{'page': item.page, 'x': item.x, 'y': item.y, 'label': item.label,
-                    'has_area': getattr(item, 'has_area', False),
-                    'area_radius_x': getattr(item, 'area_radius_x', None),
-                    'area_radius_y': getattr(item, 'area_radius_y', None),
-                    'area_color': getattr(item, 'area_color', 'rgba(59, 130, 246, 0.25)'),
-                    'workbook': 'w1' if item.sheet_name else None, 'sheet': item.sheet_name,
-                    **({'sector_id': item.sector_id} if item.sector_id is not None else {}),
-                    **category_data(item), **snapshot_details(item, reader), **export_schedule(item)}
-                       for item in plan.markers.select_related('category')]
-        else:
-            markers = [{'entity_key': item.entity_key, 'name': item.name, 'x': item.x, 'y': item.y, 'z': item.z,
-                    'workbook': 'w1' if item.sheet_name else None, 'sheet': item.sheet_name,
-                    **({'sector_id': item.sector_id} if item.sector_id is not None else {}),
-                    **category_data(item), **snapshot_details(item, reader), **export_schedule(item)}
-                       for item in plan.motors.select_related('category')]
+    marker_rows = list(plan.markers.select_related('category').order_by('pk'))
+    if any(item.show_description or item.descriptions is not None for item in marker_rows):
+        with TemplateReader(document) as reader:
+            markers = [{
+                'page': item.page, 'x': item.x, 'y': item.y, 'label': item.label,
+                'has_area': getattr(item, 'has_area', False),
+                'area_radius_x': getattr(item, 'area_radius_x', None),
+                'area_radius_y': getattr(item, 'area_radius_y', None),
+                'area_color': getattr(item, 'area_color', 'rgba(59, 130, 246, 0.25)'),
+                'workbook': 'w1' if item.sheet_name else None, 'sheet': item.sheet_name,
+                **({'sector_id': item.sector_id} if item.sector_id is not None else {}),
+                **category_data(item), **snapshot_details(item, reader), **export_schedule(item),
+            } for item in marker_rows]
+    else:
+        markers = [{
+            'page': item.page, 'x': item.x, 'y': item.y, 'label': item.label,
+            'has_area': getattr(item, 'has_area', False),
+            'area_radius_x': getattr(item, 'area_radius_x', None),
+            'area_radius_y': getattr(item, 'area_radius_y', None),
+            'area_color': getattr(item, 'area_color', 'rgba(59, 130, 246, 0.25)'),
+            'workbook': 'w1' if item.sheet_name else None, 'sheet': item.sheet_name,
+            **({'sector_id': item.sector_id} if item.sector_id is not None else {}),
+            **category_data(item), **snapshot_details(item, None), **export_schedule(item),
+        } for item in marker_rows]
     manifest = {
-        'format': 'motor-plan-project', 'version': 3, 'kind': kind, 'name': plan.name,
+        'format': 'motor-plan-project', 'version': 3, 'kind': 'pdf', 'name': plan.name,
         'auto_save': bool(plan.auto_save),
         'display_settings': clean_display(plan.display_settings),
         'sectors': plan.sectors,
         'owner_username': plan_owner_username(plan),
-        'source': f'plan/source.{kind}', 'markers': markers, 'workbook': 'w1',
+        'source': 'plan/source.pdf', 'markers': markers, 'workbook': 'w1',
         'workbook_mode': document.plan_mode,
         'listing': 'w1' if any(row.is_listing for row in rows) else None,
         'listing_name': document.name,
@@ -137,6 +146,42 @@ def export_project(kind, plan, *, source=None):
                     'listing_order': row.listing_order, 'origin_uuid': str(row.origin_uuid) if row.origin_uuid else None} for row in rows],
         'workbooks': [{'key': 'w1', 'name': document.name, 'path': 'workbooks/w1.xlsx', 'origin_uuid': None}],
     }
+    return manifest, document, marker_rows
+
+
+def export_project(kind, plan, *, source=None):
+    from .display_settings import clean_display
+    from .button_descriptions import TemplateReader, snapshot_details
+    from .maintenance import export_schedule
+    from .plan_workbook import ensure_workbook
+    from .xlsx_package import sheet_names
+    if kind == 'pdf':
+        manifest, document, marker_rows = build_project_manifest(plan)
+        markers = marker_rows
+    else:
+        document = ensure_workbook(plan)
+        indexed = {row.name: row for row in document.plan_sheets.all()}
+        rows = [indexed[name] for name in sheet_names(document.content) if name in indexed]
+        with TemplateReader(document) as reader:
+            markers = [{'entity_key': item.entity_key, 'name': item.name, 'x': item.x, 'y': item.y, 'z': item.z,
+                    'workbook': 'w1' if item.sheet_name else None, 'sheet': item.sheet_name,
+                    **({'sector_id': item.sector_id} if item.sector_id is not None else {}),
+                    **category_data(item), **snapshot_details(item, reader), **export_schedule(item)}
+                       for item in plan.motors.select_related('category')]
+        manifest = {
+            'format': 'motor-plan-project', 'version': 3, 'kind': kind, 'name': plan.name,
+            'auto_save': bool(plan.auto_save),
+            'display_settings': clean_display(plan.display_settings),
+            'sectors': plan.sectors,
+            'owner_username': plan_owner_username(plan),
+            'source': f'plan/source.{kind}', 'markers': markers, 'workbook': 'w1',
+            'workbook_mode': document.plan_mode,
+            'listing': 'w1' if any(row.is_listing for row in rows) else None,
+            'listing_name': document.name,
+            'sheets': [{'name': row.name, 'is_listing': row.is_listing, 'is_primary': row.is_primary, 'is_protected': row.is_protected,
+                        'listing_order': row.listing_order, 'origin_uuid': str(row.origin_uuid) if row.origin_uuid else None} for row in rows],
+            'workbooks': [{'key': 'w1', 'name': document.name, 'path': 'workbooks/w1.xlsx', 'origin_uuid': None}],
+        }
     manifest_bytes = json.dumps(manifest, ensure_ascii=False).encode('utf-8')
     content = bytes(document.content)
     if source is None:

@@ -839,7 +839,7 @@
                             : (markerId && (document.querySelector(`#dxfViewport [data-motor-id="${markerId}"] .motor-pin`)
                                 || document.querySelector(`#dxfViewport [data-motor-id="${markerId}"]`)));
                         return pin || document.getElementById(context.kind === 'pdf' ? 'btnPdfAssignDevice' : 'btnAssignExcel')
-                            || document.getElementById(context.kind === 'pdf' ? 'btnPdfAssignListing' : 'btnCadAssignListing');
+                            || document.getElementById(context.kind === 'pdf' ? 'btnPdfExportProject' : 'btnCadAssignListing');
                     },
                 }, () => request(context.marker.assign_url, values, file))
                 : request(context.marker.assign_url, values, file));
@@ -1252,19 +1252,6 @@
         delete byId('planListingRename').dataset.listingId;
         message(listingsModal, '');
     };
-    for (const prefix of ['Cad', 'Pdf']) {
-        const view = document.createElement('button');
-        view.type = 'button'; view.className = 'btn btn-outline-success btn-sm';
-        view.id = `btn${prefix}WorkbookSheets`;
-        view.textContent = 'Ver hojas de Excel'; view.onclick = openWorkbook;
-        byId(`btn${prefix}ExportProject`).before(view);
-        byId(`btn${prefix}AssignListing`).textContent = 'Añadir listado';
-        byId(`btn${prefix}OpenListing`).textContent = 'Ver listados';
-    }
-    const fullSheets = document.createElement('button');
-    fullSheets.type = 'button'; fullSheets.textContent = 'Ver hojas de Excel';
-    fullSheets.onclick = () => { byId('btnPlanFullscreenMenu').click(); openWorkbook(); };
-    byId('fullscreenPlanMenu').prepend(fullSheets);
     async function restorePicker(context, file) {
         const current = active();
         if (!current?.plan || !context) return false;

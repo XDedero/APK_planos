@@ -276,3 +276,107 @@ test('pdf-workflow sorts button list numerically ascending, supports search + ca
   assert.equal(ctx.markerMatchesCategory(sample[5], '__none__'), false);
   assert.equal(ctx.markerMatchesCategory(sample[5], 'name:valvulas'), true);
 });
+
+test('unused Excel sheets and PDF listing buttons are removed while DXF, planExcel internals, and pollDelays remain (84bc112)', () => {
+  const html = read(TEMPLATE_PATH);
+  const excelJs = read(path.join(STATIC_DIR, 'plan-excel.js'));
+  const projJs = read(path.join(STATIC_DIR, 'project-workflow.js'));
+
+  for (const forbidden of ['btnPdfAssignListing', 'btnPdfOpenListing', 'fullscreenOpenListing', 'btnPdfWorkbookSheets', 'Ver hojas de Excel']) {
+    assert.equal(html.includes(forbidden), false, `${forbidden} must not be in index.html`);
+    assert.equal(excelJs.includes(forbidden), false, `${forbidden} must not be in plan-excel.js`);
+    assert.equal(projJs.includes(forbidden), false, `${forbidden} must not be in project-workflow.js`);
+  }
+  assert.equal(projJs.includes('data-project-action="assign-listing"'), false);
+  assert.equal(projJs.includes('data-project-action="open-listing"'), false);
+  assert.ok(projJs.includes('const pollDelays = [250, 400, 650, 950, 1300];'));
+  assert.ok(excelJs.includes("document.getElementById(context.kind === 'pdf' ? 'btnPdfExportProject' : 'btnCadAssignListing')"));
+  // DXF controls and internal window.planExcel methods stay intact
+  assert.ok(html.includes('id="btnCadAssignListing"'));
+  assert.ok(html.includes('id="btnCadOpenListing"'));
+  for (const fn of ['manage', 'assign', 'listings', 'openListings', 'newButtonOptions', 'restorePicker']) {
+    assert.ok(excelJs.includes(fn), `plan-excel.js must retain ${fn}`);
+  }
+});
+
+test('listSaved statusOnly never overwrites global can_delete_pdf_plan with false or null (53ed86d)', async () => {
+  const wfSrc = read(path.join(STATIC_DIR, 'project-workflow.js'));
+  const helperSrc = extractFunction(wfSrc, 'async function isOpenPlanProtectedFromDeletion(');
+  const listStart = wfSrc.indexOf('async function listSaved({ quiet = false, statusOnly = false } = {}) {');
+  assert.ok(listStart >= 0, 'listSaved should exist');
+  const bodyStart = wfSrc.indexOf(') {', listStart) + 2;
+  let depth = 0;
+  let listEnd = -1;
+  for (let i = bodyStart - 1; i < wfSrc.length; i++) {
+    if (wfSrc[i] === '{') depth++;
+    else if (wfSrc[i] === '}') {
+      depth--;
+      if (depth === 0) { listEnd = i + 1; break; }
+    }
+  }
+  const listSavedSrc = wfSrc.slice(listStart, listEnd);
+  const syncFnSrc = extractFunction(wfSrc, 'function syncUserDeletePermission(');
+
+  async function run({ statusOnly, response }) {
+    const appState = { user: { id: 1, permissions: { can_delete_plan: true, can_delete_pdf_plan: true } } };
+    const active = {
+      kind: 'pdf',
+      plan: { id: 10, original_plan_id: 10, saved_at: '2026-12-27T10:00:00Z', permissions: { can_delete_plan: true, can_delete_pdf_plan: true }, markers: [] },
+      refresh() {},
+    };
+    const badge = { textContent: '' };
+    const ctx = {
+      appState,
+      active,
+      saving: false,
+      ownHistory: false,
+      libraryRequestVersion: 0,
+      libraryLoading: false,
+      librarySignature: null,
+      localRows: [],
+      cloudRows: [],
+      serverCloudMode: true,
+      cloudLoaded: false,
+      cloudFailed: false,
+      window: { pdfWorkflow: { currentPlan: active.plan, permissionsChanged() {} }, relOffline: {} },
+      byId: (id) => (id === 'savedCountBadge' ? badge : { textContent: '', classList: { contains: () => false } }),
+      request: async () => response,
+      applyCloudState: () => {},
+      update: () => {},
+      renderLibrary: () => {},
+      renderUploadProgress: () => {},
+      libraryRows: () => [],
+      isBusy: () => false,
+      status: () => {},
+      URLSearchParams, Array, Set, String, Boolean, Object, Date, Promise,
+    };
+    vm.runInNewContext(`${syncFnSrc}\n${helperSrc}\n${listSavedSrc}`, ctx);
+    await ctx.listSaved({ quiet: true, statusOnly });
+    return { appState, active };
+  }
+
+  for (const badVal of [null, false]) {
+    const res = await run({
+      statusOnly: true,
+      response: { plans: [], cached: [], availability: {}, can_delete_plans: badVal },
+    });
+    assert.equal(res.appState.user.permissions.can_delete_pdf_plan, true);
+    assert.equal(res.active.plan.permissions.can_delete_pdf_plan, true);
+  }
+
+  const revoked = await run({
+    statusOnly: true,
+    response: {
+      plans: [{ kind: 'pdf', plan_id: 10, date: '2026-12-27T10:05:00Z', cloud_status: 'synced', permissions: { can_delete_plan: false, can_delete_pdf_plan: false } }],
+      cached: [], availability: {}, can_delete_plans: null,
+    },
+  });
+  assert.equal(revoked.appState.user.permissions.can_delete_pdf_plan, false);
+  assert.equal(revoked.active.plan.permissions.can_delete_pdf_plan, false);
+
+  const fullSync = await run({
+    statusOnly: false,
+    response: { plans: [], cached: [], availability: {}, can_delete_plans: false },
+  });
+  assert.equal(fullSync.appState.user.permissions.can_delete_pdf_plan, false);
+});

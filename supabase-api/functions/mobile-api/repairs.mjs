@@ -294,16 +294,61 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       return index >= 0 ? unmatched.splice(index, 1)[0] : null;
     };
 
+    const categoryPairs = new Map();
+    for (const b of m.markers) {
+      if (b.category_id && uuid.test(String(b.category_id)) && typeof b.category_name === 'string') {
+        const key = `${String(b.category_id).toLowerCase()}|${b.category_name.toLowerCase()}`;
+        if (!categoryPairs.has(key)) categoryPairs.set(key, {id: b.category_id, name: b.category_name});
+      }
+    }
+    const catById = new Map();
+    const catByName = new Map();
+    if (categoryPairs.size) {
+      const uniqueCats = [...categoryPairs.values()];
+      const insArgs = [];
+      const insTuples = uniqueCats.map(c => {
+        const base = insArgs.length;
+        insArgs.push(c.id, c.name);
+        return `($${base + 1}::uuid, $${base + 2}, false)`;
+      });
+      await tx.unsafe(`INSERT INTO ${model(user, 'buttoncategory')}(id, name, maintenance_required)
+        VALUES ${insTuples.join(', ')} ON CONFLICT DO NOTHING`, insArgs);
+      const ids = [...new Set(uniqueCats.map(c => c.id))];
+      const names = [...new Set(uniqueCats.map(c => c.name.toLowerCase()))];
+      const foundCats = await tx.unsafe(`SELECT id::text AS id, lower(name) AS lname FROM ${model(user, 'buttoncategory')}
+        WHERE id = ANY($1::uuid[]) OR lower(name) = ANY($2::text[])`, [ids, names]);
+      for (const row of foundCats) {
+        if (row?.id) catById.set(String(row.id).toLowerCase(), row.id);
+        if (typeof row?.lname === 'string') catByName.set(row.lname.toLowerCase(), row.id);
+      }
+    }
+
+    const markerFields = [
+      'plan_id', 'page', 'x', 'y', 'label', 'sheet_name', 'workbook_id', 'category_id',
+      'has_area', 'area_radius_x', 'area_radius_y', 'area_color', 'area_shape',
+      'button_color', 'show_description', 'piece_source', 'button_scale',
+      'source_output', 'source_sheet', 'source_revision', 'source_workbook_id', 'descriptions',
+      'button_creator', 'last_maintenance', 'maintenance_interval', 'maintenance_key',
+      'maintenance_unit', 'next_maintenance', 'maintenance_responsibles', 'maintenance_supervisors',
+    ];
+    if (hasSector) markerFields.push('sector_id');
+    if (hasDefects) markerFields.push('maintenance_defects');
+
+    const castFor = (name, pos) => {
+      if (['category_id', 'maintenance_key'].includes(name)) return `$${pos}::uuid`;
+      if (['last_maintenance', 'next_maintenance'].includes(name)) return `$${pos}::date`;
+      if (['descriptions', 'maintenance_responsibles', 'maintenance_supervisors', 'maintenance_defects'].includes(name)) return `$${pos}::jsonb`;
+      return `$${pos}`;
+    };
+
+    const markerRows = [];
     const defectChanges = [];
     for (let index = 0; index < m.markers.length; index++) {
       const b = m.markers[index];
       const prior = takePrior(b);
       let categoryId = null;
       if (b.category_id && uuid.test(String(b.category_id)) && typeof b.category_name === 'string') {
-        await tx.unsafe(`INSERT INTO ${model(user, 'buttoncategory')}(id, name, maintenance_required)
-          VALUES($1::uuid, $2, false) ON CONFLICT DO NOTHING`, [b.category_id, b.category_name]);
-        categoryId = (await tx.unsafe(`SELECT id FROM ${model(user, 'buttoncategory')}
-          WHERE id=$1::uuid OR lower(name)=lower($2) LIMIT 1`, [b.category_id, b.category_name]))[0]?.id || null;
+        categoryId = catById.get(String(b.category_id).toLowerCase()) || catByName.get(b.category_name.toLowerCase()) || null;
       }
 
       let maintenanceKey = b.maintenance_key && uuid.test(String(b.maintenance_key)) ? String(b.maintenance_key) : null;
@@ -332,14 +377,6 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       const creator = typeof b.button_creator === 'string' ? b.button_creator.slice(0, 150) : (op.payload.owner_username || user.username || '');
       const buttonName = (b.label || '').trim() || `Botón ${index + 1}`;
 
-      const fields = [
-        'plan_id', 'page', 'x', 'y', 'label', 'sheet_name', 'workbook_id', 'category_id',
-        'has_area', 'area_radius_x', 'area_radius_y', 'area_color', 'area_shape',
-        'button_color', 'show_description', 'piece_source', 'button_scale',
-        'source_output', 'source_sheet', 'source_revision', 'source_workbook_id', 'descriptions',
-        'button_creator', 'last_maintenance', 'maintenance_interval', 'maintenance_key',
-        'maintenance_unit', 'next_maintenance', 'maintenance_responsibles', 'maintenance_supervisors',
-      ];
       const values = [
         planId, b.page, b.x, b.y, b.label || '', b.sheet || '', b.sheet ? (existingPlan?.workbook_id ?? null) : null, categoryId,
         !!b.has_area, b.area_radius_x ?? null, b.area_radius_y ?? null, b.area_color || 'rgba(59, 130, 246, 0.25)', b.area_shape || 'ellipse',
@@ -348,22 +385,9 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
         creator, lastDate, interval, maintenanceKey,
         unit, nextDue, responsibles ? db.json(responsibles) : null, supervisors ? db.json(supervisors) : null,
       ];
-      if (hasSector) {
-        fields.push('sector_id');
-        values.push(b.sector_id ?? null);
-      }
-      if (hasDefects) {
-        fields.push('maintenance_defects');
-        values.push(db.json(cleanedDefects));
-      }
-      const placeholders = values.map((_, idx) => {
-        const name = fields[idx];
-        if (['category_id', 'maintenance_key'].includes(name)) return `$${idx + 1}::uuid`;
-        if (['last_maintenance', 'next_maintenance'].includes(name)) return `$${idx + 1}::date`;
-        if (['descriptions', 'maintenance_responsibles', 'maintenance_supervisors', 'maintenance_defects'].includes(name)) return `$${idx + 1}::jsonb`;
-        return `$${idx + 1}`;
-      });
-      await tx.unsafe(`INSERT INTO ${model(user, 'pdfmarker')}(${fields.join(',')}) VALUES(${placeholders.join(',')})`, values);
+      if (hasSector) values.push(b.sector_id ?? null);
+      if (hasDefects) values.push(db.json(cleanedDefects));
+      markerRows.push(values);
 
       if (!sameDefects(priorDefects, cleanedDefects) && (cleanedDefects.length || priorDefects.some(row => row.repair_id))) {
         defectChanges.push({
@@ -371,6 +395,17 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
           priorDefects, afterDefects: cleanedDefects,
         });
       }
+    }
+
+    for (let offset = 0; offset < markerRows.length; offset += 50) {
+      const chunk = markerRows.slice(offset, offset + 50);
+      const args = [];
+      const tuples = chunk.map(row => {
+        const base = args.length;
+        args.push(...row);
+        return `(${markerFields.map((name, idx) => castFor(name, base + idx + 1)).join(',')})`;
+      });
+      await tx.unsafe(`INSERT INTO ${model(user, 'pdfmarker')}(${markerFields.join(',')}) VALUES${tuples.join(',')}`, args);
     }
 
     if (tablesReady && defectChanges.length) {

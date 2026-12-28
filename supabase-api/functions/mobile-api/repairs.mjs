@@ -45,11 +45,18 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
     return rows.length > 0;
   }
 
+  const markerColumnsCache = new Map();
+
   async function markerColumns(user, tx) {
+    const schema = tenant(user);
+    const cached = markerColumnsCache.get(schema);
+    if (cached) return cached;
     const rows = await query(tx, `SELECT column_name FROM information_schema.columns
       WHERE table_schema=$1 AND table_name='mobileApp_pdfmarker' AND column_name IN ('sector_id','maintenance_defects')`,
-      [tenant(user)]);
-    return new Set(rows.map(row => row.column_name));
+      [schema]);
+    const result = new Set(rows.map(row => row.column_name));
+    if (result.size === 2) markerColumnsCache.set(schema, result);
+    return result;
   }
 
   const autoSaveColumns = new Set();
@@ -212,16 +219,25 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       ? await tx.unsafe(`SELECT id FROM ${table(tenant(user), 'auth_user')} WHERE username=$1 LIMIT 1`, [op.payload.owner_username])
       : [];
     const ownerUid = ownerRow?.id ?? null;
-    const workbookVersion = `${files.workbook.id}:${revision}`;
-    const mobileBaseState = db.json({
+    const workbookVersion = `${files.workbook.id}:${files.workbook.modifiedTime || revision}`;
+    const baseStatePayload = {
       mobile_workbook: {
         excel_id: files.workbook.id,
-        sha256: op.payload?.files?.workbook?.sha256 || '',
+        sha256: op.payload?.files?.workbook?.sha256 || files.workbook.sha256Checksum || '',
         md5: files.workbook.md5Checksum || op.payload?.files?.workbook?.md5 || '',
         version: workbookVersion,
         modified_time: files.workbook.modifiedTime || '',
       },
-    });
+    };
+    const srcSha = String(files.source?.sha256Checksum || op.payload?.files?.source?.sha256 || '').toLowerCase();
+    const wbSha = String(files.workbook?.sha256Checksum || op.payload?.files?.workbook?.sha256 || '').toLowerCase();
+    if (srcSha && wbSha) {
+      baseStatePayload.drive_checksums = [op.entity, files.source.id, srcSha, files.workbook.id, wbSha];
+    }
+    if (files.source?.version && files.workbook?.version) {
+      baseStatePayload.drive_pair = [op.entity, files.source.id, String(files.source.version), files.workbook.id, String(files.workbook.version)];
+    }
+    const mobileBaseState = db.json(baseStatePayload);
     let planId;
     if (existingPlan) {
       // Preserve cloud_origin only when this row actually has a local PDF source
@@ -268,15 +284,15 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       }
     }
 
-    const resolvedIds = tablesReady
-      ? new Set((await tx.unsafe(`SELECT id::text AS id FROM ${model(user, 'resolveddefect')}`)).map(r => r.id))
-      : new Set();
-    const activeRepairs = tablesReady
-      ? new Map((await tx.unsafe(`SELECT id::text AS id, maintenance_key::text AS maintenance_key FROM ${model(user, 'defectrepair')} WHERE status <> 'done'`)).map(r => [r.id, r]))
-      : new Map();
-    const latestMap = (await hasTable(user, 'mobileApp_latestmaintenance', tx))
-      ? new Map((await tx.unsafe(`SELECT maintenance_key::text AS maintenance_key, performed_on::text AS performed_on FROM ${model(user, 'latestmaintenance')}`)).map(r => [r.maintenance_key, r.performed_on]))
-      : new Map();
+    const hasLatestTable = await hasTable(user, 'mobileApp_latestmaintenance', tx);
+    const [resolvedRows, activeRepairRows, latestRows] = await Promise.all([
+      tablesReady ? tx.unsafe(`SELECT id::text AS id FROM ${model(user, 'resolveddefect')}`) : Promise.resolve([]),
+      tablesReady ? tx.unsafe(`SELECT id::text AS id, maintenance_key::text AS maintenance_key FROM ${model(user, 'defectrepair')} WHERE status <> 'done'`) : Promise.resolve([]),
+      hasLatestTable ? tx.unsafe(`SELECT maintenance_key::text AS maintenance_key, performed_on::text AS performed_on FROM ${model(user, 'latestmaintenance')}`) : Promise.resolve([]),
+    ]);
+    const resolvedIds = new Set(resolvedRows.map(r => r.id));
+    const activeRepairs = new Map(activeRepairRows.map(r => [r.id, r]));
+    const latestMap = new Map(latestRows.map(r => [r.maintenance_key, r.performed_on]));
 
     await tx.unsafe(`DELETE FROM ${model(user, 'pdfmarker')} WHERE plan_id=$1`, [planId]);
 
@@ -422,6 +438,7 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
             editor_id=COALESCE(EXCLUDED.editor_id, ${livePlanTable}.editor_id)`,
         [planId, ownerUid]);
     }
+    return planId;
   }
 
   async function notifyDefects(user, tx, changes) {

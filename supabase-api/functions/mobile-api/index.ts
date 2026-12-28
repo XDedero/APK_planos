@@ -53,12 +53,25 @@ async function verifyPassword(password: string, hash: string) {
   for(let i=0;i<hash.length;i++) difference|=(actual.charCodeAt(i)||0)^hash.charCodeAt(i);
   return difference===0;
 }
+const companyCache=new Map<string,{value:any,expires:number}>();
+const companyInflight=new Map<string,Promise<any>>();
 async function company(companyId: string) {
-  const rows=await q(`SELECT c.*, b.base_color,b.revision AS brand_revision,replace(encode(b.logo_png,'base64'),E'\n','') AS logo_base64
-    FROM ${central("company")} c LEFT JOIN ${central("companybrand")} b ON b.company_id=c.id
-    WHERE c.id=$1::uuid AND c.drive_ready AND c.status IN ('active','pending_storage')`,[companyId]);
-  requireValue(rows.length===1,"La empresa no está habilitada.",403);
-  return rows[0];
+  const cached=companyCache.get(companyId);
+  if(cached && cached.expires>Date.now()) return cached.value;
+  const inflight=companyInflight.get(companyId);
+  if(inflight) return inflight;
+  const promise=(async()=>{
+    const rows=await q(`SELECT c.*, b.base_color,b.revision AS brand_revision,replace(encode(b.logo_png,'base64'),E'\n','') AS logo_base64
+      FROM ${central("company")} c LEFT JOIN ${central("companybrand")} b ON b.company_id=c.id
+      WHERE c.id=$1::uuid AND c.drive_ready AND c.status IN ('active','pending_storage')`,[companyId]);
+    requireValue(rows.length===1,"La empresa no está habilitada.",403);
+    const value=rows[0];
+    companyCache.set(companyId,{value,expires:Date.now()+60_000});
+    return value;
+  })();
+  companyInflight.set(companyId,promise);
+  try { return await promise; }
+  finally { if(companyInflight.get(companyId)===promise) companyInflight.delete(companyId); }
 }
 async function identity(source: string, key: string) {
   let rows: any[]=[];
@@ -113,11 +126,100 @@ async function issueSession(user:any) {
 async function authenticate(req:Request) {
   const token=req.headers.get("Authorization")?.replace(/^Bearer /,"")||"";
   requireValue(/^[a-f0-9]{64}$/.test(token),"Inicia sesión para continuar.",401);
-  const rows=await q('SELECT * FROM app_mobile.sessions WHERE token_hash=$1 AND expires_at>now()',[await digest(token)]);
+  const tokenHash=await digest(token);
+  const rows=await q(`SELECT s.id,s.token_hash,s.refresh_hash,s.source,s.source_key,s.company_id::text,s.credential_signature,s.expires_at,s.refresh_expires_at,
+    CASE s.source
+      WHEN 'owner' THEN o.company_id::text
+      WHEN 'member' THEN m.company_id::text
+      WHEN 'legacy' THEN CASE WHEN u.id IS NOT NULL AND (p.cloud_id IS NULL OR la.is_active) THEN $2::text END
+      WHEN 'shared' THEN sh.company_id_text
+    END AS resolved_company_id,
+    CASE s.source
+      WHEN 'owner' THEN o.rut
+      WHEN 'member' THEN m.rut
+      WHEN 'legacy' THEN COALESCE(la.rut,p.rut)
+      WHEN 'shared' THEN sh.rut
+    END AS rut,
+    CASE s.source
+      WHEN 'owner' THEN o.first_name
+      WHEN 'member' THEN m.first_name
+      WHEN 'legacy' THEN COALESCE(la.first_name,u.first_name)
+      WHEN 'shared' THEN sh.first_name
+    END AS first_name,
+    CASE s.source
+      WHEN 'owner' THEN o.last_name
+      WHEN 'member' THEN m.last_name
+      WHEN 'legacy' THEN COALESCE(la.last_name,u.last_name)
+      WHEN 'shared' THEN sh.last_name
+    END AS last_name,
+    CASE s.source
+      WHEN 'owner' THEN o.password_hash
+      WHEN 'member' THEN m.password_hash
+      WHEN 'legacy' THEN COALESCE(la.password_hash,u.password)
+      WHEN 'shared' THEN sh.password_hash
+    END AS password_hash,
+    CASE s.source
+      WHEN 'owner' THEN 'administrator'
+      WHEN 'member' THEN m.role
+      WHEN 'legacy' THEN COALESCE(la.role,p.role,CASE WHEN u.is_staff THEN 'administrator' ELSE 'viewer' END)
+      WHEN 'shared' THEN sh.role
+    END AS role,
+    CASE s.source
+      WHEN 'owner' THEN 'company_owner'
+      WHEN 'member' THEN 'company_member_'||m.id
+      WHEN 'legacy' THEN u.username
+      WHEN 'shared' THEN sh.username
+    END AS username,
+    CASE s.source
+      WHEN 'owner' THEN true
+      WHEN 'legacy' THEN COALESCE(p.is_primary_administrator,false)
+      ELSE false
+    END AS primary_administrator,
+    CASE s.source
+      WHEN 'owner' THEN true
+      WHEN 'member' THEN COALESCE((to_jsonb(m)->>'can_delete_plans')::boolean,false)
+      WHEN 'legacy' THEN (COALESCE(p.is_primary_administrator,false) OR COALESCE((to_jsonb(p)->>'can_delete_plans')::boolean,false))
+      ELSE false
+    END AS can_delete_plans,
+    CASE WHEN s.source='legacy' THEN u.id END AS tenant_user_id,
+    CASE WHEN s.source='legacy' THEN p.cloud_id END AS cloud_id
+    FROM app_mobile.sessions s
+    LEFT JOIN ${central("companyadminsetup")} o ON s.source='owner' AND o.company_id::text=s.source_key
+    LEFT JOIN ${central("companyaccount")} m ON s.source='member' AND m.id::text=s.source_key
+    LEFT JOIN ${table(CENTRAL,"auth_user")} u ON s.source='legacy' AND u.id::text=s.source_key AND u.is_active
+    LEFT JOIN ${central("userprofile")} p ON s.source='legacy' AND p.user_id=u.id
+    LEFT JOIN app_identity.accounts la ON s.source='legacy' AND la.id=p.cloud_id AND la.is_active
+    LEFT JOIN (
+      SELECT id::text AS id_text,$2::text AS company_id_text,rut,first_name,last_name,password_hash,role,username
+      FROM app_identity.accounts WHERE is_active
+    ) sh ON s.source='shared' AND sh.id_text=s.source_key
+    WHERE s.token_hash=$1 AND s.expires_at>now()`,[tokenHash,LEGACY]);
   requireValue(rows.length===1,"La sesión expiró. Inicia sesión nuevamente.",401);
-  const user=await identity(rows[0].source,rows[0].source_key);
-  requireValue(await digest(user.password_hash)===rows[0].credential_signature,"La cuenta cambió. Inicia sesión nuevamente.",401);
-  return {user,session:rows[0]};
+  const row=rows[0];
+  requireValue(row.resolved_company_id && row.password_hash,"La cuenta ya no está habilitada.",401);
+  requireValue(await digest(row.password_hash)===row.credential_signature,"La cuenta cambió. Inicia sesión nuevamente.",401);
+  const brand=await company(row.resolved_company_id);
+  const user:any={
+    company_id:row.resolved_company_id,
+    rut:row.rut,
+    first_name:row.first_name,
+    last_name:row.last_name,
+    password_hash:row.password_hash,
+    role:row.role,
+    username:row.username,
+    primary_administrator:Boolean(row.primary_administrator),
+    can_delete_plans:Boolean(row.can_delete_plans),
+    ...(row.tenant_user_id!=null?{tenant_user_id:row.tenant_user_id}:{}),
+    ...(row.cloud_id!=null?{cloud_id:row.cloud_id}:{}),
+    company_name:brand.name,
+    base_color:brand.base_color||"",
+    brand_revision:brand.brand_revision||0,
+    logo_base64:brand.logo_base64||"",
+    principal_id:row.source+":"+row.source_key,
+    source:row.source,
+    source_key:row.source_key,
+  };
+  return {user,session:{id:row.id,token_hash:row.token_hash,refresh_hash:row.refresh_hash,source:row.source,source_key:row.source_key,company_id:row.company_id,credential_signature:row.credential_signature,expires_at:row.expires_at,refresh_expires_at:row.refresh_expires_at}};
 }
 async function body(req:Request) {
   requireValue(Number(req.headers.get('content-length')||0)<=2*1024*1024,'La solicitud supera el tamaño permitido.',413);
@@ -296,7 +398,7 @@ async function drive(user:any,path:string,options:RequestInit={}) {
   if(response.status===401) { driveTokens.delete(user.company_id); driveTokenRefreshes.delete(user.company_id); credentialsCache.delete(user.company_id); }
   return response;
 }
-const {projects,projectsWithMeta,project,liveState,setAutoSave,permittedFile}=createProjects({db,q,table,tenant,mirror,requireValue,getPublications:()=>publications,getRepairs:()=>repairs,userId});
+const {projects,projectsWithMeta,project,liveState,setAutoSave,permittedFile,computeMetadataRevision}=createProjects({db,q,table,tenant,mirror,requireValue,getPublications:()=>publications,getRepairs:()=>repairs,userId});
 
 async function editGrants(user:any,id:string,req:Request) {
   const item=(await projects(user)).find((candidate:any)=>candidate.id===id||candidate.projectKey===id);
@@ -582,7 +684,7 @@ const findProject=async(user:any,key:string)=>{
   try { return await project(user,key,{versionOnly:true}); }
   catch(error:any) { if(error?.status===404) return null; throw error; }
 };
-const publications=createPublications({q,db,table,mirror,tenant,project,projects,findProject,canEdit,drive,credentials,requireValue,PublicError,digest,repairs});
+const publications=createPublications({q,db,table,mirror,tenant,project,projects,findProject,canEdit,drive,credentials,requireValue,PublicError,digest,repairs,computeMetadataRevision});
 
 async function administration(user:any,action:string,req:Request) {
   admin(user);

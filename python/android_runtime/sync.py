@@ -763,14 +763,26 @@ def reference_metadata_for(item, *, previous_meta=None, plan=None, manifest=None
     source_meta = item.get('sourceMetadata') or {}
     wb_meta = item.get('workbookMetadata') or {}
     resolved_src_md5 = str(source_md5 or item.get('source_md5') or source_meta.get('md5Checksum') or prev.get('source_md5') or '').lower()
+    resolved_src_sha256 = str(source_meta.get('sha256Checksum') or prev.get('source_sha256') or '').lower()
     resolved_src_size = int(source_size or item.get('source_size') or source_meta.get('size') or prev.get('source_size') or (plan.size if plan else 0) or 0)
     resolved_wb_md5 = str(workbook_md5 or item.get('workbook_md5') or wb_meta.get('md5Checksum') or prev.get('workbook_md5') or '').lower()
     if resolved_src_md5:
         metadata['source_md5'] = resolved_src_md5
+    if resolved_src_sha256:
+        metadata['source_sha256'] = resolved_src_sha256
     if resolved_src_size:
         metadata['source_size'] = resolved_src_size
     if resolved_wb_md5:
         metadata['workbook_md5'] = resolved_wb_md5
+    wb_remote_md5 = str(wb_meta.get('md5Checksum') or '').lower()
+    wb_remote_sha256 = str(wb_meta.get('sha256Checksum') or '').lower()
+    wb_remote_size = int(wb_meta.get('size') or 0)
+    if wb_remote_md5 and wb_remote_sha256 and wb_remote_size > 0:
+        metadata['remote_workbook_info'] = {
+            'size': wb_remote_size, 'md5': wb_remote_md5, 'sha256': wb_remote_sha256,
+        }
+    elif isinstance(prev.get('remote_workbook_info'), dict):
+        metadata['remote_workbook_info'] = dict(prev['remote_workbook_info'])
     local_sheet_hashes = None
     if plan is not None:
         if plan.source:
@@ -780,11 +792,15 @@ def reference_metadata_for(item, *, previous_meta=None, plan=None, manifest=None
             metadata['workbook_revision'] = plan.workbook.revision
             ref = plan.workbook.__dict__.get('content')
             if isinstance(ref, str) and len(Path(ref).stem) == 64:
-                metadata['workbook_sha256'] = Path(ref).stem.lower()
+                sha_hex = Path(ref).stem.lower()
+                metadata['workbook_sha256'] = sha_hex
+                metadata['local_workbook_sha256'] = sha_hex
             local_sheet_hashes = sheet_revisions_for_document(plan.workbook)
             if isinstance(edge_sheet_hashes, dict) and edge_sheet_hashes:
                 metadata['edge_sheet_hashes'] = edge_sheet_hashes
                 metadata['local_sheet_hashes'] = local_sheet_hashes
+    elif prev.get('local_workbook_sha256'):
+        metadata['local_workbook_sha256'] = prev['local_workbook_sha256']
     if manifest is not None:
         metadata['sync_base'] = manifest_sync_snapshot(manifest, sheet_hashes=local_sheet_hashes or {})
     elif plan is not None:

@@ -319,3 +319,17 @@ test('Android Excel picker recovery never jumps to main menu and enters real but
   const sectorsJs = read(path.join(STATIC, 'plan-sectors.js'));
   assert.match(sectorsJs, /event\.pointerType==='touch'\?14:6/);
 });
+
+test('project-workflow.js shows .planproj progress bar on export and uses faster native polling', () => {
+  const wf = read(path.join(STATIC, 'project-workflow.js'));
+  const css = read(path.join(STATIC, 'project-workflow.css'));
+  assert.match(css, /\.plan-export-progress-bar/);
+  assert.match(wf, /planExportBar\.id = 'planExportProgressBar'/);
+  assert.match(wf, /Actualizando \.planproj…/);
+  assert.match(wf, /\.planproj actualizado/);
+  assert.match(wf, /await exportProjectWithProgress\(current\.plan\.export_project_url, current\.plan\.name\)/);
+  assert.match(wf, /exportProjectWithProgress\(local\.export_url, name\)/);
+  assert.match(wf, /const pollDelays = \[250, 400, 650, 950, 1300\];/);
+  assert.match(wf, /const activePollDelays = window\.planosNative \? \[150, 200, 300, 400, 500\] : pollDelays;/);
+  assert.match(wf, /activePollDelays\[Math\.min\(pollIndex\+\+, activePollDelays\.length - 1\)\]/);
+});

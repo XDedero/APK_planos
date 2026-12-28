@@ -307,7 +307,25 @@ def make_fake_cloud(upload_delay=0.0):
             if path == '/publications/begin':
                 key = data['operation_id']
                 state['begins'][key] = data
-                return {'committed': True, 'receipt': state['receipts'][key]} if key in state['receipts'] else {'operation_id': key}
+                if key in state['receipts']:
+                    return {'committed': True, 'receipt': state['receipts'][key]}
+                if data.get('metadata_only'):
+                    receipt = {
+                        'id': 'cloud-pdf-1',
+                        'source': 'cloud-pdf-1',
+                        'workbook': 'cloud-wb-1',
+                        'projectKey': data['project_key'],
+                        'revision': hashlib.sha256(key.encode()).hexdigest(),
+                        'name': data['name'],
+                        'kind': 'pdf',
+                        'files': {
+                            'source': {'size': str(data['files']['source']['size']), 'md5Checksum': data['files']['source']['md5'], 'sha256Checksum': data['files']['source']['sha256']},
+                            'workbook': {'size': str(data['files']['workbook']['size']), 'md5Checksum': data['files']['workbook']['md5'], 'sha256Checksum': data['files']['workbook']['sha256']},
+                        },
+                    }
+                    state['receipts'][key] = receipt
+                    return {'committed': True, 'receipt': receipt}
+                return {'operation_id': key}
             if '/upload/' in path:
                 key = path.split('/')[2]
                 role = path.rsplit('/', 1)[-1]
@@ -339,6 +357,10 @@ def make_fake_cloud(upload_delay=0.0):
                     'revision': hashlib.sha256(key.encode()).hexdigest(),
                     'name': payload['name'],
                     'kind': 'pdf',
+                    'files': {
+                        'source': {'size': str(payload['files']['source']['size']), 'md5Checksum': payload['files']['source']['md5'], 'sha256Checksum': payload['files']['source']['sha256']},
+                        'workbook': {'size': str(payload['files']['workbook']['size']), 'md5Checksum': payload['files']['workbook']['md5'], 'sha256Checksum': payload['files']['workbook']['sha256']},
+                    },
                 }
                 state['receipts'][key] = receipt
                 return receipt

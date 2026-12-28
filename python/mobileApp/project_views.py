@@ -681,6 +681,7 @@ def save_project(request, kind, plan_id):
 
 
 def persist_project(kind, plan, user, *, check_conflict=False, live=False):
+    from django.conf import settings
     from .cloud_save import merge_only_additions, remote_changed_since_base
     from .plan_workbook import materialize_button_sources, organize_project_sheets
     from .terminal_monitor import is_monitor_enabled, queue_saved_project_sync
@@ -688,6 +689,38 @@ def persist_project(kind, plan, user, *, check_conflict=False, live=False):
     layout_changed = materialize_button_sources(plan, user)
     if not live:
         layout_changed = organize_project_sheets(plan, user) or layout_changed
+    if kind == 'pdf' and getattr(settings, 'PLANOS_ANDROID', False):
+        import hashlib
+        import json
+        from .file_content import write_content
+        from .project_service import build_project_manifest
+
+        manifest, document, _ = build_project_manifest(plan)
+        manifest_bytes = json.dumps(manifest, ensure_ascii=False).encode('utf-8')
+        manifest_ref = write_content(manifest_bytes, 'json')
+        workbook_ref = document.__dict__.get('content') or ''
+        if not isinstance(workbook_ref, str) or not workbook_ref:
+            workbook_ref = write_content(bytes(document.content), 'xlsx')
+        wb_stem = Path(workbook_ref).stem.lower()
+        wb_sha256 = wb_stem if len(wb_stem) == 64 else hashlib.sha256(bytes(document.content)).hexdigest()
+        saved = SavedProject.objects.filter(pdf_plan=plan).first() or SavedProject(pdf_plan=plan)
+        saved.name = plan.name
+        saved.content = ''
+        saved.saved_by = user
+        saved._live_snapshot = {
+            'snapshot_format': 'manifest_v1',
+            'manifest_ref': manifest_ref,
+            'workbook_ref': workbook_ref,
+            'workbook_sha256': wb_sha256,
+            'workbook_id': document.pk,
+            'workbook_revision': document.revision,
+            'source_name': plan.source.name if plan.source else '',
+            'source_size': int(plan.size or 0),
+            'pages': list(plan.pages or []),
+        }
+        saved.save()
+        queue_saved_project_sync(kind, plan, b'', saved.saved_at, content_reference='')
+        return saved, layout_changed
     content = export_project(kind, plan)
     if not live and kind == 'pdf' and is_monitor_enabled():
         if merge_only_additions(plan, user, content):
@@ -773,9 +806,17 @@ def project_file(content, name):
 @require_GET
 @api_permissions()
 def download_project(request, kind, plan_id):
+    from .file_content import write_content
+
     plan = get_plan(kind, plan_id)
     try:
-        return project_file(export_project(kind, plan), plan.name)
+        archive = export_project(kind, plan)
+        target = {'pdf_plan' if kind == 'pdf' else 'cad_plan': plan.draft_of_id or plan.pk}
+        SavedProject.objects.filter(**target).update(
+            name=plan.name,
+            content=write_content(archive, 'planproj'),
+        )
+        return project_file(archive, plan.name)
     except (ValidationError, OSError) as exc:
         return error_response(exc)
 
@@ -783,18 +824,20 @@ def download_project(request, kind, plan_id):
 @require_GET
 @api_permissions()
 def download_saved_project(request, saved_id):
+    from .file_content import write_content
+
     saved = get_object_or_404(SavedProject.objects.select_related('cad_plan', 'pdf_plan'), pk=saved_id)
     plan = saved.pdf_plan if saved.pdf_plan_id else saved.cad_plan
     if not can_access_plan(request.user, plan) or not can_access_plan(request.user, plan, 'can_export'):
         return error_response('Su rol no permite exportar este plano.', 403)
     try:
-        reference = saved.__dict__['content']
-        if reference:
-            from .file_content import open_content
-            return FileResponse(open_content(reference), as_attachment=True,
-                                filename=Path(saved.name).stem + '.planproj', content_type='application/zip')
         kind = 'pdf' if saved.pdf_plan_id else 'dxf'
-        return project_file(export_project(kind, plan), saved.name)
+        archive = export_project(kind, plan)
+        SavedProject.objects.filter(pk=saved.pk).update(
+            name=plan.name,
+            content=write_content(archive, 'planproj'),
+        )
+        return project_file(archive, plan.name)
     except (ValidationError, OSError) as exc:
         return error_response(exc)
 

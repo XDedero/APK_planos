@@ -299,8 +299,15 @@ def saved_project(sender, instance, **kwargs):
         'live': bool(getattr(plan, 'auto_save', False)),
         **({'edit_sector_id': sector_id} if sector_id else {}),
         'base_revision': reference.revision if reference else '',
+        'base_metadata_revision': str((reference.metadata or {}).get('metadata_revision') or '') if reference else '',
         'company_id': principal['user']['company_id'], 'principal_id': principal['user']['principal_id'],
     }
+    snap = getattr(instance, '_live_snapshot', None)
+    if isinstance(snap, dict) and snap.get('snapshot_format') == 'manifest_v1':
+        for field in ('snapshot_format', 'manifest_ref', 'workbook_ref', 'workbook_sha256',
+                      'workbook_id', 'workbook_revision', 'source_name', 'source_size', 'pages'):
+            if field in snap:
+                payload[field] = snap[field]
     if getattr(plan, 'auto_save', False):
         queued = PendingOperation.objects.filter(
             entity=key, kind='project', state='pending', attempts=0,

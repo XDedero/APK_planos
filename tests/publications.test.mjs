@@ -338,3 +338,143 @@ test('commit() batches sheets, deduplicates categories, markers, and description
  assert.equal(descInserts.length,1);
  assert.equal(descInserts[0].args.length,10*3);
 });
+
+test('begin() commits metadata_only in a single round-trip when workbook MD5 matches',async()=>{
+ const md5Src='a'.repeat(32);
+ const md5Wb='c'.repeat(32);
+ const shaSrc='b'.repeat(64);
+ const shaWb='d'.repeat(64);
+ const sourceMetadata={id:'pdf_m',size:'4',md5Checksum:md5Src,sha256Checksum:shaSrc,version:'3',appProperties:{associationKey:value.project_key}};
+ const workbookMetadata={id:'wb_m',name:'book.xlsx',size:'4',md5Checksum:md5Wb,sha256Checksum:shaWb,version:'7',modifiedTime:'2026-12-28T03:00:00Z',appProperties:{associationKey:value.project_key}};
+ const existing={id:'pdf_m',source:'pdf_m',workbook:'wb_m',revision:'v1',metadata_revision:'meta_v1',owner_username:'owner',sourceMetadata,workbookMetadata};
+ const executed=[];
+ const tx={unsafe:async(sql,args=[])=>{
+  executed.push({sql,args});
+  if(sql.includes('LEFT JOIN "tenant_a"."workbook_documents"'))return [{drive_file_id:'pdf_m',workbook:'wb_m'}];
+  if(sql.includes('INSERT INTO "tenant_a"."workbook_documents"'))return [{id:11}];
+  if(sql.includes('INSERT INTO "tenant_a"."pdf_plans"'))return [{id:22}];
+  return [];
+ }};
+ const {api,changes}=fixture({
+  tenant:()=>'tenant_a',
+  findProject:async()=>existing,
+  computeMetadataRevision:async()=>'meta_v2',
+  q:async(sql)=>{
+   if(sql.includes('information_schema.tables'))return [{ok:1}];
+   if(sql.includes('FROM "tenant_a"."mobileApp_pdfplan"'))return [{source:'plans/real.pdf',has_saved:true}];
+   return [];
+  },
+  db:{json:v=>v,begin:async cb=>cb(tx)},
+ });
+ const res=await api.begin(user,{...value,base_revision:'v1',base_metadata_revision:'meta_v1',metadata_only:true});
+ assert.equal(res.committed,true);
+ assert.equal(res.receipt.source,'pdf_m');
+ assert.equal(res.receipt.workbook,'wb_m');
+ assert.equal(res.receipt.metadata_revision,'meta_v2');
+ assert.equal(changes.length,0,'metadata_only must not call Drive');
+ assert.ok(executed.some(e=>e.sql.includes("INSERT INTO app_mobile.operations")&&e.sql.includes("'committed'")));
+});
+
+test('begin() metadata_only rejects stale base_metadata_revision or changed remote workbook MD5',async()=>{
+ const sourceMetadata={id:'pdf_m',size:'4',md5Checksum:'a'.repeat(32),appProperties:{associationKey:value.project_key}};
+ const workbookMetadata={id:'wb_m',size:'4',md5Checksum:'c'.repeat(32),appProperties:{associationKey:value.project_key}};
+ const existing={id:'pdf_m',source:'pdf_m',workbook:'wb_m',revision:'v1',metadata_revision:'meta_new',owner_username:'owner',sourceMetadata,workbookMetadata};
+ const {api}=fixture({findProject:async()=>existing});
+ await assert.rejects(
+  api.begin(user,{...value,base_revision:'v1',base_metadata_revision:'meta_old',metadata_only:true}),
+  e=>e.status===409,
+ );
+ const existingDiffWb={...existing,metadata_revision:'meta_v1',workbookMetadata:{...workbookMetadata,md5Checksum:'f'.repeat(32)}};
+ const {api:api2}=fixture({findProject:async()=>existingDiffWb});
+ await assert.rejects(
+  api2.begin(user,{...value,base_revision:'v1',base_metadata_revision:'meta_v1',metadata_only:true}),
+  e=>e.status===409,
+ );
+});
+
+test('begin() metadata_only returns require_workbook for empty PWA stub without inserting operation',async()=>{
+ const sourceMetadata={id:'pdf_stub',size:'4',md5Checksum:'a'.repeat(32),appProperties:{associationKey:value.project_key}};
+ const workbookMetadata={id:'wb_stub',size:'4',md5Checksum:'c'.repeat(32),appProperties:{associationKey:value.project_key}};
+ const existing={id:'pdf_stub',source:'pdf_stub',workbook:'wb_stub',revision:'v1',owner_username:'owner',sourceMetadata,workbookMetadata};
+ const {api,rows}=fixture({
+  tenant:()=>'tenant_a',
+  findProject:async()=>existing,
+  q:async(sql)=>{
+   if(sql.includes('information_schema.tables'))return [{ok:1}];
+   if(sql.includes('FROM "tenant_a"."mobileApp_pdfplan"'))return [{source:'',has_saved:false}];
+   return [];
+  },
+ });
+ const res=await api.begin(user,{...value,base_revision:'v1',metadata_only:true});
+ assert.deepEqual(res,{require_workbook:true});
+ assert.equal(rows.length,0);
+});
+
+test('upload() uses single-shot multipart for <=4MiB and resumable fallback for partial chunks',async()=>{
+ const md5Wb=createHash('md5').update(new Uint8Array([1,2,3,4])).digest('hex');
+ const shaWb=createHash('sha256').update(new Uint8Array([1,2,3,4])).digest('hex');
+ const recentCreatedAt=new Date().toISOString();
+ const opRow={
+  id,company_id:user.company_id,principal_id:user.principal_id,entity:value.project_key,kind:'project',state:'reserved',
+  created_at:recentCreatedAt,
+  payload:{...value,files:{source:value.files.source,workbook:{size:4,md5:md5Wb,sha256:shaWb}},owner_username:'owner',existing:{id:'pdf',source:'pdf',workbook:'wb_1',revision:'v1'}},
+  uploads:{},
+ };
+ let projectCalls=0;
+ const {api,changes}=fixture({
+  q:async(sql,args)=>{
+   if(sql.startsWith('SELECT * FROM app_mobile.operations'))return args[0]===id?[opRow]:[];
+   return [];
+  },
+  project:async()=>{projectCalls++;return opRow.payload.existing;},
+  drive:async(_u,path,opts)=>{
+   changes.push([path,opts]);
+   return new Response(JSON.stringify({id:'wb_1',size:'4',md5Checksum:md5Wb,trashed:false,appProperties:{associationKey:value.project_key}}),{status:200});
+  },
+ });
+ const res=await api.upload(user,id,'workbook',new Request('https://test.invalid',{method:'PUT',headers:{'Content-Range':'bytes 0-3/4'},body:new Uint8Array([1,2,3,4])}));
+ assert.deepEqual(res,{offset:4});
+ assert.equal(projectCalls,0,'Recent reserved operation should skip redundant project(versionOnly) check');
+ assert.equal(changes.length,1);
+ assert.ok(changes[0][0].includes('uploadType=multipart'));
+ assert.equal(changes[0][1].method,'PATCH');
+ const patchBody=await changes[0][1].body.text();
+ assert.ok(patchBody.includes('"associationKey"'));
+
+ // Brand-new file POST must NOT include associationKey until commit().
+ const opNew={...opRow,payload:{...opRow.payload,existing:null},uploads:{}};
+ const {api:apiNew,changes:newChanges}=fixture({
+  q:async(sql,args)=>{
+   if(sql.startsWith('SELECT * FROM app_mobile.operations'))return args[0]===id?[opNew]:[];
+   return [];
+  },
+  drive:async(_u,path,opts)=>{
+   newChanges.push([path,opts]);
+   if(path.includes('/generateIds'))return new Response(JSON.stringify({ids:['wb_new_1']}),{status:200});
+   return new Response(JSON.stringify({id:'wb_new_1',size:'4',md5Checksum:md5Wb,trashed:false,appProperties:{mobileOperation:id}}),{status:200});
+  },
+ });
+ const newRes=await apiNew.upload(user,id,'workbook',new Request('https://test.invalid',{method:'PUT',headers:{'Content-Range':'bytes 0-3/4'},body:new Uint8Array([1,2,3,4])}));
+ assert.deepEqual(newRes,{offset:4});
+ const postCall=newChanges.find(([p])=>p.includes('uploadType=multipart'));
+ assert.ok(postCall&&postCall[1].method==='POST');
+ const postBody=await postCall[1].body.text();
+ assert.equal(postBody.includes('associationKey'),false,'New file upload must omit associationKey until commit()');
+
+ // Partial chunk (first 2 of 4 bytes) must use resumable upload.
+ const opResumable={...opRow,uploads:{}};
+ const {api:apiRes,changes:resChanges}=fixture({
+  q:async(sql,args)=>{
+   if(sql.startsWith('SELECT * FROM app_mobile.operations'))return args[0]===id?[opResumable]:[];
+   return [];
+  },
+  drive:async(_u,path,opts)=>{
+   resChanges.push([path,opts]);
+   if(opts?.method==='PATCH'&&path.includes('uploadType=resumable'))return new Response('{}',{status:200,headers:{location:'https://www.googleapis.com/upload/drive/v3/files/wb_1?uploadType=resumable&upload_id=9'}});
+   return new Response(null,{status:308,headers:{range:'bytes=0-1'}});
+  },
+ });
+ const partialRes=await apiRes.upload(user,id,'workbook',new Request('https://test.invalid',{method:'PUT',headers:{'Content-Range':'bytes 0-1/4'},body:new Uint8Array([1,2])}));
+ assert.deepEqual(partialRes,{offset:2});
+ assert.ok(resChanges[0][0].includes('uploadType=resumable'));
+});

@@ -25,7 +25,10 @@ EDIT_VIEWS = {
     'update_marker', 'delete_marker', 'assign_marker_workbook', 'workbook_save',
     'assign_plan_listing', 'plan_workbook',
 }
-IMMEDIATE_BACKUP_VIEWS = {'create_marker', 'delete_marker'}
+IMMEDIATE_BACKUP_VIEWS = {
+    'create_marker', 'delete_marker', 'plan_sectors', 'update_marker',
+    'button_details', 'update_pdf_plan', 'assign_marker_workbook', 'workbook_save',
+}
 
 
 def target(plan):

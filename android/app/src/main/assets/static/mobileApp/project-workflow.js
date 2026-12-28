@@ -515,9 +515,10 @@
         const statusUrl = `/api/projects/?status=1&${encodeURIComponent(kind)}=${encodeURIComponent(originalId)}`;
         const deadline = Date.now() + 120_000;
         const pollDelays = [250, 400, 650, 950, 1300];
+        const activePollDelays = window.planosNative ? [150, 200, 300, 400, 500] : pollDelays;
         let uploadedSince = 0, pollIndex = 0, errorGraceUntil = 0;
         while (autoSaveJobId === jobId && Date.now() < deadline) {
-            const delayMs = pollDelays[Math.min(pollIndex++, pollDelays.length - 1)];
+            const delayMs = activePollDelays[Math.min(pollIndex++, activePollDelays.length - 1)];
             await new Promise(resolve => setTimeout(resolve, delayMs));
             if (autoSaveJobId !== jobId || active?.plan?.auto_save !== true || absolute) return;
             try {
@@ -1078,6 +1079,105 @@
             if (active === current) status('Plano guardado en la base de datos. Vuelve a abrirlo para cargarlo.');
         }
     });
+    const planExportBar = document.createElement('aside');
+    planExportBar.id = 'planExportProgressBar';
+    planExportBar.className = 'autosave-upload-bar plan-export-progress-bar';
+    planExportBar.hidden = true;
+    planExportBar.setAttribute('role', 'status');
+    planExportBar.setAttribute('aria-live', 'polite');
+    planExportBar.innerHTML = `<div class="autosave-upload-head"><span class="autosave-upload-label"></span><span class="autosave-upload-timer">0,0 s</span></div>
+        <progress class="autosave-upload-progress" max="100" value="15"></progress>
+        <small class="autosave-upload-detail"></small>`;
+    document.body.append(planExportBar);
+    const planExportLabel = planExportBar.querySelector('.autosave-upload-label');
+    const planExportTimerEl = planExportBar.querySelector('.autosave-upload-timer');
+    const planExportProgressEl = planExportBar.querySelector('.autosave-upload-progress');
+    const planExportDetailEl = planExportBar.querySelector('.autosave-upload-detail');
+    let exporting = false, exportJobId = 0, exportTickTimer = null, exportHideTimer = null;
+    function clearExportTimers() {
+        clearInterval(exportTickTimer); exportTickTimer = null;
+        clearTimeout(exportHideTimer); exportHideTimer = null;
+    }
+    async function exportProjectWithProgress(url, planName = '') {
+        if (!url || exporting) return;
+        exporting = true;
+        const jobId = ++exportJobId;
+        clearExportTimers();
+        const startedAt = performance.now();
+        let pct = 15;
+        planExportBar.hidden = false;
+        planExportBar.dataset.state = 'uploading';
+        planExportLabel.textContent = 'Actualizando .planproj…';
+        planExportTimerEl.textContent = '0,0 s';
+        planExportProgressEl.value = pct;
+        planExportDetailEl.textContent = 'Empaquetando plano, botones y Excel…';
+        exportTickTimer = setInterval(() => {
+            if (exportJobId !== jobId) return;
+            planExportTimerEl.textContent = formatElapsed(performance.now() - startedAt);
+            if (pct < 88) {
+                pct = Math.min(88, pct + (pct < 55 ? 7 : 3));
+                planExportProgressEl.value = pct;
+            }
+        }, 100);
+        const stem = String(planName || active?.plan?.name || 'proyecto').replace(/\.[^.]+$/, '').trim() || 'proyecto';
+        const filename = `${stem}.planproj`;
+        try {
+            if (window.planosNative?.bridge) {
+                await window.planosNative.bridge('export', {
+                    url: new URL(url, location.href).href,
+                    name: filename,
+                    mime: 'application/zip',
+                });
+            } else {
+                const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+                if (!response.ok) {
+                    const data = await response.json().catch(() => ({}));
+                    throw new Error(data.error || 'No se pudo generar el archivo .planproj.');
+                }
+                const blob = await response.blob();
+                const blobUrl = URL.createObjectURL(blob);
+                const link = document.createElement('a');
+                link.href = blobUrl;
+                link.download = filename;
+                document.body.append(link);
+                link.click();
+                link.remove();
+                setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+            }
+            if (exportJobId !== jobId) return;
+            clearExportTimers();
+            const elapsed = formatElapsed(performance.now() - startedAt);
+            planExportBar.dataset.state = 'done';
+            planExportLabel.textContent = '.planproj actualizado';
+            planExportTimerEl.textContent = elapsed;
+            planExportProgressEl.value = 100;
+            planExportDetailEl.textContent = `Listo para guardar en ${elapsed}`;
+            exportHideTimer = setTimeout(() => {
+                if (exportJobId === jobId) {
+                    planExportBar.hidden = true;
+                    delete planExportBar.dataset.state;
+                }
+            }, 2600);
+        } catch (error) {
+            if (exportJobId !== jobId) return;
+            clearExportTimers();
+            const elapsed = formatElapsed(performance.now() - startedAt);
+            planExportBar.dataset.state = 'error';
+            planExportLabel.textContent = 'Error al exportar';
+            planExportTimerEl.textContent = elapsed;
+            planExportProgressEl.value = 100;
+            planExportDetailEl.textContent = error?.message || 'No se pudo actualizar el .planproj.';
+            status(error?.message || 'No se pudo actualizar el .planproj.', true);
+            exportHideTimer = setTimeout(() => {
+                if (exportJobId === jobId) {
+                    planExportBar.hidden = true;
+                    delete planExportBar.dataset.state;
+                }
+            }, 5000);
+        } finally {
+            exporting = false;
+        }
+    }
     function download(url) {
         const link = document.createElement('a');
         link.href = url;
@@ -1089,8 +1189,8 @@
     async function exportActive() {
         const current = active;
         if (!current || isBusy()) return;
-        // Export is a download, never an implicit Guardar plano.
-        download(current.plan.export_project_url);
+        // Export builds/refreshes the .planproj on demand, never an implicit Guardar plano.
+        await exportProjectWithProgress(current.plan.export_project_url, current.plan.name);
     }
 
     async function deletePlan(target = active) {
@@ -1654,7 +1754,7 @@
             open.addEventListener('click', () => openLibraryEntry(entry));
             row.append(open);
             if (local?.export_url && local.permissions?.can_export !== false) {
-                row.append(libraryAction('Exportar proyecto', 'bi-download', 'primary', () => download(local.export_url)));
+                row.append(libraryAction('Exportar proyecto', 'bi-download', 'primary', () => exportProjectWithProgress(local.export_url, name)));
             }
             const canDeleteEntry = local
                 ? canDelete(kind, local)

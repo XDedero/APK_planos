@@ -514,5 +514,26 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
     };
   }
 
-  return { projects, projectsWithMeta, project, liveState, setAutoSave, permittedFile };
+  async function computeMetadataRevision(user, tx, { tenantPlanId = null, mirrorPlanId = null } = {}) {
+    const queryFn = (text, args = []) => tx ? tx.unsafe(text, args) : q(text, args);
+    if (tenantPlanId != null) {
+      const tenantSchema = tenant(user);
+      const [row] = await queryFn(
+        `SELECT ${tenantHashExpr(tenantSchema)} AS hash FROM ${table(tenantSchema, 'mobileApp_pdfplan')} p WHERE p.id=$1 LIMIT 1`,
+        [tenantPlanId],
+      );
+      if (row?.hash) return row.hash;
+    }
+    if (mirrorPlanId != null) {
+      const schema = mirror(user);
+      const [row] = await queryFn(
+        `SELECT ${mirrorHashExpr(schema)} AS hash FROM ${table(schema, 'pdf_plans')} p WHERE p.id=$1 LIMIT 1`,
+        [mirrorPlanId],
+      );
+      if (row?.hash) return row.hash;
+    }
+    return '';
+  }
+
+  return { projects, projectsWithMeta, project, liveState, setAutoSave, permittedFile, computeMetadataRevision };
 }

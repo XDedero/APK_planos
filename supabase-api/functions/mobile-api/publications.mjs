@@ -1,8 +1,9 @@
 /* Canonical PDF/XLSX publication. OAuth credentials and upload URLs stay here. */
 import {purgeTenantPlan} from './tenant_cleanup.mjs';
 export function createPublications(d) {
-  const {q,db,table,mirror,tenant,project,projects,findProject,canEdit,drive,credentials,requireValue:check,PublicError,digest,repairs}=d;
+  const {q,db,table,mirror,tenant,project,projects,findProject,canEdit,drive,credentials,requireValue:check,PublicError,digest,repairs,computeMetadataRevision}=d;
   const fields='id,name,size,md5Checksum,sha256Checksum,parents,modifiedTime,version,trashed,appProperties';
+  const MULTIPART_LIMIT=4*1024*1024;
   const uuid=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
   async function metadata(user,id) {
     const r=await drive(user,'/files/'+id+'?fields='+fields);
@@ -61,13 +62,40 @@ export function createPublications(d) {
       existing=listed?await project(user,listed.id,{versionOnly:true}):null;
     }
     if(existing) {
-      check(await canEdit(user,value.project_key,existing.owner_username,value.edit_sector_id),'El permiso de edición cambió. Se conserva tu copia local.',403);
+      const allowed=existing.edit_level!==undefined
+        ?(existing.edit_level==='sector'?Boolean(existing.edit_sector_id)&&existing.edit_sector_id===value.edit_sector_id:existing.edit_level!==null)
+        :await canEdit(user,value.project_key,existing.owner_username,value.edit_sector_id);
+      check(allowed,'El permiso de edición cambió. Se conserva tu copia local.',403);
       check(value.base_revision===existing.revision||value.base_revision===existing.legacy_revision,'El proyecto cambió en la nube. Se conserva tu copia local para revisar los cambios.',409);
+      if(value.base_metadata_revision&&existing.metadata_revision&&value.base_metadata_revision!==existing.metadata_revision) {
+        throw new PublicError('El proyecto cambió en la nube. Se conserva tu copia local para revisar los cambios.',409);
+      }
       check(existing.sourceMetadata.md5Checksum===value.files.source.md5&&Number(existing.sourceMetadata.size)===value.files.source.size,'El PDF original cambió. Importa el nuevo PDF como otro proyecto.',409);
     } else check(!value.base_revision,'El proyecto fue eliminado de la nube. Tu copia local se conserva.',409);
     const owner=existing?(existing.owner_username||'remote-owner-unknown'):user.username;
     check(matchingOwner(value.manifest.owner_username,owner),'El propietario del plano no coincide con su registro.',403);
     const payload={...value,request_hash:fingerprint,owner_username:owner,existing};
+    if(value.metadata_only===true) {
+      check(existing,'El proyecto fue eliminado de la nube. Tu copia local se conserva.',409);
+      check(existing.workbookMetadata&&existing.workbookMetadata.md5Checksum===value.files.workbook.md5&&Number(existing.workbookMetadata.size)===value.files.workbook.size,
+        'El proyecto cambió en la nube. Se conserva tu copia local para revisar los cambios.',409);
+      const schema=tenant?tenant(user):mirror(user);
+      const [hasPdfTbl]=await q("SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_pdfplan'",[schema]);
+      if(hasPdfTbl) {
+        const [hasSavedTbl]=await q("SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_savedproject'",[schema]);
+        const [tenantRow]=await q(`SELECT COALESCE(source,'') AS source${hasSavedTbl?`, EXISTS(SELECT 1 FROM ${table(schema,'mobileApp_savedproject')} sp WHERE sp.pdf_plan_id=p.id) AS has_saved`:', false AS has_saved'}
+          FROM ${table(schema,'mobileApp_pdfplan')} p WHERE cloud_key=$1 OR (cloud_origin=$2 AND draft_of_id IS NULL)
+          ORDER BY (cloud_key=$1) DESC, id DESC LIMIT 1`,[value.project_key,existing.sourceMetadata.id]);
+        if(!tenantRow||(!tenantRow.source&&!tenantRow.has_saved)) {
+          return {require_workbook:true};
+        }
+      }
+      const files={source:existing.sourceMetadata,workbook:existing.workbookMetadata};
+      const revision=await pairRevision(value.project_key,files.source,files.workbook);
+      const op={id:value.operation_id,entity:value.project_key,payload};
+      const receipt=await commitTransaction(user,op,files,revision,{insertCommittedOp:true});
+      return {committed:true,receipt};
+    }
     await reserve(user,value.operation_id,value.project_key,'project',value.base_revision||'',payload);
     return {operation_id:value.operation_id};
   }
@@ -108,14 +136,56 @@ export function createPublications(d) {
       check(await canEdit(user,op.entity,op.payload.owner_username,op.payload.edit_sector_id),'El sector autorizado cambió. Se conserva tu copia local.',403);
     if(existingSource(op,role)||op.uploads[role]?.file)return {offset:declared.size};
     const match=/^bytes (\d+)-(\d+)\/(\d+)$/.exec(req.headers.get('content-range')||'');
-    check(match&&Number(match[3])===declared.size&&Number(match[2])>=Number(match[1])&&Number(match[2])<declared.size&&Number(match[2])-Number(match[1])+1<=1024*1024,'Bloque de subida no válido.');
+    check(match&&Number(match[3])===declared.size&&Number(match[2])>=Number(match[1])&&Number(match[2])<declared.size&&Number(match[2])-Number(match[1])+1<=MULTIPART_LIMIT,'Bloque de subida no válido.');
     const start=Number(match[1]),end=Number(match[2]);
     let state=op.uploads[role]||{};
+    const singleShot=!state.url&&start===0&&end+1===declared.size&&declared.size<=MULTIPART_LIMIT;
+    if(singleShot) {
+      const {folders}=await credentials(user);
+      const existing=op.payload.existing,target=role==='workbook'?existing?.workbook:null;
+      const opAgeMs=op.created_at?Date.now()-Date.parse(op.created_at):NaN;
+      if(existing&&!(Number.isFinite(opAgeMs)&&opAgeMs>=0&&opAgeMs<15000)) {
+        const current=await project(user,existing.id,{versionOnly:true});
+        check(current.revision===existing.revision,'El proyecto cambió antes de iniciar la subida. Se conserva tu copia local.',409);
+      }
+      const bytes=await boundedBody(req,declared.size);
+      let targetId=state.target_id||target;
+      if(!targetId) {
+        const ids=await drive(user,'/files/generateIds?count=1&space=drive&type=files');check(ids.ok,'No se pudo preparar el archivo de destino.',503);
+        targetId=(await ids.json()).ids[0];
+        state.target_id=targetId;await saveUpload(id,role,state);
+      }
+      const stem=op.payload.name.replace(/\.(pdf|xlsx)$/i,'').slice(0,240)||'Plano';
+      const info={
+        name:stem+(role==='source'?'.pdf':'.xlsx'),
+        appProperties:target
+          ?{mobileOperation:id,associationKey:op.entity,localRecordKey:op.entity+(role==='workbook'?'_xlsx':'')}
+          :{mobileOperation:id},
+      };
+      if(!target) {info.id=targetId;info.parents=[role==='source'?folders.pdf:folders.excel];}
+      const mime=role==='source'?'application/pdf':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+      const boundary='planos-'+crypto.randomUUID();
+      const body=new Blob([
+        `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(info)}\r\n--${boundary}\r\nContent-Type: ${mime}\r\n\r\n`,
+        bytes,
+        `\r\n--${boundary}--\r\n`,
+      ]);
+      const r=await drive(user,'https://www.googleapis.com/upload/drive/v3/files'+(target?'/'+target:'')+'?uploadType=multipart&fields='+fields,{
+        method:target?'PATCH':'POST',
+        headers:{'Content-Type':'multipart/related; boundary='+boundary},
+        body,
+      });
+      check(r.ok,'No se pudo completar el bloque de subida. Se reintentará sin perder el documento local.',503);
+      const file=await r.json();check(Number(file.size)===declared.size&&file.md5Checksum===declared.md5,'La verificación del archivo subido no coincide.',409);
+      state={...state,target_id:targetId,file,offset:declared.size};
+      await saveUpload(id,role,state);return {offset:state.offset};
+    }
     if(!state.url) {
       check(start===0,'Consulta el bloque confirmado antes de reanudar.',409);
       const {folders}=await credentials(user);
       const existing=op.payload.existing,target=role==='workbook'?existing?.workbook:null;
-      if(existing) {
+      const opAgeMs=op.created_at?Date.now()-Date.parse(op.created_at):NaN;
+      if(existing&&!(Number.isFinite(opAgeMs)&&opAgeMs>=0&&opAgeMs<15000)) {
         const current=await project(user,existing.id,{versionOnly:true});
         check(current.revision===existing.revision,'El proyecto cambió antes de iniciar la subida. Se conserva tu copia local.',409);
       }
@@ -153,6 +223,105 @@ export function createPublications(d) {
     check(total===length,'El bloque se recibió incompleto.');
     const bytes=new Uint8Array(total);let at=0;for(const value of parts){bytes.set(value,at);at+=value.length;}return bytes;
   }
+  async function commitTransaction(user,op,files,revision,{insertCommittedOp=false}={}) {
+    const m=op.payload.manifest,schema=mirror(user),{folders}=await credentials(user);
+    const receipt={id:files.source.id,projectKey:op.entity,revision,name:op.payload.name,kind:'pdf',files,source:files.source.id,workbook:files.workbook.id,owner_username:op.payload.owner_username};
+    try {
+      await db.begin(async tx=>{
+        await tx.unsafe('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[user.company_id+'/'+op.entity]);
+        const existing=op.payload.existing;
+        const current=await tx.unsafe(`SELECT p.drive_file_id,w.drive_file_id AS workbook FROM ${table(schema,'pdf_plans')} p LEFT JOIN ${table(schema,'workbook_documents')} w ON w.id=p.workbook_id WHERE p.association_key=$1`,[op.entity]);
+        check(!existing||current.some(r=>r.drive_file_id===existing.source&&r.workbook===existing.workbook),'El registro del proyecto cambió durante la subida.',409);
+        const wb=(await tx.unsafe(`INSERT INTO ${table(schema,'workbook_documents')}(company_id,association_key,name,file_format,plan_mode,drive_file_id,drive_folder_id,size_bytes,drive_stream_url,revision,is_motor)
+          VALUES(1,$1,$2,'xlsx',$3,$4,$5,$6,$7,1,false) ON CONFLICT(drive_file_id) DO UPDATE SET name=EXCLUDED.name,association_key=EXCLUDED.association_key,plan_mode=EXCLUDED.plan_mode,size_bytes=EXCLUDED.size_bytes,revision=${table(schema,'workbook_documents')}.revision+1,updated_at=CURRENT_TIMESTAMP RETURNING id`,
+          [op.entity,files.workbook.name,m.workbook_mode,files.workbook.id,folders.excel,op.payload.files.workbook.size,mediaUrl(files.workbook.id)]))[0];
+        const pdf=(await tx.unsafe(`INSERT INTO ${table(schema,'pdf_plans')}(company_id,association_key,name,drive_file_id,drive_folder_id,size_bytes,pages_data,drive_stream_url,drive_preview_url,workbook_id,listing_id,display_settings)
+          VALUES(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb) ON CONFLICT(drive_file_id) DO UPDATE SET name=EXCLUDED.name,association_key=EXCLUDED.association_key,size_bytes=EXCLUDED.size_bytes,pages_data=EXCLUDED.pages_data,workbook_id=EXCLUDED.workbook_id,listing_id=EXCLUDED.listing_id,display_settings=EXCLUDED.display_settings RETURNING id`,
+          [op.entity,op.payload.name,files.source.id,folders.pdf,op.payload.files.source.size,JSON.stringify(op.payload.pages),mediaUrl(files.source.id),'https://drive.google.com/file/d/'+files.source.id+'/preview',wb.id,m.listing?wb.id:null,db.json(m.display_settings||{})]))[0];
+        await tx.unsafe(`DELETE FROM ${table(schema,'plan_workbook_sheets')} WHERE workbook_id=$1`,[wb.id]);
+        for(let offset=0;offset<m.sheets.length;offset+=100) {
+          const chunk=m.sheets.slice(offset,offset+100);
+          const args=[];
+          const tuples=chunk.map(s=>{
+            const base=args.length;
+            args.push(wb.id,s.name,s.is_listing,s.is_primary,!!s.is_protected,s.listing_order,s.origin_uuid||null);
+            return `($${base+1},$${base+2},$${base+3},$${base+4},$${base+5},$${base+6},$${base+7})`;
+          });
+          await tx.unsafe(`INSERT INTO ${table(schema,'plan_workbook_sheets')}(workbook_id,name,is_listing,is_primary,is_protected,listing_order,origin_uuid) VALUES ${tuples.join(',')}`,args);
+        }
+        await tx.unsafe(`LOCK TABLE ${table(schema,'pdf_markers')} IN SHARE ROW EXCLUSIVE MODE`);
+        await tx.unsafe(`SELECT setval(pg_get_serial_sequence($1,'id'),GREATEST(COALESCE((SELECT max(id) FROM ${table(schema,'pdf_markers')}),0)+1,1),false)`,[schema+'.pdf_markers']);
+        await tx.unsafe(`DELETE FROM ${table(schema,'pdf_markers')} WHERE plan_id=$1`,[pdf.id]);
+        await tx.unsafe(`DELETE FROM ${table(schema,'workbook_button_description_refs')} WHERE workbook_id=$1`,[wb.id]);
+        const categoryPairs=new Map();
+        for(const b of m.markers) {
+          if(uuid(b.category_id)&&typeof b.category_name==='string') {
+            const k=`${String(b.category_id).toLowerCase()}|${b.category_name.toLowerCase()}`;
+            if(!categoryPairs.has(k))categoryPairs.set(k,{id:b.category_id,name:b.category_name});
+          }
+        }
+        const catById=new Map(),catByName=new Map();
+        if(categoryPairs.size) {
+          const uniqueCats=[...categoryPairs.values()];
+          const insArgs=[];
+          const insTuples=uniqueCats.map(c=>{const base=insArgs.length;insArgs.push(c.id,c.name);return `($${base+1}::uuid,$${base+2})`;});
+          await tx.unsafe(`INSERT INTO ${table(schema,'button_categories')}(id,name) VALUES ${insTuples.join(',')} ON CONFLICT DO NOTHING`,insArgs);
+          const ids=[...new Set(uniqueCats.map(c=>c.id))];
+          const names=[...new Set(uniqueCats.map(c=>c.name.toLowerCase()))];
+          const foundCats=await tx.unsafe(`SELECT id::text AS id, lower(name) AS lname FROM ${table(schema,'button_categories')} WHERE id = ANY($1::uuid[]) OR lower(name) = ANY($2::text[])`,[ids,names]);
+          for(const row of foundCats) {
+            if(row?.id)catById.set(String(row.id).toLowerCase(),row.id);
+            if(typeof row?.lname==='string')catByName.set(row.lname.toLowerCase(),row.id);
+          }
+        }
+        const descRefs=[];
+        for(let offset=0;offset<m.markers.length;offset+=100) {
+          const chunk=m.markers.slice(offset,offset+100);
+          const args=[];
+          const tuples=chunk.map((b,ci)=>{
+            const index=offset+ci;
+            let category=null;
+            if(uuid(b.category_id)&&typeof b.category_name==='string') {
+              category=catById.get(String(b.category_id).toLowerCase())||catByName.get(b.category_name.toLowerCase())||null;
+            }
+            if(b.descriptions?.length)descRefs.push([wb.id,index,'drive:'+files.workbook.id+'#markers/'+index+'/descriptions']);
+            const base=args.length;
+            args.push(pdf.id,b.page,b.x,b.y,b.label||'',b.sheet,b.sheet?wb.id:null,category,!!b.has_area,b.area_radius_x??null,b.area_radius_y??null,b.area_color||'rgba(59, 130, 246, 0.25)',b.area_shape||'ellipse',b.button_color||'',!!b.show_description,!!b.piece_source,b.button_scale??1);
+            return `($${base+1},$${base+2},$${base+3},$${base+4},$${base+5},$${base+6},$${base+7},$${base+8}::uuid,$${base+9},$${base+10},$${base+11},$${base+12},$${base+13},$${base+14},$${base+15},$${base+16},$${base+17})`;
+          });
+          await tx.unsafe(`INSERT INTO ${table(schema,'pdf_markers')}(plan_id,page,x,y,label,sheet_name,workbook_id,category_id,has_area,area_radius_x,area_radius_y,area_color,area_shape,button_color,show_description,piece_source,button_scale) VALUES ${tuples.join(',')}`,args);
+        }
+        for(let offset=0;offset<descRefs.length;offset+=200) {
+          const chunk=descRefs.slice(offset,offset+200);
+          const args=[];
+          const tuples=chunk.map(ref=>{const base=args.length;args.push(ref[0],ref[1],ref[2]);return `($${base+1},$${base+2},$${base+3})`;});
+          await tx.unsafe(`INSERT INTO ${table(schema,'workbook_button_description_refs')}(workbook_id,button_index,description_ref) VALUES ${tuples.join(',')}`,args);
+        }
+        await tx.unsafe(`INSERT INTO ${table(schema,'saved_projects')}(company_id,association_key,name,pdf_plan_id,workbook_id,pdf_drive_file_id,excel_drive_file_id) VALUES(1,$1,$2,$3,$4,$5,$6)
+          ON CONFLICT(company_id,association_key) DO UPDATE SET name=EXCLUDED.name,pdf_plan_id=EXCLUDED.pdf_plan_id,workbook_id=EXCLUDED.workbook_id,pdf_drive_file_id=EXCLUDED.pdf_drive_file_id,excel_drive_file_id=EXCLUDED.excel_drive_file_id,saved_at=CURRENT_TIMESTAMP`,[op.entity,op.payload.name,pdf.id,wb.id,files.source.id,files.workbook.id]);
+        await tx.unsafe(`DELETE FROM ${table(schema,'pdf_plans')} WHERE association_key=$1 AND id<>$2`,[op.entity,pdf.id]);
+        let tenantPlanId=null;
+        if(repairs) tenantPlanId=await repairs.syncPublishedProject(user,tx,op,files,revision);
+        if(computeMetadataRevision) {
+          const metaRev=await computeMetadataRevision(user,tx,{tenantPlanId,mirrorPlanId:pdf.id});
+          if(metaRev) receipt.metadata_revision=metaRev;
+        }
+        await tx.unsafe(`INSERT INTO app_mobile.projects(company_id,project_key,revision,name,kind,owner_username,manifest,files) VALUES($1::uuid,$2,$3::uuid,$4,'pdf',$5,$6::jsonb,$7::jsonb)
+          ON CONFLICT(company_id,project_key) DO UPDATE SET revision=EXCLUDED.revision,name=EXCLUDED.name,manifest=EXCLUDED.manifest,files=EXCLUDED.files,updated_at=now(),deleted_at=NULL`,[user.company_id,op.entity,crypto.randomUUID(),op.payload.name,op.payload.owner_username,db.json(m),db.json(files)]);
+        if(insertCommittedOp) {
+          await tx.unsafe("UPDATE app_mobile.operations SET state='conflict' WHERE company_id=$1::uuid AND entity=$2 AND expires_at<now() AND state IN ('reserved','uploaded')",[user.company_id,op.entity]);
+          await tx.unsafe("INSERT INTO app_mobile.operations(id,company_id,principal_id,entity,kind,base_revision,payload,state,receipt) VALUES($1::uuid,$2::uuid,$3,$4,'project',$5,$6::jsonb,'committed',$7::jsonb)",
+            [op.id,user.company_id,user.principal_id,op.entity,op.payload.base_revision||'',db.json(op.payload),db.json(receipt)]);
+        } else {
+          await tx.unsafe("UPDATE app_mobile.operations SET state='committed',receipt=$2::jsonb WHERE id=$1::uuid",[op.id,db.json(receipt)]);
+        }
+      });
+    } catch(error) {
+      if(insertCommittedOp&&error.code==='23505')throw new PublicError('Este proyecto tiene otra operación en curso. Se reintentará automáticamente.',423);
+      throw error;
+    }
+    return receipt;
+  }
   async function commit(user,value) {
     const op=await ownedOperation(user,value.operation_id);if(op.state==='committed')return op.receipt;
     check(op.kind==='project','Tipo de operación no válido.');
@@ -161,7 +330,16 @@ export function createPublications(d) {
     await Promise.all(['source','workbook'].map(async role=>{
       const uploaded=existingSource(op,role)||op.uploads[role]?.file;
       check(uploaded,'La transferencia todavía no está completa.',409);
-      const f=await metadata(user,uploaded.id),expected=op.payload.files[role];
+      const expected=op.payload.files[role];
+      const alreadyVerified=Boolean(
+        op.payload.existing
+        && !uploaded.trashed
+        && Number(uploaded.size)===expected.size
+        && uploaded.md5Checksum===expected.md5
+        && uploaded.appProperties?.associationKey===op.entity
+      );
+      if(alreadyVerified) {files[role]=uploaded;return;}
+      const f=await metadata(user,uploaded.id);
       check(!f.trashed&&Number(f.size)===expected.size&&f.md5Checksum===expected.md5,'El archivo cambió durante la publicación. Tu copia local se conserva.',409);
       files[role]=f;
     }));
@@ -173,88 +351,8 @@ export function createPublications(d) {
         check(r.ok,'No se pudo confirmar la asociación de los archivos. Se reintentará.',503);files[role]=await r.json();
       }
     }));
-    const m=op.payload.manifest,schema=mirror(user),{folders}=await credentials(user);
     const revision=await pairRevision(op.entity,files.source,files.workbook);
-    const receipt={id:files.source.id,projectKey:op.entity,revision,name:op.payload.name,kind:'pdf',files,source:files.source.id,workbook:files.workbook.id,owner_username:op.payload.owner_username};
-    await db.begin(async tx=>{
-      await tx.unsafe('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[user.company_id+'/'+op.entity]);
-      const existing=op.payload.existing;
-      const current=await tx.unsafe(`SELECT p.drive_file_id,w.drive_file_id AS workbook FROM ${table(schema,'pdf_plans')} p LEFT JOIN ${table(schema,'workbook_documents')} w ON w.id=p.workbook_id WHERE p.association_key=$1`,[op.entity]);
-      check(!existing||current.some(r=>r.drive_file_id===existing.source&&r.workbook===existing.workbook),'El registro del proyecto cambió durante la subida.',409);
-      const wb=(await tx.unsafe(`INSERT INTO ${table(schema,'workbook_documents')}(company_id,association_key,name,file_format,plan_mode,drive_file_id,drive_folder_id,size_bytes,drive_stream_url,revision,is_motor)
-        VALUES(1,$1,$2,'xlsx',$3,$4,$5,$6,$7,1,false) ON CONFLICT(drive_file_id) DO UPDATE SET name=EXCLUDED.name,association_key=EXCLUDED.association_key,plan_mode=EXCLUDED.plan_mode,size_bytes=EXCLUDED.size_bytes,revision=${table(schema,'workbook_documents')}.revision+1,updated_at=CURRENT_TIMESTAMP RETURNING id`,
-        [op.entity,files.workbook.name,m.workbook_mode,files.workbook.id,folders.excel,op.payload.files.workbook.size,mediaUrl(files.workbook.id)]))[0];
-      const pdf=(await tx.unsafe(`INSERT INTO ${table(schema,'pdf_plans')}(company_id,association_key,name,drive_file_id,drive_folder_id,size_bytes,pages_data,drive_stream_url,drive_preview_url,workbook_id,listing_id,display_settings)
-        VALUES(1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb) ON CONFLICT(drive_file_id) DO UPDATE SET name=EXCLUDED.name,association_key=EXCLUDED.association_key,size_bytes=EXCLUDED.size_bytes,pages_data=EXCLUDED.pages_data,workbook_id=EXCLUDED.workbook_id,listing_id=EXCLUDED.listing_id,display_settings=EXCLUDED.display_settings RETURNING id`,
-        [op.entity,op.payload.name,files.source.id,folders.pdf,op.payload.files.source.size,JSON.stringify(op.payload.pages),mediaUrl(files.source.id),'https://drive.google.com/file/d/'+files.source.id+'/preview',wb.id,m.listing?wb.id:null,db.json(m.display_settings||{})]))[0];
-      await tx.unsafe(`DELETE FROM ${table(schema,'plan_workbook_sheets')} WHERE workbook_id=$1`,[wb.id]);
-      for(let offset=0;offset<m.sheets.length;offset+=100) {
-        const chunk=m.sheets.slice(offset,offset+100);
-        const args=[];
-        const tuples=chunk.map(s=>{
-          const base=args.length;
-          args.push(wb.id,s.name,s.is_listing,s.is_primary,!!s.is_protected,s.listing_order,s.origin_uuid||null);
-          return `($${base+1},$${base+2},$${base+3},$${base+4},$${base+5},$${base+6},$${base+7})`;
-        });
-        await tx.unsafe(`INSERT INTO ${table(schema,'plan_workbook_sheets')}(workbook_id,name,is_listing,is_primary,is_protected,listing_order,origin_uuid) VALUES ${tuples.join(',')}`,args);
-      }
-      await tx.unsafe(`LOCK TABLE ${table(schema,'pdf_markers')} IN SHARE ROW EXCLUSIVE MODE`);
-      await tx.unsafe(`SELECT setval(pg_get_serial_sequence($1,'id'),GREATEST(COALESCE((SELECT max(id) FROM ${table(schema,'pdf_markers')}),0)+1,1),false)`,[schema+'.pdf_markers']);
-      await tx.unsafe(`DELETE FROM ${table(schema,'pdf_markers')} WHERE plan_id=$1`,[pdf.id]);
-      await tx.unsafe(`DELETE FROM ${table(schema,'workbook_button_description_refs')} WHERE workbook_id=$1`,[wb.id]);
-      const categoryPairs=new Map();
-      for(const b of m.markers) {
-        if(uuid(b.category_id)&&typeof b.category_name==='string') {
-          const k=`${String(b.category_id).toLowerCase()}|${b.category_name.toLowerCase()}`;
-          if(!categoryPairs.has(k))categoryPairs.set(k,{id:b.category_id,name:b.category_name});
-        }
-      }
-      const catById=new Map(),catByName=new Map();
-      if(categoryPairs.size) {
-        const uniqueCats=[...categoryPairs.values()];
-        const insArgs=[];
-        const insTuples=uniqueCats.map(c=>{const base=insArgs.length;insArgs.push(c.id,c.name);return `($${base+1}::uuid,$${base+2})`;});
-        await tx.unsafe(`INSERT INTO ${table(schema,'button_categories')}(id,name) VALUES ${insTuples.join(',')} ON CONFLICT DO NOTHING`,insArgs);
-        const ids=[...new Set(uniqueCats.map(c=>c.id))];
-        const names=[...new Set(uniqueCats.map(c=>c.name.toLowerCase()))];
-        const foundCats=await tx.unsafe(`SELECT id::text AS id, lower(name) AS lname FROM ${table(schema,'button_categories')} WHERE id = ANY($1::uuid[]) OR lower(name) = ANY($2::text[])`,[ids,names]);
-        for(const row of foundCats) {
-          if(row?.id)catById.set(String(row.id).toLowerCase(),row.id);
-          if(typeof row?.lname==='string')catByName.set(row.lname.toLowerCase(),row.id);
-        }
-      }
-      const descRefs=[];
-      for(let offset=0;offset<m.markers.length;offset+=100) {
-        const chunk=m.markers.slice(offset,offset+100);
-        const args=[];
-        const tuples=chunk.map((b,ci)=>{
-          const index=offset+ci;
-          let category=null;
-          if(uuid(b.category_id)&&typeof b.category_name==='string') {
-            category=catById.get(String(b.category_id).toLowerCase())||catByName.get(b.category_name.toLowerCase())||null;
-          }
-          if(b.descriptions?.length)descRefs.push([wb.id,index,'drive:'+files.workbook.id+'#markers/'+index+'/descriptions']);
-          const base=args.length;
-          args.push(pdf.id,b.page,b.x,b.y,b.label||'',b.sheet,b.sheet?wb.id:null,category,!!b.has_area,b.area_radius_x??null,b.area_radius_y??null,b.area_color||'rgba(59, 130, 246, 0.25)',b.area_shape||'ellipse',b.button_color||'',!!b.show_description,!!b.piece_source,b.button_scale??1);
-          return `($${base+1},$${base+2},$${base+3},$${base+4},$${base+5},$${base+6},$${base+7},$${base+8}::uuid,$${base+9},$${base+10},$${base+11},$${base+12},$${base+13},$${base+14},$${base+15},$${base+16},$${base+17})`;
-        });
-        await tx.unsafe(`INSERT INTO ${table(schema,'pdf_markers')}(plan_id,page,x,y,label,sheet_name,workbook_id,category_id,has_area,area_radius_x,area_radius_y,area_color,area_shape,button_color,show_description,piece_source,button_scale) VALUES ${tuples.join(',')}`,args);
-      }
-      for(let offset=0;offset<descRefs.length;offset+=200) {
-        const chunk=descRefs.slice(offset,offset+200);
-        const args=[];
-        const tuples=chunk.map(ref=>{const base=args.length;args.push(ref[0],ref[1],ref[2]);return `($${base+1},$${base+2},$${base+3})`;});
-        await tx.unsafe(`INSERT INTO ${table(schema,'workbook_button_description_refs')}(workbook_id,button_index,description_ref) VALUES ${tuples.join(',')}`,args);
-      }
-      await tx.unsafe(`INSERT INTO ${table(schema,'saved_projects')}(company_id,association_key,name,pdf_plan_id,workbook_id,pdf_drive_file_id,excel_drive_file_id) VALUES(1,$1,$2,$3,$4,$5,$6)
-        ON CONFLICT(company_id,association_key) DO UPDATE SET name=EXCLUDED.name,pdf_plan_id=EXCLUDED.pdf_plan_id,workbook_id=EXCLUDED.workbook_id,pdf_drive_file_id=EXCLUDED.pdf_drive_file_id,excel_drive_file_id=EXCLUDED.excel_drive_file_id,saved_at=CURRENT_TIMESTAMP`,[op.entity,op.payload.name,pdf.id,wb.id,files.source.id,files.workbook.id]);
-      await tx.unsafe(`DELETE FROM ${table(schema,'pdf_plans')} WHERE association_key=$1 AND id<>$2`,[op.entity,pdf.id]);
-      if(repairs) await repairs.syncPublishedProject(user,tx,op,files,revision);
-      await tx.unsafe(`INSERT INTO app_mobile.projects(company_id,project_key,revision,name,kind,owner_username,manifest,files) VALUES($1::uuid,$2,$3::uuid,$4,'pdf',$5,$6::jsonb,$7::jsonb)
-        ON CONFLICT(company_id,project_key) DO UPDATE SET revision=EXCLUDED.revision,name=EXCLUDED.name,manifest=EXCLUDED.manifest,files=EXCLUDED.files,updated_at=now(),deleted_at=NULL`,[user.company_id,op.entity,crypto.randomUUID(),op.payload.name,op.payload.owner_username,db.json(m),db.json(files)]);
-      await tx.unsafe("UPDATE app_mobile.operations SET state='committed',receipt=$2::jsonb WHERE id=$1::uuid",[op.id,db.json(receipt)]);
-    });
-    return receipt;
+    return commitTransaction(user,op,files,revision);
   }
   async function remove(user,id,value) {
     check(uuid(value.operation_id),'Identificación de eliminación no válida.');

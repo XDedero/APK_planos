@@ -45,7 +45,16 @@ with tempfile.TemporaryDirectory(prefix='planos-publication-') as temporary:
                     key=data['operation_id'];assert data['protocol']==2 and set(data['files'])=={'source','workbook'}
                     if key in begins:assert begins[key]==data,'A retry changed the immutable upload bytes'
                     begins[key]=data
-                    return {'committed':True,'receipt':receipts[key]} if key in receipts else {'operation_id':key}
+                    if key in receipts:return {'committed':True,'receipt':receipts[key]}
+                    if data.get('metadata_only'):
+                        receipt={'id':'test-cloud-source','source':'test-cloud-source','workbook':'test-cloud-workbook',
+                                 'projectKey':data['project_key'],'revision':hashlib.sha256(key.encode()).hexdigest(),
+                                 'name':data['name'],'kind':'pdf',
+                                 'files':{'source':{'size':str(data['files']['source']['size']),'md5Checksum':data['files']['source']['md5'],'sha256Checksum':data['files']['source']['sha256']},
+                                          'workbook':{'size':str(data['files']['workbook']['size']),'md5Checksum':data['files']['workbook']['md5'],'sha256Checksum':data['files']['workbook']['sha256']}}}
+                        receipts[key]=receipt
+                        return {'committed':True,'receipt':receipt}
+                    return {'operation_id':key}
                 if '/upload/' in path:
                     key=path.split('/')[2];role=path.rsplit('/',1)[-1]
                     project_key=begins[key]['project_key']
@@ -68,7 +77,9 @@ with tempfile.TemporaryDirectory(prefix='planos-publication-') as temporary:
                     published_sources[payload['project_key']]=source
                     receipt={'id':'test-cloud-source','source':'test-cloud-source','workbook':'test-cloud-workbook',
                              'projectKey':payload['project_key'],'revision':hashlib.sha256(key.encode()).hexdigest(),
-                             'name':payload['name'],'kind':'pdf'}
+                             'name':payload['name'],'kind':'pdf',
+                             'files':{'source':{'size':str(payload['files']['source']['size']),'md5Checksum':payload['files']['source']['md5'],'sha256Checksum':payload['files']['source']['sha256']},
+                                      'workbook':{'size':str(payload['files']['workbook']['size']),'md5Checksum':payload['files']['workbook']['md5'],'sha256Checksum':payload['files']['workbook']['sha256']}}}
                     receipts[key]=receipt;return receipt
                 raise AssertionError(path)
         with patch('android_runtime.publication.SessionClient',FakeClient):
@@ -100,7 +111,8 @@ with tempfile.TemporaryDirectory(prefix='planos-publication-') as temporary:
             started=threading.Event();release=threading.Event();result=[]
             original=FakeClient.request
             def delayed(self,path,data=None,**kwargs):
-                if path=='/publications/commit':started.set();assert release.wait(15)
+                if path=='/publications/commit' or (path=='/publications/begin' and (data or {}).get('metadata_only')):
+                    started.set();assert release.wait(15)
                 return original(self,path,data,**kwargs)
             def run():
                 try:result.append(publication.synchronize(work))

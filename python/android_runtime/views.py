@@ -840,9 +840,8 @@ def open_project(request,pdf_id):
                         )
                         saved_row = SavedProject.objects.filter(pdf_plan=plan).first()
                         if saved_row is not None:
-                            from mobileApp.project_service import export_project
                             saved_row.name = plan.name
-                            saved_row.content = export_project('pdf', plan)
+                            saved_row.content = ''
                             saved_row.saved_at = timezone.now()
                             saved_row.cloud_status = 'synced'
                             saved_row.cloud_error = ''

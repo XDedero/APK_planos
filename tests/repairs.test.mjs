@@ -90,6 +90,7 @@ function createHarness() {
         cloud_key: args[4], cloud_origin: '', cloud_workbook_version: args[5],
         owner_username: args[6], display_settings: args[7], sectors: args[8],
         auto_save: hasAutoSave ? Boolean(args[9]) : false,
+        cloud_base_state: hasAutoSave ? args[10] : args[9],
         source: '', has_saved: false,
         draft_of_id: null,
       };
@@ -775,4 +776,32 @@ test('syncPublishedProject deduplicates categories and batches mobileApp_pdfmark
   assert.equal(markerInserts.length, 1);
   assert.equal(state.pdfmarkers.length, 10);
   assert.ok(state.pdfmarkers.every(m => m.category_id === catId));
+});
+
+test('syncPublishedProject writes drive_checksums, drive_pair, and modifiedTime-based cloud_workbook_version', async () => {
+  const {state, db, repairs} = createHarness();
+  const manifest = {
+    format: 'motor-plan-project', version: 3, kind: 'pdf', name: 'Drive Meta Plan',
+    owner_username: 'company_owner', auto_save: true, sectors: [], display_settings: {}, markers: [],
+  };
+  const op = {
+    entity: 'project_drive_meta',
+    payload: {
+      name: 'Drive Meta Plan', owner_username: 'company_owner', manifest,
+      pages: [{width: 600, height: 800}],
+      files: {
+        source: {size: 100, sha256: 'a'.repeat(64)},
+        workbook: {size: 200, sha256: 'b'.repeat(64), md5: 'c'.repeat(32)},
+      },
+    },
+  };
+  const files = {
+    source: {id: 'pdf_dm', version: '11', sha256Checksum: 'A'.repeat(64)},
+    workbook: {id: 'wb_dm', version: '22', sha256Checksum: 'B'.repeat(64), md5Checksum: 'C'.repeat(32), modifiedTime: '2026-12-28T04:00:00Z'},
+  };
+  await db.begin(tx => repairs.syncPublishedProject(ownerUser, tx, op, files, 'rev_dm'));
+  assert.equal(state.pdfplans[0].cloud_workbook_version, 'wb_dm:2026-12-28T04:00:00Z');
+  assert.deepEqual(state.pdfplans[0].cloud_base_state.drive_checksums, ['project_drive_meta', 'pdf_dm', 'a'.repeat(64), 'wb_dm', 'b'.repeat(64)]);
+  assert.deepEqual(state.pdfplans[0].cloud_base_state.drive_pair, ['project_drive_meta', 'pdf_dm', '11', 'wb_dm', '22']);
+  assert.equal(state.pdfplans[0].cloud_base_state.mobile_workbook.version, 'wb_dm:2026-12-28T04:00:00Z');
 });

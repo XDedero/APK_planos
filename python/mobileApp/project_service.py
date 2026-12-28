@@ -101,13 +101,12 @@ def build_project_manifest(plan, *, document=None):
     from .button_descriptions import TemplateReader, snapshot_details
     from .display_settings import clean_display
     from .maintenance import export_schedule
-    from .plan_workbook import ensure_workbook
-    from .xlsx_package import sheet_names
+    from .plan_workbook import _cached_sheet_names, ensure_workbook
 
     if document is None:
         document = ensure_workbook(plan)
     indexed = {row.name: row for row in document.plan_sheets.all()}
-    rows = [indexed[name] for name in sheet_names(document.content) if name in indexed]
+    rows = [indexed[name] for name in _cached_sheet_names(document) if name in indexed]
     marker_rows = list(plan.markers.select_related('category').order_by('pk'))
     if any(item.show_description or item.descriptions is not None for item in marker_rows):
         with TemplateReader(document) as reader:

@@ -321,3 +321,10 @@ test('index.ts wires ensureCompanyOwner, ensureWorkspaceUser, and publications l
   assert.match(indexSrc, /createInbox\(\{[^}]*ensureCompanyOwner/);
   assert.match(indexSrc, /createPublications\(\{[^}]*liveState/);
 });
+
+test('inbox snapshot guards jsonb_array_length against non-array legacy drive_images', () => {
+  const inboxSrc = fs.readFileSync(path.join(ROOT, 'supabase-api/functions/mobile-api/inbox.mjs'), 'utf8');
+  assert.doesNotMatch(inboxSrc, /,\s*jsonb_array_length\(drive_images\)/);
+  assert.match(inboxSrc, /CASE WHEN jsonb_typeof\(drive_images\) = 'array' THEN jsonb_array_length\(drive_images\) ELSE 0 END AS photos/);
+  assert.doesNotMatch(inboxSrc, /JSON\.stringify\(ids\)/);
+});

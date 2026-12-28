@@ -74,8 +74,8 @@
               <textarea id="description-{{ item.pk }}" class="form-control mb-2" name="description" rows="3" maxlength="2000"></textarea>
               <label for="images-{{ item.pk }}" class="form-label">Imágenes (opcional)</label>
               <input type="file" id="images-{{ item.pk }}" class="form-control" name="images" multiple
-                     accept="image/jpeg,image/png,image/webp" aria-describedby="image-help-{{ item.pk }}">
-              <p id="image-help-{{ item.pk }}" class="form-text mt-1">Hasta 3 imágenes JPG, PNG o WebP de 5 MB cada una.</p>
+                     accept="image/*" aria-describedby="image-help-{{ item.pk }}">
+              <p id="image-help-{{ item.pk }}" class="form-text mt-1">Hasta 3 imágenes (hasta 25 MB cada una).</p>
               {% include 'mobileApp/spare_part_picker_field.html' with category_id=item.button_category_id category_name=item.button_category_name %}
               <button type="submit" class="btn btn-primary btn-sm">Enviar a revisión</button>
             </form>

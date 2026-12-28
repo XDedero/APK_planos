@@ -477,7 +477,22 @@ function createHarness() {
         const op = state.operations.get(args[0]);
         return op && op.company_id === args[1] && op.principal_id === args[2] ? [op] : [];
       }
+      if (s.startsWith("UPDATE app_mobile.operations SET state='conflict'")) {
+        for (const op of state.operations.values()) {
+          if (op.entity === args[1] && op.kind === 'repair_report' && ['reserved', 'uploaded'].includes(op.state) && op.principal_id === args[2]) {
+            op.state = 'conflict';
+          }
+        }
+        return [];
+      }
       if (s.startsWith('INSERT INTO app_mobile.operations')) {
+        for (const existing of state.operations.values()) {
+          if (existing.entity === args[3] && ['reserved', 'uploaded'].includes(existing.state)) {
+            const err = new Error('duplicate live operation');
+            err.code = '23505';
+            throw err;
+          }
+        }
         state.operations.set(args[0], {
           id: args[0], company_id: args[1], principal_id: args[2], entity: args[3], kind: 'repair_report',
           base_revision: args[4], payload: structuredClone(args[5]), state: 'reserved',
@@ -999,4 +1014,36 @@ test('syncPublishedProject creates due alerts, purges removed non-repair defects
   assert.equal(state.repairs.length, 0);
   assert.ok(state.resolved.has(repId));
   assert.equal(state.latest.has(mkDue), false);
+});
+
+test('repairs.reserve cancels prior unfinished op by same user for retry and repairs.upload accepts relaxed JPEG', async () => {
+  const {state, repairs} = createHarness();
+  state.repairs.push({
+    id: REPAIR_ID, maintenance_key: MAINT_KEY, plan_key: 'plan-1', plan_name: 'Planta',
+    button_name: 'Bomba 1', piece: 'Sello', defect: 'Fuga',
+    assigned_by_id: 1, assignee_id: 3, assigner_name: 'Owner Uno', assignee_name: 'Trabajador Tres',
+    status: 'open', attempt: 0, performed_on: null, title: '', description: '',
+    maintenance_title: '', maintenance_description: '', maintenance_result: '',
+    repair_feedback: '', maintenance_feedback: '',
+  });
+  const op2 = '99999999-9999-4999-8999-999999999999';
+  await repairs.reserve(workerUser, 3, REPAIR_ID, {
+    operation_id: OP_ID, attempt: 0, title: 'Intento 1', description: 'Ok', performed_on: '2026-12-07',
+    full_maintenance: false, photos: [{maintenance: false}],
+  });
+  // Retry with a new operation_id by the same worker must NOT throw 423.
+  await repairs.reserve(workerUser, 3, REPAIR_ID, {
+    operation_id: op2, attempt: 0, title: 'Intento 2', description: 'Ok 2', performed_on: '2026-12-07',
+    full_maintenance: false, photos: [{maintenance: false}],
+  });
+  assert.equal(state.operations.get(OP_ID).state, 'conflict');
+  assert.equal(state.operations.get(op2).state, 'reserved');
+  // Upload with content-type charset, missing content-length, and no trailing FF D9 succeeds.
+  const req = new Request('https://example.test/repair-upload', {
+    method: 'PUT',
+    headers: {'content-type': 'image/jpeg; charset=binary'},
+    body: new Uint8Array([255, 216, 255, 224, 10, 20, 30]),
+  });
+  const res = await repairs.upload(workerUser, op2, 1, req);
+  assert.equal(res.saved, true);
 });

@@ -339,7 +339,7 @@
         if (!target.matches('[data-maintenance-submit] input[type="file"]')) return;
         const files = Array.from(target.files);
         target.setCustomValidity(files.length > 3 ? 'Puedes adjuntar hasta 3 imágenes.'
-            : files.some(file => file.size > 5 * 1024 * 1024) ? 'Cada imagen debe pesar hasta 5 MB.' : '');
+            : files.some(file => file.size > 25 * 1024 * 1024) ? 'Cada imagen debe pesar hasta 25 MB.' : '');
         target.reportValidity();
     });
 

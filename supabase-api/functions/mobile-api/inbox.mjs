@@ -5,6 +5,16 @@ const actions = ['alert', 'reminder', 'retry'];
 const operationId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const driveId = /^[A-Za-z0-9_-]{8,128}$/;
 const photoLimit = 5 * 1024 * 1024;
+const parseImageIds = raw => {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    } catch (_) { /* ignore malformed legacy string */ }
+  }
+  return [];
+};
 
 const repairSchemaCache = new Set();
 
@@ -168,7 +178,43 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     return createdAtCache.get(schema);
   }
 
+  async function cleanupAbandonedUploading(user, {maintenanceKey = null, uid = null} = {}, tx = null) {
+    const submissions = model(user, 'maintenancesubmission');
+    const selectSql = maintenanceKey
+      ? (uid != null
+        ? `SELECT id FROM ${submissions} WHERE maintenance_key=$1::uuid AND status='uploading' AND (submitted_by_id=$2 OR created_at < now() - interval '10 minutes') ${tx ? 'FOR UPDATE' : ''}`
+        : `SELECT id FROM ${submissions} WHERE maintenance_key=$1::uuid AND status='uploading' AND created_at < now() - interval '10 minutes' ${tx ? 'FOR UPDATE' : ''}`)
+      : `SELECT id FROM ${submissions} WHERE status='uploading' AND created_at < now() - interval '10 minutes' ${tx ? 'FOR UPDATE' : ''}`;
+    const selectArgs = maintenanceKey ? (uid != null ? [maintenanceKey, uid] : [maintenanceKey]) : [];
+    const stale = await query(tx, selectSql, selectArgs);
+    if (!stale?.length) return 0;
+    const hasPartUsage = await hasTable(user, 'mobileApp_maintenancepartusage', tx);
+    for (const row of stale) {
+      if (spareParts) {
+        await spareParts.restoreUsage(user, uid || null, {
+          submissionId: row.id,
+          note: 'Devolución por envío incompleto de mantención',
+        }, tx);
+      }
+      if (hasPartUsage) {
+        await query(tx, `UPDATE ${model(user, 'maintenancepartusage')} SET submission_id=NULL WHERE submission_id=$1`, [row.id]);
+      }
+      await deleteNotificationsSafe(tx, table, tenant(user), 'review_report_id=$1', [row.id]);
+      await query(tx, `DELETE FROM ${submissions} WHERE id=$1 AND status='uploading'`, [row.id]);
+      await query(tx, 'DELETE FROM app_mobile.report_requests WHERE company_id=$1::uuid AND report_id=$2', [user.company_id, row.id]);
+    }
+    return stale.length;
+  }
+
   async function pruneExpired(user, uid) {
+    const staleUploading = await q(
+      `SELECT id FROM ${model(user, 'maintenancesubmission')} WHERE status='uploading' AND created_at < now() - interval '10 minutes' LIMIT 1`,
+    );
+    if (staleUploading?.length) {
+      const runHeal = async tx => cleanupAbandonedUploading(user, {uid: null}, tx);
+      if (db?.begin) await db.begin(runHeal);
+      else await runHeal({unsafe: q});
+    }
     const notices = model(user, 'maintenancenotification');
     const createdAt = await hasCreatedAtColumn(user);
     const repairTables = await hasRepairTables(user);
@@ -340,7 +386,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
       const cacheKey = String(key);
       if (!awaitingCache.has(cacheKey)) {
         const open = await q(`SELECT 1 FROM ${model(user,'maintenancesubmission')}
-          WHERE maintenance_key=$1 AND status IN ('uploading','pending')`, [key]);
+          WHERE maintenance_key=$1 AND status='pending'`, [key]);
         awaitingCache.set(cacheKey, open.length > 0);
       }
       return awaitingCache.get(cacheKey);
@@ -355,7 +401,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
         if (user.role !== 'administrator') continue;
         if (seenReviewIds.has(String(row.review_report_id))) continue;
         const [report] = await q(`SELECT id AS pk, maintenance_key, title,description,plan_name,button_name,responsible_name,
-          created_at, jsonb_array_length(drive_images) AS photos FROM ${model(user,'maintenancesubmission')}
+          created_at, CASE WHEN jsonb_typeof(drive_images) = 'array' THEN jsonb_array_length(drive_images) ELSE 0 END AS photos FROM ${model(user,'maintenancesubmission')}
           WHERE id=$1 AND status='pending'`, [row.review_report_id]);
         const currentBtn = report ? await getButton(report.maintenance_key) : null;
         if (!report || !(await accessToReview(user, uid, report, null, currentBtn, await getMembers(), getRoles))) continue;
@@ -431,7 +477,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     if (user.role === 'administrator') {
       const directPending = await q(`SELECT id AS pk, maintenance_key, title, description, plan_name, button_name, responsible_name,
           created_at, last_maintenance::text AS last_day, due_date::text AS due_day,
-          jsonb_array_length(drive_images) AS photos
+          CASE WHEN jsonb_typeof(drive_images) = 'array' THEN jsonb_array_length(drive_images) ELSE 0 END AS photos
         FROM ${model(user,'maintenancesubmission')}
         WHERE status='pending'
         ORDER BY created_at ASC, id ASC LIMIT 100`);
@@ -557,6 +603,14 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     return assigned.supervisors.some(member => String(member.id) === String(uid));
   }
 
+  async function maintenanceOperation(user, opId, tx) {
+    check(operationId.test(opId), 'La referencia del informe no es válida.');
+    const [row] = await query(tx, `SELECT * FROM app_mobile.operations
+      WHERE id=$1::uuid AND company_id=$2::uuid AND principal_id=$3 ${tx ? 'FOR UPDATE' : ''}`,
+      [opId, user.company_id, user.principal_id]);
+    return row || null;
+  }
+
   async function reportRequest(user, operation, tx) {
     check(operationId.test(operation), 'La referencia del informe no es válida.');
     const [row] = await query(tx, `SELECT * FROM app_mobile.report_requests
@@ -571,11 +625,38 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     check(operationId.test(value.operation_id) && title.length > 0 && title.length <= 120 && description.length <= 2000
       && Number.isInteger(value.photo_count) && value.photo_count >= 0 && value.photo_count <= 3, 'Completa un informe válido.');
     const usedParts = spareParts ? spareParts.parseUsedParts(value.used_parts) : [];
+    const existingOp = await maintenanceOperation(user, value.operation_id);
+    if (existingOp) {
+      check(existingOp.kind === 'maintenance_report', 'La operación corresponde a otro informe.', 409);
+      return {committed: existingOp.state === 'committed'};
+    }
     const existing = await reportRequest(user, value.operation_id);
     if (existing) return {committed: existing.confirmed};
     if (usedParts.length && spareParts) {
       await spareParts.validateAvailability(user, usedParts);
     }
+    const [notice] = await q(`SELECT *,last_maintenance::text AS last_day, due_date::text AS due_day
+      FROM ${model(user,'maintenancenotification')} WHERE id=$1 AND recipient_id=$2 AND responsible_id=$2 AND NOT button_deleted`, [noticeId, uid]);
+    check(notice && actions.includes(notice.kind), 'La mantención ya no está disponible.', 409);
+    const current = await button(user, notice.maintenance_key);
+    check(matches(current, notice), 'La programación de la mantención cambió.', 409);
+    const assigned = await roles(user, current);
+    check(assigned.responsible.some(member => String(member.id) === String(uid)), 'No eres responsable de esta mantención.', 403);
+    check(assigned.supervisors.length, 'Asigna un supervisor antes de enviar.', 409);
+    const staleUploading = await q(
+      `SELECT id FROM ${model(user, 'maintenancesubmission')} WHERE maintenance_key=$1::uuid AND status='uploading' LIMIT 1`,
+      [notice.maintenance_key],
+    );
+    if (staleUploading?.length) {
+      const runHeal = async tx => cleanupAbandonedUploading(user, {maintenanceKey: notice.maintenance_key, uid}, tx);
+      if (db?.begin) await db.begin(runHeal);
+      else await runHeal({unsafe: q});
+    }
+    const [pendingExisting] = await q(
+      `SELECT 1 FROM ${model(user, 'maintenancesubmission')} WHERE maintenance_key=$1::uuid AND status='pending' LIMIT 1`,
+      [notice.maintenance_key],
+    );
+    check(!pendingExisting, 'Ya hay un informe pendiente de revisión para esta mantención.', 409);
     let ids = [];
     if (value.photo_count) {
       const response = await drive(user, '/files/generateIds?space=drive&count=' + value.photo_count);
@@ -583,47 +664,70 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
       ids = (await response.json()).ids;
       check(Array.isArray(ids) && ids.length === value.photo_count && ids.every(id => driveId.test(id)), 'Drive no confirmó las fotografías.', 503);
     }
-    return db.begin(async tx => {
-      const [notice] = await tx.unsafe(`SELECT *,last_maintenance::text AS last_day, due_date::text AS due_day
-        FROM ${model(user,'maintenancenotification')} WHERE id=$1 AND recipient_id=$2 AND responsible_id=$2 AND NOT button_deleted`, [noticeId, uid]);
-      check(notice && actions.includes(notice.kind), 'La mantención ya no está disponible.', 409);
-      const current = await button(user, notice.maintenance_key, tx);
-      const replay = await reportRequest(user, value.operation_id, tx);
-      if (replay) return {committed: replay.confirmed};
-      check(matches(current, notice), 'La programación de la mantención cambió.', 409);
-      const assigned = await roles(user, current, tx);
-      check(assigned.responsible.some(member => String(member.id) === String(uid)), 'No eres responsable de esta mantención.', 403);
-      check(assigned.supervisors.length, 'Asigna un supervisor antes de enviar.', 409);
-      const [report] = await tx.unsafe(`INSERT INTO ${model(user,'maintenancesubmission')}
-        (maintenance_key,submitted_by_id,status,created_at,last_maintenance,due_date,plan_name,button_name,responsible_name,title,description,drive_images)
-        VALUES ($1,$2,'uploading',now(),$3,$4,$5,$6,$7,$8,$9,$10::jsonb)
-        ON CONFLICT DO NOTHING RETURNING id`, [notice.maintenance_key, uid, notice.last_day, notice.due_day, notice.plan_name,
-          notice.button_name, displayName(user), title, description, JSON.stringify(ids)]);
-      check(report, 'Ya hay un informe para esta mantención.', 409);
-      await tx.unsafe(`INSERT INTO app_mobile.report_requests(operation_id,company_id,principal_id,report_id,expected_photos)
-        VALUES ($1,$2,$3,$4,$5)`, [value.operation_id, user.company_id, user.principal_id, report.id, ids.length]);
-      if (usedParts.length && spareParts) {
-        await spareParts.applyUsage(user, uid, usedParts, {
-          submissionId: report.id,
-          maintenanceKey: notice.maintenance_key,
-          note: `Mantención: ${notice.button_name || 'Botón'} (${notice.plan_name || ''})`,
-        }, tx);
+    const entity = 'maintenance:' + notice.maintenance_key;
+    await q(`UPDATE app_mobile.operations SET state='conflict'
+      WHERE company_id=$1::uuid AND entity=$2 AND kind='maintenance_report'
+        AND state IN ('reserved','uploaded')
+        AND (principal_id=$3 OR expires_at < now())`,
+      [user.company_id, entity, user.principal_id]);
+    const payload = {
+      notice_id: noticeId,
+      maintenance_key: notice.maintenance_key,
+      last_day: notice.last_day,
+      due_day: notice.due_day,
+      plan_name: notice.plan_name,
+      button_name: notice.button_name,
+      title,
+      description,
+      drive_images: ids,
+      ...(usedParts.length ? {used_parts: usedParts} : {}),
+    };
+    try {
+      await q(`INSERT INTO app_mobile.operations(id, company_id, principal_id, entity, kind, base_revision, payload)
+        VALUES($1::uuid, $2::uuid, $3, $4, 'maintenance_report', $5, $6::jsonb)`,
+        [value.operation_id, user.company_id, user.principal_id, entity, `${notice.last_day}:${notice.due_day}`, db.json(payload)]);
+    } catch (error) {
+      if (error.code === '23505') {
+        const retry = await maintenanceOperation(user, value.operation_id);
+        if (retry) {
+          check(retry.kind === 'maintenance_report', 'La operación corresponde a otro informe.', 409);
+          return {committed: retry.state === 'committed'};
+        }
+        check(false, 'Ya se está enviando un informe para esta mantención. Se reintentará automáticamente.', 423);
       }
-      return {committed: false};
-    });
+      throw error;
+    }
+    return {committed: false};
   }
 
   async function upload(user, operation, index, request) {
-    const ticket = await reportRequest(user, operation);
-    check(ticket, 'El informe ya no está disponible.', 404);
-    if (ticket.confirmed) return {saved: true};
-    const [report] = await q(`SELECT drive_images FROM ${model(user,'maintenancesubmission')} WHERE id=$1 AND status='uploading'`, [ticket.report_id]);
-    const id = report?.drive_images[index - 1];
+    const op = await maintenanceOperation(user, operation);
+    let id = null;
+    if (op && op.kind === 'maintenance_report') {
+      if (op.state === 'committed') return {saved: true};
+      id = parseImageIds(op.payload?.drive_images)[index - 1];
+    } else {
+      const ticket = await reportRequest(user, operation);
+      check(ticket, 'El informe ya no está disponible.', 404);
+      if (ticket.confirmed) return {saved: true};
+      const [report] = await q(`SELECT drive_images FROM ${model(user,'maintenancesubmission')} WHERE id=$1 AND status='uploading'`, [ticket.report_id]);
+      id = parseImageIds(report?.drive_images)[index - 1];
+    }
     check(id && driveId.test(id), 'La foto no corresponde al informe.', 404);
-    const length = Number(request.headers.get('content-length'));
-    check(request.headers.get('content-type') === 'image/jpeg' && length > 3 && length <= photoLimit, 'La foto supera el límite o no es JPEG.');
+    const contentType = String(request.headers.get('content-type') || '').toLowerCase();
+    check(contentType.startsWith('image/jpeg'), 'La foto debe enviarse en formato JPEG.');
+    const rawLength = request.headers.get('content-length');
+    const hasLength = rawLength !== null && String(rawLength).trim() !== '';
+    const declaredLength = hasLength ? Number(rawLength) : NaN;
+    if (hasLength) {
+      check(Number.isFinite(declaredLength) && declaredLength > 3 && declaredLength <= photoLimit, 'La foto supera el límite o no es JPEG.');
+    }
     const photo = new Uint8Array(await request.arrayBuffer());
-    check(photo.length === length && photo[0] === 255 && photo[1] === 216 && photo.at(-2) === 255 && photo.at(-1) === 217, 'La imagen no es válida.');
+    check(photo.length > 3 && photo.length <= photoLimit, 'La foto supera el límite permitido.');
+    if (hasLength) {
+      check(photo.length === declaredLength, 'La imagen se recibió incompleta.');
+    }
+    check(photo[0] === 255 && photo[1] === 216, 'La imagen no es válida.');
     const {folders} = await credentials(user);
     const metadata = {id, name: 'mantencion-temporal-' + crypto.randomUUID() + '.jpg', mimeType: 'image/jpeg'};
     if (folders.originals) metadata.parents = [folders.originals];
@@ -656,12 +760,66 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
   }
 
   async function confirm(user, uid, operation) {
+    const op = await maintenanceOperation(user, operation);
+    if (op && op.kind === 'maintenance_report') {
+      if (op.state === 'committed') return {committed: true};
+      const ids = parseImageIds(op.payload?.drive_images);
+      for (const id of ids) {
+        const result = await drive(user, '/files/' + id + '?fields=id,trashed');
+        check(result.ok && !(await result.json()).trashed, 'Falta confirmar una fotografía.', 503);
+      }
+      return db.begin(async tx => {
+        const locked = await maintenanceOperation(user, operation, tx);
+        if (locked?.state === 'committed') return {committed: true};
+        const payload = locked.payload;
+        const lockedIds = parseImageIds(payload?.drive_images);
+        const current = await button(user, payload.maintenance_key, tx);
+        check(matches(current, payload), 'La programación de esta mantención cambió.', 409);
+        const assigned = await roles(user, current, tx);
+        check(assigned.responsible.some(member => String(member.id) === String(uid)), 'No eres responsable de esta mantención.', 403);
+        check(assigned.supervisors.length, 'La mantención ya no tiene supervisores.', 409);
+        await cleanupAbandonedUploading(user, {maintenanceKey: payload.maintenance_key, uid}, tx);
+        const [report] = await tx.unsafe(`INSERT INTO ${model(user,'maintenancesubmission')}
+          (maintenance_key,submitted_by_id,status,created_at,last_maintenance,due_date,plan_name,button_name,responsible_name,title,description,drive_images)
+          VALUES ($1,$2,'pending',now(),$3,$4,$5,$6,$7,$8,$9,$10::jsonb)
+          ON CONFLICT DO NOTHING RETURNING id`, [
+            payload.maintenance_key, uid, payload.last_day, payload.due_day,
+            payload.plan_name, payload.button_name, displayName(user),
+            payload.title, payload.description, db.json(lockedIds),
+          ]);
+        check(report, 'Ya hay un informe pendiente de revisión para esta mantención.', 409);
+        if (Array.isArray(payload.used_parts) && payload.used_parts.length && spareParts) {
+          await spareParts.applyUsage(user, uid, payload.used_parts, {
+            submissionId: report.id,
+            maintenanceKey: payload.maintenance_key,
+            note: `Mantención: ${payload.button_name || 'Botón'} (${payload.plan_name || ''})`,
+          }, tx);
+        }
+        const reportValue = {
+          submitted_by_id: uid,
+          responsible_name: displayName(user),
+          maintenance_key: payload.maintenance_key,
+          last_day: payload.last_day,
+          due_day: payload.due_day,
+          plan_name: payload.plan_name,
+          button_name: payload.button_name,
+          title: payload.title,
+          description: payload.description,
+        };
+        for (const supervisor of assigned.supervisors) {
+          await insertNotice(user, tx, 'review', supervisor.id, reportValue, 'Revisa la mantención en tu buzón.', report.id);
+        }
+        await touch(user, [...assigned.responsible, ...assigned.supervisors].map(member => member.id), tx);
+        await tx.unsafe("UPDATE app_mobile.operations SET state='committed' WHERE id=$1::uuid", [locked.id]);
+        return {committed: true};
+      });
+    }
     const ticket = await reportRequest(user, operation);
     check(ticket, 'El informe ya no está disponible.', 404);
     if (ticket.confirmed) return {committed: true};
     const [first] = await q(`SELECT * FROM ${model(user,'maintenancesubmission')} WHERE id=$1 AND status='uploading'`, [ticket.report_id]);
     check(first, 'El informe ya no está disponible.', 409);
-    for (const id of first.drive_images) {
+    for (const id of parseImageIds(first.drive_images)) {
       const result = await drive(user, '/files/' + id + '?fields=id,trashed');
       check(result.ok && !(await result.json()).trashed, 'Falta confirmar una fotografía.', 503);
     }
@@ -675,7 +833,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
       const assigned = await roles(user,current,tx);
       check(assigned.responsible.some(member => String(member.id) === String(uid)), 'No eres responsable de esta mantención.', 403);
       check(assigned.supervisors.length, 'La mantención ya no tiene supervisores.', 409);
-      await tx.unsafe(`UPDATE ${model(user,'maintenancesubmission')} SET status='pending' WHERE id=$1`, [report.id]);
+      await tx.unsafe(`UPDATE ${model(user,'maintenancesubmission')} SET status='pending', drive_images=$2::jsonb WHERE id=$1`, [report.id, db.json(parseImageIds(report.drive_images))]);
       for (const supervisor of assigned.supervisors) {
         await insertNotice(user, tx, 'review', supervisor.id, report, 'Revisa la mantención en tu buzón.', report.id);
       }
@@ -687,7 +845,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
   async function evidence(user, uid, id, index) {
     const [report] = await q(`SELECT * FROM ${model(user,'maintenancesubmission')} WHERE id=$1 AND status='pending'`,[id]);
     check(await accessToReview(user,uid,report), 'La evidencia ya no está disponible.',404);
-    const file = report.drive_images[index-1];
+    const file = parseImageIds(report.drive_images)[index-1];
     check(file && driveId.test(file), 'La evidencia ya no está disponible.',404);
     const response = await drive(user, '/files/'+file+'?alt=media');
     check(response.ok && response.headers.get('content-type')?.startsWith('image/jpeg'), 'No se pudo recuperar la fotografía.',503);
@@ -695,7 +853,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
   }
 
   async function cleanup(user, id, images) {
-    for (const file of images) {
+    for (const file of parseImageIds(images)) {
       if (!driveId.test(file)) return;
       const response = await drive(user,'/files/'+file,{method:'DELETE'});
       if (!response.ok && response.status !== 404) return;
@@ -778,7 +936,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
       await tx.unsafe(`UPDATE ${model(user,'maintenancesubmission')} SET status='cleanup',title='',description='',
         submitted_by_id=NULL,plan_name='',button_name='',responsible_name='' WHERE id=$1`,[id]);
       await touch(user,affected,tx);
-      return report.drive_images;
+      return parseImageIds(report.drive_images);
     });
     try { await cleanup(user,id,photos); } catch (_) { /* keep the shared cleanup row for retry */ }
     return {saved:true};

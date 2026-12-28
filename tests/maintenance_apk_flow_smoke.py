@@ -237,4 +237,33 @@ with tempfile.TemporaryDirectory(prefix='planos-maint-apk-', ignore_cleanup_erro
     assert st == 200 and '/notificaciones/mantenciones/42/revisar/' not in admin_html_after
     assert '/notificaciones/mantenciones/43/revisar/' not in admin_html_after
 
-    print('PASS: maintenance_apk_flow_smoke (worker form, legacy fallback, non-responsible hidden, online/conflict/offline submit, admin accept/reject)')
+    # --- 6. prepared_images accepts BMP, GIF, RGBA PNG, large >5MB image, and rejects >25MB/empty/corrupt ---
+    import io
+    from django.core.exceptions import ValidationError
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from PIL import Image
+    from mobileApp.maintenance_storage import MAX_IMAGE_BYTES, MAX_UPLOAD_IMAGE_BYTES, prepared_images
+
+    for fmt, mode, name in [('BMP', 'RGB', 'a.bmp'), ('GIF', 'P', 'b.gif'), ('PNG', 'RGBA', 'c.png')]:
+        buf = io.BytesIO()
+        img = Image.new(mode, (120, 90), (20, 120, 200, 128) if mode == 'RGBA' else 10)
+        img.save(buf, format=fmt)
+        out = prepared_images([SimpleUploadedFile(name, buf.getvalue())])
+        assert len(out) == 1 and out[0][:2] == b'\xff\xd8' and len(out[0]) <= MAX_IMAGE_BYTES, (fmt, len(out[0]))
+
+    # Uncompressed BMP > 5 MB raw (and < 25 MB) shrinks cleanly to JPEG <= 5 MB
+    big_buf = io.BytesIO()
+    Image.new('RGB', (1600, 1200), (40, 80, 160)).save(big_buf, format='BMP')
+    big_bytes = big_buf.getvalue()
+    assert len(big_bytes) > MAX_IMAGE_BYTES and len(big_bytes) <= MAX_UPLOAD_IMAGE_BYTES
+    big_out = prepared_images([SimpleUploadedFile('big.bmp', big_bytes)])
+    assert len(big_out) == 1 and big_out[0][:2] == b'\xff\xd8' and len(big_out[0]) <= MAX_IMAGE_BYTES
+
+    for bad_name, bad_bytes in [('empty.jpg', b''), ('corrupt.jpg', b'not-an-image'), ('huge.jpg', b'x' * (MAX_UPLOAD_IMAGE_BYTES + 1))]:
+        try:
+            prepared_images([SimpleUploadedFile(bad_name, bad_bytes)])
+            raise AssertionError(f'{bad_name} should have failed validation')
+        except ValidationError:
+            pass
+
+    print('PASS: maintenance_apk_flow_smoke (worker form, legacy fallback, non-responsible hidden, online/conflict/offline submit, admin accept/reject, multi-format images)')

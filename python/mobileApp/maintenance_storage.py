@@ -19,7 +19,8 @@ from .tenant_runtime import workspace
 
 MAX_PHOTOS = 3
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
-MAX_IMAGE_PIXELS = 25_000_000
+MAX_UPLOAD_IMAGE_BYTES = 25 * 1024 * 1024
+MAX_IMAGE_PIXELS = 80_000_000
 DRIVE_ID = re.compile(r'[A-Za-z0-9_-]{8,128}')
 
 
@@ -27,26 +28,64 @@ class EvidenceUnavailable(Exception):
     pass
 
 
+def _decode_android_image(raw_bytes):
+    try:
+        from java import jclass
+        result = jclass('cl.planos.local.LocalEngine').decodeImageToJpeg(raw_bytes, 1600, MAX_IMAGE_BYTES)
+        if result:
+            data = bytes(result)
+            if 3 < len(data) <= MAX_IMAGE_BYTES and data[:2] == b'\xff\xd8':
+                return data
+    except Exception:
+        return None
+    return None
+
+
+def _encode_jpeg(rgb_image):
+    for max_dim, quality in ((1600, 85), (1600, 72), (1600, 60), (1200, 55), (1024, 48)):
+        candidate = rgb_image.copy()
+        candidate.thumbnail((max_dim, max_dim))
+        output = BytesIO()
+        candidate.save(output, format='JPEG', quality=quality)
+        data = output.getvalue()
+        if len(data) <= MAX_IMAGE_BYTES:
+            return data
+    raise ValidationError('La imagen supera el tamaño permitido después de optimizarla.')
+
+
 def prepared_images(uploads):
     if len(uploads) > MAX_PHOTOS:
         raise ValidationError('Puedes adjuntar hasta 3 imágenes.')
     images = []
     for upload in uploads:
-        if upload.size <= 0:
+        raw = upload.read(MAX_UPLOAD_IMAGE_BYTES + 1)
+        if not raw:
             raise ValidationError('La imagen seleccionada está vacía.')
-        if upload.size > MAX_IMAGE_BYTES:
-            raise ValidationError('Cada imagen debe pesar hasta 5 MB.')
+        if len(raw) > MAX_UPLOAD_IMAGE_BYTES:
+            raise ValidationError('Cada imagen debe pesar hasta 25 MB.')
         try:
-            with Image.open(upload, formats=['JPEG', 'PNG', 'WEBP']) as source:
+            with Image.open(BytesIO(raw)) as source:
                 if source.width * source.height > MAX_IMAGE_PIXELS:
                     raise ValidationError('La imagen supera el tamaño permitido.')
                 image = ImageOps.exif_transpose(source)
-                image.thumbnail((1600, 1600))
-                output = BytesIO()
-                image.convert('RGB').save(output, format='JPEG', quality=85)
-                images.append(output.getvalue())
-        except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError, SyntaxError) as exc:
-            raise ValidationError('Adjunta imágenes válidas en formato JPG, PNG o WebP.') from exc
+                if image.mode in ('RGBA', 'LA', 'PA') or (image.mode == 'P' and 'transparency' in image.info):
+                    rgba = image.convert('RGBA')
+                    background = Image.new('RGB', rgba.size, (255, 255, 255))
+                    background.paste(rgba, mask=rgba.getchannel('A'))
+                    rgb = background
+                else:
+                    rgb = image.convert('RGB')
+                images.append(_encode_jpeg(rgb))
+        except Image.DecompressionBombError as exc:
+            raise ValidationError('La imagen supera el tamaño permitido.') from exc
+        except ValidationError:
+            raise
+        except (UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
+            decoded = _decode_android_image(raw)
+            if decoded is not None:
+                images.append(decoded)
+            else:
+                raise ValidationError('No se pudo leer la imagen seleccionada. Prueba con otra imagen del dispositivo.') from exc
     return images
 
 

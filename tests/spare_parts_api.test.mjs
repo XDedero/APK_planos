@@ -234,6 +234,12 @@ function createSpareHarness() {
         }
         return [];
       }
+      if (s.startsWith('UPDATE') && s.includes('SET submission_id=NULL')) {
+        for (const u of state.partUsages) {
+          if (u.submission_id === args[0]) u.submission_id = null;
+        }
+        return [];
+      }
       if (s.startsWith('INSERT INTO')) {
         state.partUsages.push({
           id: ++state.nextId, submission_id: args[0], repair_id: args[1], maintenance_key: args[2],
@@ -326,15 +332,38 @@ function createSpareHarness() {
         if (r) r.confirmed = true;
         return [];
       }
+      if (s.startsWith('DELETE FROM')) {
+        for (const [k, v] of state.reportRequests.entries()) {
+          if (v.report_id === args[1]) state.reportRequests.delete(k);
+        }
+        return [];
+      }
     }
     if (s.includes('app_mobile.operations')) {
       if (s.startsWith('SELECT *')) {
         const op = state.operations.get(args[0]);
         return op ? [op] : [];
       }
+      if (s.startsWith("UPDATE app_mobile.operations SET state='conflict'")) {
+        const kind = s.includes("'maintenance_report'") ? 'maintenance_report' : 'repair_report';
+        for (const op of state.operations.values()) {
+          if (op.entity === args[1] && op.kind === kind && ['reserved', 'uploaded'].includes(op.state) && op.principal_id === args[2]) {
+            op.state = 'conflict';
+          }
+        }
+        return [];
+      }
       if (s.startsWith('INSERT INTO')) {
+        const kind = s.includes("'maintenance_report'") ? 'maintenance_report' : 'repair_report';
+        for (const existing of state.operations.values()) {
+          if (existing.entity === args[3] && ['reserved', 'uploaded'].includes(existing.state)) {
+            const err = new Error('duplicate live operation');
+            err.code = '23505';
+            throw err;
+          }
+        }
         state.operations.set(args[0], {
-          id: args[0], company_id: args[1], principal_id: args[2], entity: args[3], kind: 'repair_report',
+          id: args[0], company_id: args[1], principal_id: args[2], entity: args[3], kind,
           base_revision: args[4], payload: structuredClone(args[5]), state: 'reserved',
         });
         return [];
@@ -347,14 +376,22 @@ function createSpareHarness() {
     }
     if (s.includes('mobileApp_maintenancesubmission"')) {
       if (s.startsWith('INSERT INTO')) {
+        const isPendingInsert = s.includes("'pending'");
+        if (isPendingInsert) {
+          assert.ok(Array.isArray(args[9]), 'drive_images must be passed as a JSON array (via db.json), never double-encoded string');
+        }
         const row = {
-          id: ++state.nextId, maintenance_key: args[0], submitted_by_id: args[1], status: 'uploading',
+          id: ++state.nextId, maintenance_key: args[0], submitted_by_id: args[1], status: isPendingInsert ? 'pending' : 'uploading',
           created_at: '2026-12-07T12:00:00Z', last_maintenance: args[2], due_date: args[3],
           plan_name: args[4], button_name: args[5], responsible_name: args[6], title: args[7],
-          description: args[8], drive_images: JSON.parse(args[9]),
+          description: args[8], drive_images: Array.isArray(args[9]) ? args[9] : JSON.parse(args[9]),
         };
         state.submissions.push(row);
         return [{id: row.id}];
+      }
+      if (s.startsWith('DELETE FROM')) {
+        state.submissions = state.submissions.filter(r => !(r.id === args[0] && r.status === 'uploading'));
+        return [];
       }
       if (s.startsWith('UPDATE') && s.includes("SET status='pending'")) {
         const sub = state.submissions.find(r => r.id === args[0]);
@@ -366,13 +403,27 @@ function createSpareHarness() {
         if (sub) sub.status = 'cleanup';
         return [];
       }
+      if (s.startsWith('SELECT id FROM') && s.includes("status='uploading'")) {
+        if (s.includes('maintenance_key=$1::uuid')) {
+          return state.submissions
+            .filter(sub => sub.maintenance_key === args[0] && sub.status === 'uploading' && (args.length < 2 || sub.submitted_by_id === args[1] || sub.stale))
+            .map(sub => ({id: sub.id}));
+        }
+        return state.submissions.filter(sub => sub.status === 'uploading' && sub.stale).map(sub => ({id: sub.id}));
+      }
+      if (s.includes('WHERE maintenance_key=$1::uuid AND status=\'pending\'')) {
+        return state.submissions.filter(sub => sub.maintenance_key === args[0] && sub.status === 'pending').map(() => ({ok: 1}));
+      }
+      if (s.includes("WHERE maintenance_key=$1 AND status='pending'")) {
+        return state.submissions.filter(sub => sub.maintenance_key === args[0] && sub.status === 'pending').map(() => ({ok: 1}));
+      }
       if (s.includes('WHERE maintenance_key=$1 AND status IN')) {
         return state.submissions.filter(sub => sub.maintenance_key === args[0] && ['uploading', 'pending'].includes(sub.status)).map(() => ({ok: 1}));
       }
       if (s.includes("status='pending'")) {
         return state.submissions
           .filter(sub => sub.id === args[0] && sub.status === 'pending')
-          .map(sub => ({...sub, pk: sub.id, last_day: sub.last_maintenance, due_day: sub.due_date, performed: '2026-12-07', photos: sub.drive_images.length}));
+          .map(sub => ({...sub, pk: sub.id, last_day: sub.last_maintenance, due_day: sub.due_date, performed: '2026-12-07', photos: Array.isArray(sub.drive_images) ? sub.drive_images.length : 0}));
       }
       if (s.includes("status='uploading'")) {
         return state.submissions
@@ -543,19 +594,41 @@ function createSpareHarness() {
     db, q, table, tenant, requireValue,
     inbox: {touch: (...a) => inbox.touch(...a)},
   });
+  let driveSeq = 0;
+  const uploadedDriveIds = new Set();
+  const mockDrive = async (_u, url, opts = {}) => {
+    if (String(url).startsWith('/files/generateIds')) {
+      const count = Number(new URL('https://x' + url).searchParams.get('count') || 1);
+      const ids = Array.from({length: count}, () => `drive_img_${String(++driveSeq).padStart(6, '0')}`);
+      return new Response(JSON.stringify({ids}), {status: 200, headers: {'Content-Type': 'application/json'}});
+    }
+    if (String(url).includes('/upload/drive/v3/files') && opts.method === 'POST') {
+      const text = opts.body ? await opts.body.text() : '';
+      const match = text.match(/"id":"([^"]+)"/);
+      const id = match ? match[1] : `drive_img_${String(++driveSeq).padStart(6, '0')}`;
+      uploadedDriveIds.add(id);
+      return new Response(JSON.stringify({id}), {status: 200, headers: {'Content-Type': 'application/json'}});
+    }
+    if (String(url).startsWith('/files/') && String(url).includes('fields=id,trashed')) {
+      const id = String(url).slice('/files/'.length).split('?')[0];
+      if (!uploadedDriveIds.has(id) && !id.startsWith('drive_photo_')) {
+        return new Response('{}', {status: 404});
+      }
+      return new Response(JSON.stringify({id, trashed: false}), {status: 200, headers: {'Content-Type': 'application/json'}});
+    }
+    return String(url).startsWith('/files/')
+      ? new Response(new Uint8Array([255, 216, 1, 255, 217]), {status: 200, headers: {'Content-Type': 'image/jpeg'}})
+      : new Response('{}', {status: 200});
+  };
   inbox = createInbox({
     db, q, table, tenant, userId: async u => u.username === 'company_owner' ? 1 : Number(u.username.split('_').pop()),
-    drive: async (_u, path) => path.startsWith('/files/')
-      ? new Response(new Uint8Array([255, 216, 1, 255, 217]), {status: 200, headers: {'Content-Type': 'image/jpeg'}})
-      : new Response('{}', {status: 200}),
+    drive: mockDrive,
     credentials: async () => ({folders: {}}),
     requireValue, spareParts,
   });
   const repairs = createRepairs({
     db, q, table, tenant,
-    drive: async (_u, path) => path.startsWith('/files/')
-      ? new Response(new Uint8Array([255, 216, 1, 255, 217]), {status: 200, headers: {'Content-Type': 'image/jpeg'}})
-      : new Response('{}', {status: 200}),
+    drive: mockDrive,
     credentials: async () => ({folders: {}}),
     requireValue, PublicError, inbox,
     directory: async () => state.users,
@@ -643,13 +716,14 @@ test('inbox /changes generates own alerts, keeps primary admin in dual superviso
   assert.equal(alertItem.can_submit, true);
   assert.equal(alertItem.button_category_id, CAT_MOTORS);
 
-  // Worker reserves report with 2 units of Grasa Litio -> stock drops 5 -> 3.
+  // Worker reserves report with 2 units of Grasa Litio -> stock MUST STAY 5 until confirm()!
   await inbox.reserve(workerUser, 4, alertItem.pk, {
     operation_id: OP_MAINT_1, title: 'Engrase', description: 'Aplicado en eje', photo_count: 0,
     used_parts: [{spare_part_id: partRes.part.id, quantity: 2}],
   });
+  assert.equal(state.spareParts[0].stock, 5, 'Stock must NOT drop on inbox.reserve()');
   await inbox.confirm(workerUser, 4, OP_MAINT_1);
-  assert.equal(state.spareParts[0].stock, 3);
+  assert.equal(state.spareParts[0].stock, 3, 'Stock MUST drop on inbox.confirm()');
 
   // Fixed primary admin (ownerUser, id=1) MUST receive review alongside adminTwo (id=2), NOT adminThree (id=3).
   const ownerSnap = await inbox.snapshot(ownerUser, 1);
@@ -704,8 +778,9 @@ test('repair dual supervision, photo evidence access, stock retention on reject,
     performed_on: '2026-12-07', full_maintenance: false, photos: [],
     used_parts: [{spare_part_id: partRes.part.id, quantity: 2}],
   });
+  assert.equal(state.spareParts[0].stock, 4, 'Stock must NOT drop on repairs.reserve()');
   await repairs.confirm(workerUser, 4, OP_REPAIR_1);
-  assert.equal(state.spareParts[0].stock, 2);
+  assert.equal(state.spareParts[0].stock, 2, 'Stock MUST drop on repairs.confirm()');
 
   // Both Primary Admin (ownerUser, id=1) AND second button supervisor (adminTwo, id=2) get inspect notice and evidence access!
   const inspectUsers = state.notifications.filter(n => n.kind === 'inspect').map(n => n.recipient_id).sort();
@@ -775,4 +850,63 @@ test('inbox ensureOwnAlerts skips redundant transactions when today alerts alrea
   assert.equal(txCount, 0, 'Already up-to-date alerts must not open per-button transactions');
   assert.ok(queries.some(s => s.includes('maintenance_key = ANY($2::uuid[])')));
   assert.ok(rev.endsWith(':2026-12-19:rev-stable'));
+});
+
+test('maintenance photo upload stores array drive_images, defers stock deduction, retries cleanly, and heals abandoned uploading rows', async () => {
+  const {state, spareParts, inbox} = createSpareHarness();
+  const partRes = await spareParts.manage(ownerUser, 1, {
+    name: 'Sello', is_mandatory: true, category_id: CAT_MOTORS, stock: 5, min_stock: 1,
+  });
+  const snap = await inbox.snapshot(workerUser, 4);
+  const alertItem = snap.items.find(i => i.kind === 'alert');
+  assert.ok(alertItem);
+
+  // 1. Seed a legacy stuck uploading row with double-encoded drive_images string and deducted stock.
+  state.spareParts[0].stock = 4;
+  state.submissions.push({
+    id: 20, maintenance_key: MAINT_KEY, submitted_by_id: 4, status: 'uploading', stale: true,
+    created_at: '2026-12-01T12:00:00Z', last_maintenance: '2026-09-01', due_date: '2026-12-01',
+    plan_name: 'Planta Central', button_name: 'Bomba Principal', responsible_name: 'Trabajador Cuatro',
+    title: 'Viejo', description: '', drive_images: '["drive_abc12345"]',
+  });
+  state.partUsages.push({
+    id: 777, submission_id: 20, repair_id: null, maintenance_key: MAINT_KEY,
+    spare_part_id: partRes.part.id, part_name: 'Sello', part_code: '', category_name: 'Motores',
+    is_mandatory: true, quantity: 1, stock_deducted: true, status: 'reserved', created_by_id: 4,
+  });
+
+  // reserve() auto-heals the stuck uploading row, restores stock 4 -> 5, and stages WITHOUT deducting stock!
+  await inbox.reserve(workerUser, 4, alertItem.pk, {
+    operation_id: OP_MAINT_1, title: 'Con foto', description: 'Intento 1', photo_count: 1,
+    used_parts: [{spare_part_id: partRes.part.id, quantity: 2}],
+  });
+  assert.equal(state.submissions.some(s => s.id === 20), false, 'Stuck uploading row must be cleaned');
+  assert.equal(state.spareParts[0].stock, 5, 'Prematurely deducted stock must be restored and new reserve must NOT deduct');
+  assert.equal(state.partUsages.find(u => u.id === 777).status, 'restored');
+
+  // 2. Retry with a new operation_id BEFORE confirming succeeds without 409/423 and still keeps stock at 5.
+  await inbox.reserve(workerUser, 4, alertItem.pk, {
+    operation_id: OP_MAINT_2, title: 'Con foto 2', description: 'Intento 2', photo_count: 1,
+    used_parts: [{spare_part_id: partRes.part.id, quantity: 2}],
+  });
+  assert.equal(state.operations.get(OP_MAINT_1).state, 'conflict');
+  assert.equal(state.spareParts[0].stock, 5, 'Stock must remain 5 until confirm()');
+
+  // 3. Upload JPEG with charset param and no content-length header -> succeeds (no 404).
+  const req = new Request('https://example.test/upload', {
+    method: 'PUT',
+    headers: {'content-type': 'image/jpeg; charset=binary'},
+    body: new Uint8Array([255, 216, 255, 224, 1, 2, 3]),
+  });
+  const uploadRes = await inbox.upload(workerUser, OP_MAINT_2, 1, req);
+  assert.equal(uploadRes.saved, true);
+  assert.equal(state.spareParts[0].stock, 5, 'Stock must remain 5 after upload before confirm()');
+
+  // 4. Confirm inserts pending submission with JSON array drive_images, deducts stock 5 -> 3, and notifies supervisors.
+  const confirmRes = await inbox.confirm(workerUser, 4, OP_MAINT_2);
+  assert.equal(confirmRes.committed, true);
+  assert.equal(state.spareParts[0].stock, 3);
+  const created = state.submissions.find(s => s.status === 'pending');
+  assert.ok(created && Array.isArray(created.drive_images) && created.drive_images.length === 1);
+  assert.ok(state.notifications.some(n => n.kind === 'review' && n.review_report_id === created.id));
 });

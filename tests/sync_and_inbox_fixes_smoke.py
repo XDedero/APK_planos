@@ -334,5 +334,122 @@ with tempfile.TemporaryDirectory(prefix='sync-inbox-smoke-', ignore_cleanup_erro
         assert events[1]['kind'] == 'confirmed' and 'M1' in events[1]['body']
         assert 'Mant 88' in events[2]['body'], f'Expected report 88 matched by report_pk, got {events[2]}'
         print('[OK] inbox.delivery_events resolves review_pk out-of-order and parses Z timestamps')
+
+        # 5. publication.py surfaces real 409 detail verbatim (never wraps into "Otro usuario...")
+        op_409 = PendingOperation.objects.create(
+            entity='notice:999',
+            kind='maintenance',
+            state='pending',
+            payload={
+                'notice_id': 999,
+                'title': 'Prueba',
+                'description': '',
+                'images': [],
+                'used_parts': [],
+                'company_id': session['user']['company_id'],
+                'principal_id': session['user']['principal_id'],
+            },
+        )
+        with mock.patch.object(inbox, 'send_report', side_effect=CloudError('Ya hay un informe pendiente de revisión para esta mantención.', 409)):
+            publication._synchronize(work, only_ids=[op_409.pk])
+        op_409.refresh_from_db()
+        assert op_409.state == 'conflict'
+        assert op_409.error == 'Ya hay un informe pendiente de revisión para esta mantención.', op_409.error
+        assert 'Otro usuario' not in op_409.error
+        print('[OK] publication preserves real 409 message without false Otro usuario wrapper')
+
+        # 6. sync.merge_project_conflict merges duplicate keys, distinct sectors, display keys, and marker fields
+        sec_a = {'id': 'sec-a', 'name': 'A', 'points': [[0.1, 0.1], [0.2, 0.1], [0.2, 0.2]]}
+        sec_b = {'id': 'sec-b', 'name': 'B', 'points': [[0.5, 0.5], [0.6, 0.5], [0.6, 0.6]]}
+        base_m_doc = {
+            'name': 'Granular',
+            'sectors': [sec_a, sec_b],
+            'display_settings': {'zoom': 1, 'show_labels': True},
+            'workbook': 'w1',
+            'workbooks': [{'key': 'w1', 'name': 'libro.xlsx'}],
+            'sheets': [{'name': 'Hoja1', 'is_listing': False, 'is_primary': False, 'is_protected': False, 'listing_order': 0}],
+            'markers': [
+                {'page': 1, 'x': 0.1, 'y': 0.1, 'label': 'Btn 1', 'sheet': '', 'maintenance_key': '11111111-1111-4111-8111-111111111111'},
+                {'page': 1, 'x': 0.2, 'y': 0.2, 'label': 'Dup', 'sheet': ''},
+                {'page': 1, 'x': 0.2, 'y': 0.2, 'label': 'Dup', 'sheet': ''},
+            ],
+        }
+        base_snap_g = sync.manifest_sync_snapshot(base_m_doc, sheet_hashes={})
+        local_m_g = {
+            **base_m_doc,
+            'sectors': [{**sec_a, 'name': 'A-local'}, sec_b],
+            'display_settings': {'zoom': 2, 'show_labels': True},
+            'markers': [
+                {**base_m_doc['markers'][0], 'x': 0.35, 'y': 0.45},
+                {'page': 1, 'x': 0.2, 'y': 0.2, 'label': 'Dup', 'sheet': ''},
+                {'page': 1, 'x': 0.2, 'y': 0.2, 'label': 'Dup', 'sheet': ''},
+            ],
+        }
+        remote_m_g = {
+            **base_m_doc,
+            'sectors': [sec_a, {**sec_b, 'name': 'B-remote'}],
+            'display_settings': {'zoom': 1, 'show_labels': False},
+            'markers': [
+                {**base_m_doc['markers'][0], 'label': 'Btn 1 remoto'},
+                {'page': 1, 'x': 0.2, 'y': 0.2, 'label': 'Dup', 'sheet': ''},
+                {'page': 1, 'x': 0.2, 'y': 0.2, 'label': 'Dup', 'sheet': ''},
+                {'page': 1, 'x': 0.8, 'y': 0.8, 'label': 'Remoto nuevo', 'sheet': ''},
+            ],
+        }
+        merged_g = sync.merge_project_conflict(base_snap_g, local_m_g, base_wb, remote_m_g, base_wb)
+        assert merged_g is not None, 'Granular non-overlapping edits must 3-way merge cleanly'
+        gm, _ = merged_g
+        assert {s['id']: s['name'] for s in gm['sectors']} == {'sec-a': 'A-local', 'sec-b': 'B-remote'}
+        assert gm['display_settings'] == {'zoom': 2, 'show_labels': False}
+        btn1 = next(m for m in gm['markers'] if m.get('maintenance_key') == '11111111-1111-4111-8111-111111111111')
+        assert btn1['x'] == 0.35 and btn1['y'] == 0.45 and btn1['label'] == 'Btn 1 remoto'
+        assert any(m['label'] == 'Remoto nuevo' for m in gm['markers'])
+        # Same field modified differently must still return None (true conflict)
+        conflict_remote = {
+            **remote_m_g,
+            'markers': [{**base_m_doc['markers'][0], 'x': 0.99}, *remote_m_g['markers'][1:]],
+        }
+        assert sync.merge_project_conflict(base_snap_g, local_m_g, base_wb, conflict_remote, base_wb) is None
+        print('[OK] sync.merge_project_conflict merges duplicates, sectors, display keys, and marker fields')
+
+        # 7. workbook_save rebases without X-Live-Plan and allows structural ops when sheet exists
+        from django.test import RequestFactory
+        from mobileApp.pdf_views import workbook_save
+        rf = RequestFactory()
+        wb_reb = WorkbookDocument.objects.create(name='reb.xlsx', content=make_workbook_bytes('Hoja1', 'A'), plan_mode='template', updated_by=owner)
+        req1 = rf.post(
+            f'/api/pdf/workbooks/{wb_reb.pk}/save/',
+            data=json.dumps({'revision': wb_reb.revision, 'sheet': 'Hoja1', 'edits': [{'sheet': 'Hoja1', 'row': 1, 'col': 1, 'value': 'B', 'previous': 'A'}]}),
+            content_type='application/json',
+        )
+        req1.user = owner
+        assert workbook_save(req1, workbook_id=wb_reb.pk).status_code == 200
+        # Stale revision WITHOUT X-Live-Plan rebases cell edit cleanly
+        req2 = rf.post(
+            f'/api/pdf/workbooks/{wb_reb.pk}/save/',
+            data=json.dumps({'revision': 1, 'sheet': 'Hoja1', 'edits': [{'sheet': 'Hoja1', 'row': 1, 'col': 1, 'value': 'C', 'previous': 'B'}]}),
+            content_type='application/json',
+        )
+        req2.user = owner
+        res2 = workbook_save(req2, workbook_id=wb_reb.pk)
+        assert res2.status_code == 200, res2.content
+        # Stale revision with structural op targeting existing sheet rebases cleanly
+        req3 = rf.post(
+            f'/api/pdf/workbooks/{wb_reb.pk}/save/',
+            data=json.dumps({'revision': 1, 'sheet': 'Hoja1', 'edits': [], 'operations': [{'type': 'insert_row', 'sheet': 'Hoja1', 'index': 2}]}),
+            content_type='application/json',
+        )
+        req3.user = owner
+        res3 = workbook_save(req3, workbook_id=wb_reb.pk)
+        assert res3.status_code == 200, res3.content
+        # Genuine same-cell conflict still returns 409
+        req4 = rf.post(
+            f'/api/pdf/workbooks/{wb_reb.pk}/save/',
+            data=json.dumps({'revision': 1, 'sheet': 'Hoja1', 'edits': [{'sheet': 'Hoja1', 'row': 1, 'col': 1, 'value': 'Z', 'previous': 'WRONG'}]}),
+            content_type='application/json',
+        )
+        req4.user = owner
+        assert workbook_save(req4, workbook_id=wb_reb.pk).status_code == 409
+        print('[OK] workbook_save rebases without X-Live-Plan and catches real same-cell conflicts')
     finally:
         connections.close_all()

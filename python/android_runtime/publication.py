@@ -282,11 +282,7 @@ def _synchronize(work,only_ids):
                 target.update(cloud_status='pending',cloud_stage='preparing',cloud_progress=10,cloud_error='')
                 blocked.add(operation.entity)
                 continue
-            if exc.status==409 and 'otro usuario' not in detail.lower() and 'nube' not in detail.lower():
-                message=(f'Otro usuario guardó cambios más recientes en la nube ({detail}). Tu copia local se conserva para no sobrescribir su trabajo.'
-                         if detail else 'Otro usuario guardó cambios más recientes en la nube. Tu copia local se conserva para no sobrescribir su trabajo.')
-            else:
-                message=detail
+            message = detail or 'No se pudo completar el guardado en la nube. Tu copia local se conserva.'
             operation.state='conflict' if exc.status in (400,403,404,409) else 'pending'
             operation.error=message[:240]
             operation.save(using=alias,update_fields=['state','error'])

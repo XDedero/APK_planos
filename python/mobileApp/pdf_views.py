@@ -668,35 +668,46 @@ def workbook_save(request, workbook_id):
     try:
         data = json_body(request)
         revision = positive_integer(data.get('revision'), 'Versión del Excel')
-        # Read/transform outside the transaction; the conditional UPDATE prevents
-        # stale writes even on SQLite, whose SELECT FOR UPDATE is a no-op.
-        document = get_object_or_404(WorkbookDocument, pk=workbook_id)
-        if SavedMotor.objects.filter(workbook_id=document.pk).exists():
-            return error_response('Los motores guardados son registros originales. Asigne una copia a un botón para editar sus datos.', status=403)
         edits, operations = data.get('edits', []), data.get('operations', [])
-        rebase = document.revision != revision
-        if rebase:
-            if (not request.headers.get('X-Live-Plan') or operations or not isinstance(edits, list) or not edits
-                    or not all(isinstance(edit, dict) and 'previous' in edit for edit in edits)):
-                return error_response('Otro usuario modificó este Excel. Recargue el libro antes de guardar.', status=409)
-            revision = document.revision
-        content, _ = edited_document(document.content, edits, operations, compare_previous=rebase, include_sheets=False)
-        from .plan_workbook import MAX_WORKBOOK_BYTES
-        limit = MAX_WORKBOOK_BYTES if document.plan_mode else settings.PLAN_UPLOAD_MAX_BYTES
-        if len(content) > limit:
-            return error_response('El Excel modificado supera el tamaño máximo permitido.')
-        with transaction.atomic():
-            if 'offline_draft' in data:
-                from .plan_drafts import offline_draft_for
-                offline_draft_for(request.user, data['offline_draft'], document=document)
-            changed = WorkbookDocument.objects.filter(pk=workbook_id, revision=revision).update(
-                content=content, revision=revision + 1, updated_by=request.user, updated_at=timezone.now(),
-            )
-            if not changed:
-                return error_response('Otro usuario modificó este Excel. Recargue el libro antes de guardar.', status=409)
-            from .button_descriptions import refresh_linked_descriptions
-            document.content, document.revision = content, revision + 1
-            refresh_linked_descriptions(document)
+        document = None
+        for attempt in range(2):
+            # Read/transform outside the transaction; the conditional UPDATE prevents
+            # stale writes even on SQLite, whose SELECT FOR UPDATE is a no-op.
+            document = get_object_or_404(WorkbookDocument, pk=workbook_id)
+            if SavedMotor.objects.filter(workbook_id=document.pk).exists():
+                return error_response('Los motores guardados son registros originales. Asigne una copia a un botón para editar sus datos.', status=403)
+            rebase = document.revision != revision
+            if rebase:
+                has_valid_edits = isinstance(edits, list) and all(isinstance(edit, dict) and 'previous' in edit for edit in edits)
+                has_ops = isinstance(operations, list) and bool(operations)
+                if not has_valid_edits or (not edits and not has_ops):
+                    return error_response('Otro usuario modificó este Excel. Recargue el libro antes de guardar.', status=409)
+                if has_ops:
+                    from .xlsx_package import sheet_names as workbook_sheet_names
+                    existing_sheets = set(workbook_sheet_names(document.content))
+                    if not all(isinstance(op, dict) and op.get('sheet') in existing_sheets for op in operations):
+                        return error_response('Otro usuario modificó este Excel. Recargue el libro antes de guardar.', status=409)
+                revision = document.revision
+            content, _ = edited_document(document.content, edits, operations, compare_previous=rebase, include_sheets=False)
+            from .plan_workbook import MAX_WORKBOOK_BYTES
+            limit = MAX_WORKBOOK_BYTES if document.plan_mode else settings.PLAN_UPLOAD_MAX_BYTES
+            if len(content) > limit:
+                return error_response('El Excel modificado supera el tamaño máximo permitido.')
+            with transaction.atomic():
+                if 'offline_draft' in data:
+                    from .plan_drafts import offline_draft_for
+                    offline_draft_for(request.user, data['offline_draft'], document=document)
+                changed = WorkbookDocument.objects.filter(pk=workbook_id, revision=revision).update(
+                    content=content, revision=revision + 1, updated_by=request.user, updated_at=timezone.now(),
+                )
+                if not changed:
+                    if attempt == 0:
+                        continue
+                    return error_response('Otro usuario modificó este Excel. Recargue el libro antes de guardar.', status=409)
+                from .button_descriptions import refresh_linked_descriptions
+                document.content, document.revision = content, revision + 1
+                refresh_linked_descriptions(document)
+            break
         document.refresh_from_db()
         try:
             from .terminal_monitor import on_workbook_saved

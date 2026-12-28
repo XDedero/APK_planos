@@ -474,17 +474,28 @@ def marker_digest(marker):
     return hashlib.sha256(_canonical_json(normalized).encode('utf-8')).hexdigest()
 
 
+def _marker_field_hashes(marker):
+    fields = {}
+    for key, value in marker.items():
+        if key == 'workbook':
+            continue
+        norm = _round_float(value) if key in ('x', 'y', 'area_radius_x', 'area_radius_y', 'button_scale') else value
+        fields[key] = _hash_json(norm)
+    return fields
+
+
 def _index_markers(markers):
     indexed = {}
-    duplicates = False
+    counts = {}
     for raw in markers or []:
         if not isinstance(raw, dict):
             continue
-        uid = marker_identity(raw)
-        if uid in indexed:
-            duplicates = True
+        base_uid = marker_identity(raw)
+        n = counts.get(base_uid, 0) + 1
+        counts[base_uid] = n
+        uid = base_uid if n == 1 else f'{base_uid}#{n}'
         indexed[uid] = raw
-    return indexed, duplicates
+    return indexed, False
 
 
 def _hash_json(value):
@@ -492,12 +503,23 @@ def _hash_json(value):
 
 
 def manifest_sync_snapshot(manifest, *, sheet_hashes=None):
+    sectors = (manifest or {}).get('sectors') or []
+    display = (manifest or {}).get('display_settings') or {}
     indexed, duplicates = _index_markers((manifest or {}).get('markers') or [])
+    sectors_by_id = (
+        {str(s['id']): _hash_json(s) for s in sectors}
+        if isinstance(sectors, list) and all(isinstance(s, dict) and isinstance(s.get('id'), str) and s.get('id') for s in sectors)
+        else None
+    )
+    display_by_key = {str(k): _hash_json(v) for k, v in display.items()} if isinstance(display, dict) else {}
     return {
         'markers': {uid: marker_digest(m) for uid, m in indexed.items()},
+        'marker_fields': {uid: _marker_field_hashes(m) for uid, m in indexed.items()},
         'duplicate_ids': duplicates,
-        'sectors_hash': _hash_json((manifest or {}).get('sectors') or []),
-        'display_hash': _hash_json((manifest or {}).get('display_settings') or {}),
+        'sectors_hash': _hash_json(sectors),
+        'sectors_by_id': sectors_by_id,
+        'display_hash': _hash_json(display),
+        'display_by_key': display_by_key,
         'name': str((manifest or {}).get('name') or ''),
         'sheet_hashes': dict(sheet_hashes or {}),
     }
@@ -581,13 +603,81 @@ def merge_project_conflict(base_snapshot, local_manifest, local_book_bytes, remo
 
     l_sectors_ch = _hash_json(local_sectors) != base_sectors_hash
     r_sectors_ch = _hash_json(remote_sectors) != base_sectors_hash
+    merged_sectors = local_sectors if l_sectors_ch else remote_sectors
     if l_sectors_ch and r_sectors_ch and _hash_json(local_sectors) != _hash_json(remote_sectors):
-        return None
+        base_sectors_by_id = base_snapshot.get('sectors_by_id')
+        if (
+            not isinstance(base_sectors_by_id, dict)
+            or not isinstance(local_sectors, list)
+            or not isinstance(remote_sectors, list)
+            or not all(isinstance(s, dict) and isinstance(s.get('id'), str) and s.get('id') for s in local_sectors)
+            or not all(isinstance(s, dict) and isinstance(s.get('id'), str) and s.get('id') for s in remote_sectors)
+        ):
+            return None
+        l_sec = {s['id']: s for s in local_sectors}
+        r_sec = {s['id']: s for s in remote_sectors}
+        if len(l_sec) != len(local_sectors) or len(r_sec) != len(remote_sectors):
+            return None
+        merged_sectors = []
+        for sid in dict.fromkeys([*r_sec.keys(), *l_sec.keys(), *base_sectors_by_id.keys()]):
+            in_b_s = sid in base_sectors_by_id
+            in_l_s = sid in l_sec
+            in_r_s = sid in r_sec
+            b_h = base_sectors_by_id.get(sid)
+            l_h = _hash_json(l_sec[sid]) if in_l_s else None
+            r_h = _hash_json(r_sec[sid]) if in_r_s else None
+            if in_b_s and in_l_s and in_r_s:
+                if l_h != b_h and r_h != b_h and l_h != r_h:
+                    return None
+                merged_sectors.append(dict(l_sec[sid] if l_h != b_h else r_sec[sid]))
+            elif in_b_s and not in_l_s and in_r_s:
+                if r_h != b_h:
+                    return None
+            elif in_b_s and in_l_s and not in_r_s:
+                if l_h != b_h:
+                    return None
+            elif not in_b_s and in_l_s and not in_r_s:
+                merged_sectors.append(dict(l_sec[sid]))
+            elif not in_b_s and not in_l_s and in_r_s:
+                merged_sectors.append(dict(r_sec[sid]))
+            elif not in_b_s and in_l_s and in_r_s:
+                if l_h != r_h:
+                    return None
+                merged_sectors.append(dict(r_sec[sid]))
 
     l_display_ch = _hash_json(local_display) != base_display_hash
     r_display_ch = _hash_json(remote_display) != base_display_hash
+    merged_display = local_display if l_display_ch else remote_display
     if l_display_ch and r_display_ch and _hash_json(local_display) != _hash_json(remote_display):
-        return None
+        base_display_by_key = base_snapshot.get('display_by_key')
+        if not isinstance(base_display_by_key, dict) or not isinstance(local_display, dict) or not isinstance(remote_display, dict):
+            return None
+        merged_display = {}
+        for dkey in dict.fromkeys([*remote_display.keys(), *local_display.keys(), *base_display_by_key.keys()]):
+            in_b_d = dkey in base_display_by_key
+            in_l_d = dkey in local_display
+            in_r_d = dkey in remote_display
+            b_dh = base_display_by_key.get(dkey)
+            l_dh = _hash_json(local_display[dkey]) if in_l_d else None
+            r_dh = _hash_json(remote_display[dkey]) if in_r_d else None
+            if in_b_d and in_l_d and in_r_d:
+                if l_dh != b_dh and r_dh != b_dh and l_dh != r_dh:
+                    return None
+                merged_display[dkey] = local_display[dkey] if l_dh != b_dh else remote_display[dkey]
+            elif in_b_d and not in_l_d and in_r_d:
+                if r_dh != b_dh:
+                    return None
+            elif in_b_d and in_l_d and not in_r_d:
+                if l_dh != b_dh:
+                    return None
+            elif not in_b_d and in_l_d and not in_r_d:
+                merged_display[dkey] = local_display[dkey]
+            elif not in_b_d and not in_l_d and in_r_d:
+                merged_display[dkey] = remote_display[dkey]
+            elif not in_b_d and in_l_d and in_r_d:
+                if l_dh != r_dh:
+                    return None
+                merged_display[dkey] = remote_display[dkey]
 
     l_name_ch = local_name != base_name
     r_name_ch = remote_name != base_name
@@ -623,9 +713,47 @@ def merge_project_conflict(base_snapshot, local_manifest, local_book_bytes, remo
             l_ch = l_dig != b_dig
             r_ch = r_dig != b_dig
             if l_ch and r_ch and l_dig != r_dig:
-                return None
-            chosen = dict(local_markers[uid] if l_ch else remote_markers[uid])
-            merged_markers.append(chosen)
+                base_fields = (base_snapshot.get('marker_fields') or {}).get(uid)
+                if not isinstance(base_fields, dict):
+                    return None
+                l_fields = _marker_field_hashes(local_markers[uid])
+                r_fields = _marker_field_hashes(remote_markers[uid])
+                chosen = {}
+                if 'workbook' in remote_markers[uid]:
+                    chosen['workbook'] = remote_markers[uid]['workbook']
+                elif 'workbook' in local_markers[uid]:
+                    chosen['workbook'] = local_markers[uid]['workbook']
+                for fkey in dict.fromkeys([*remote_markers[uid].keys(), *local_markers[uid].keys(), *base_fields.keys()]):
+                    if fkey == 'workbook':
+                        continue
+                    in_b_f = fkey in base_fields
+                    in_l_f = fkey in l_fields
+                    in_r_f = fkey in r_fields
+                    b_fh = base_fields.get(fkey)
+                    l_fh = l_fields.get(fkey)
+                    r_fh = r_fields.get(fkey)
+                    if in_b_f and in_l_f and in_r_f:
+                        if l_fh != b_fh and r_fh != b_fh and l_fh != r_fh:
+                            return None
+                        chosen[fkey] = local_markers[uid][fkey] if l_fh != b_fh else remote_markers[uid][fkey]
+                    elif in_b_f and not in_l_f and in_r_f:
+                        if r_fh != b_fh:
+                            return None
+                    elif in_b_f and in_l_f and not in_r_f:
+                        if l_fh != b_fh:
+                            return None
+                    elif not in_b_f and in_l_f and not in_r_f:
+                        chosen[fkey] = local_markers[uid][fkey]
+                    elif not in_b_f and not in_l_f and in_r_f:
+                        chosen[fkey] = remote_markers[uid][fkey]
+                    elif not in_b_f and in_l_f and in_r_f:
+                        if l_fh != r_fh:
+                            return None
+                        chosen[fkey] = remote_markers[uid][fkey]
+                merged_markers.append(chosen)
+            else:
+                chosen = dict(local_markers[uid] if l_ch else remote_markers[uid])
+                merged_markers.append(chosen)
         elif in_b and not in_l and in_r:
             if r_dig != b_dig:
                 return None
@@ -766,8 +894,8 @@ def merge_project_conflict(base_snapshot, local_manifest, local_book_bytes, remo
     merged_manifest = {
         **remote_manifest,
         'name': local_name if l_name_ch else remote_name,
-        'sectors': local_sectors if l_sectors_ch else remote_sectors,
-        'display_settings': local_display if l_display_ch else remote_display,
+        'sectors': merged_sectors,
+        'display_settings': merged_display,
         'markers': merged_markers,
         'sheets': ordered_sheets,
     }

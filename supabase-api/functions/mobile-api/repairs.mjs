@@ -1002,10 +1002,16 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       photos: photos.map((photo, index) => ({id: ids[index], maintenance: photo.maintenance})),
       ...(usedParts.length ? {used_parts: usedParts} : {}),
     };
+    const entity = 'repair:' + repairId;
+    await q(`UPDATE app_mobile.operations SET state='conflict'
+      WHERE company_id=$1::uuid AND entity=$2 AND kind='repair_report'
+        AND state IN ('reserved','uploaded')
+        AND (principal_id=$3 OR expires_at < now())`,
+      [user.company_id, entity, user.principal_id]);
     try {
       await q(`INSERT INTO app_mobile.operations(id, company_id, principal_id, entity, kind, base_revision, payload)
         VALUES($1::uuid, $2::uuid, $3, $4, 'repair_report', $5, $6::jsonb)`,
-        [value.operation_id, user.company_id, user.principal_id, 'repair:' + repairId, String(task.attempt), db.json(payload)]);
+        [value.operation_id, user.company_id, user.principal_id, entity, String(task.attempt), db.json(payload)]);
     } catch (error) {
       if (error.code === '23505') {
         const retry = await repairOperation(user, value.operation_id);
@@ -1023,12 +1029,21 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
     if (op.state === 'committed') return {saved: true};
     const spec = op.payload?.photos?.[index - 1];
     check(spec && driveId.test(spec.id), 'La foto no corresponde al informe.', 404);
-    const length = Number(request.headers.get('content-length'));
-    check(request.headers.get('content-type') === 'image/jpeg' && length > 3 && length <= photoLimit,
-      'La foto supera el límite o no es JPEG.');
+    const contentType = String(request.headers.get('content-type') || '').toLowerCase();
+    check(contentType.startsWith('image/jpeg'), 'La foto debe enviarse en formato JPEG.');
+    const rawLength = request.headers.get('content-length');
+    const hasLength = rawLength !== null && String(rawLength).trim() !== '';
+    const declaredLength = hasLength ? Number(rawLength) : NaN;
+    if (hasLength) {
+      check(Number.isFinite(declaredLength) && declaredLength > 3 && declaredLength <= photoLimit,
+        'La foto supera el límite o no es JPEG.');
+    }
     const photo = new Uint8Array(await request.arrayBuffer());
-    check(photo.length === length && photo[0] === 255 && photo[1] === 216 && photo.at(-2) === 255 && photo.at(-1) === 217,
-      'La imagen no es válida.');
+    check(photo.length > 3 && photo.length <= photoLimit, 'La foto supera el límite permitido.');
+    if (hasLength) {
+      check(photo.length === declaredLength, 'La imagen se recibió incompleta.');
+    }
+    check(photo[0] === 255 && photo[1] === 216, 'La imagen no es válida.');
     const {folders} = await credentials(user);
     const metadata = {id: spec.id, name: 'mantencion-temporal-' + crypto.randomUUID() + '.jpg', mimeType: 'image/jpeg'};
     if (folders.originals) metadata.parents = [folders.originals];

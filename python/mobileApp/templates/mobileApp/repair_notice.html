@@ -18,13 +18,13 @@
         {% now 'Y-m-d' as today %}
         <label class="d-block mb-2">Fecha del arreglo<input type="date" class="form-control" name="performed_on" value="{{ today }}" max="{{ today }}"></label>
         <label class="d-block mb-2">Descripción del arreglo<textarea class="form-control" rows="3" name="description" maxlength="2000" required></textarea></label>
-        <label class="d-block mb-3">Imagen del arreglo (opcional)<input class="form-control" type="file" name="images" accept="image/jpeg,image/png,image/webp"></label>
+        <label class="d-block mb-3">Imagen del arreglo (opcional)<input class="form-control" type="file" name="images" accept="image/*"></label>
         {% if task.maintenance_result != 'accepted' %}
           <label class="d-block mb-2"><input class="form-check-input" type="checkbox" name="full_maintenance"> También realicé la mantención general del aparato</label>
           <fieldset data-maintenance-fields disabled hidden>
             <label class="d-block mb-2">Título de la mantención<input class="form-control" name="maintenance_title" maxlength="120" required></label>
             <label class="d-block mb-2">Descripción de la mantención<textarea class="form-control" name="maintenance_description" rows="3" maxlength="2000" required></textarea></label>
-            <label class="d-block mb-3">Imágenes de la mantención (opcional, hasta 3)<input class="form-control" type="file" name="maintenance_images" accept="image/jpeg,image/png,image/webp" multiple></label>
+            <label class="d-block mb-3">Imágenes de la mantención (opcional, hasta 3)<input class="form-control" type="file" name="maintenance_images" accept="image/*" multiple></label>
           </fieldset>
         {% endif %}
         {% include 'mobileApp/spare_part_picker_field.html' with category_id=item.button_category_id category_name=item.button_category_name %}

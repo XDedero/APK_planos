@@ -139,6 +139,8 @@
                 : `Coloca el botón dentro del sector «${sector.name}».`;
             byId('pdfModeHint').textContent = message;
             if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus(message);
+        } else if (next === 'add' && window.projectWorkspace?.full) {
+            window.projectWorkspace.reportStatus(byId('pdfModeHint').textContent);
         }
     }
 

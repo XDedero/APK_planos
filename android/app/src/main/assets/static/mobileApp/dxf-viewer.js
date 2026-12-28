@@ -278,9 +278,13 @@ class DxfViewer {
         const pointer = this.pointers.get(event.pointerId);
         if (!pointer || !this.svg) return;
         const previous = [...this.pointers.values()].map((item) => ({ ...item }));
-        pointer.moved ||= Math.hypot(event.clientX - pointer.startX, event.clientY - pointer.startY) > 6;
+        const moveThreshold = event.pointerType === 'touch' ? 14 : 6;
+        pointer.moved ||= Math.hypot(event.clientX - pointer.startX, event.clientY - pointer.startY) > moveThreshold;
         pointer.x = event.clientX;
         pointer.y = event.clientY;
+        if (this.placing && !pointer.moved && this.pointers.size === 1 && !this.gesture) {
+            return;
+        }
         if (this.moving && pointer.motorId !== null && this.pointers.size === 1 && !this.gesture) {
             const pin = this.pins.get(pointer.motorId);
             const scale = this.svg.getScreenCTM().a;

@@ -788,7 +788,7 @@
         draw();syncFields();
     }
     function pointerMove(event) {
-        if(vertexTap?.id===event.pointerId && Math.hypot(event.clientX-vertexTap.x,event.clientY-vertexTap.y)>6) vertexTap=null;
+        if(vertexTap?.id===event.pointerId && Math.hypot(event.clientX-vertexTap.x,event.clientY-vertexTap.y)>(event.pointerType==='touch'?14:6)) vertexTap=null;
         if(!gesture||event.pointerId!==gesture.id) return;
         event.preventDefault();event.stopImmediatePropagation();
         const p=point(event);if(!p) return;

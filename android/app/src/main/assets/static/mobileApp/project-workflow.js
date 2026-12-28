@@ -1952,6 +1952,48 @@
 
     const PICKER_CONTEXT_KEY = 'planos.android.pickerContext';
     let pickerRestoreInProgress = false;
+    function readValidPickerContext() {
+        if (!appState.user?.id) return null;
+        let raw;
+        try { raw = localStorage.getItem(PICKER_CONTEXT_KEY); } catch (_) { return null; }
+        if (!raw) return null;
+        let context;
+        try { context = JSON.parse(raw); } catch (_) {
+            try { localStorage.removeItem(PICKER_CONTEXT_KEY); } catch (_) {}
+            return null;
+        }
+        if (!context || context.userId !== appState.user.id || Date.now() - Number(context.savedAt || 0) > 600_000) {
+            try { localStorage.removeItem(PICKER_CONTEXT_KEY); } catch (_) {}
+            return null;
+        }
+        return context;
+    }
+    function hasPendingPickerRestore() {
+        return Boolean(readValidPickerContext());
+    }
+    function waitForPickedFileReady() {
+        return new Promise(resolve => {
+            let settled = false;
+            let visibleTimer = null;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(visibleTimer);
+                window.removeEventListener('planos-picked-file-ready', finish);
+                document.removeEventListener('visibilitychange', onVisibility);
+                resolve();
+            };
+            const armVisibleTimeout = () => {
+                if (!document.hidden && visibleTimer === null) {
+                    visibleTimer = setTimeout(finish, 4000);
+                }
+            };
+            const onVisibility = () => armVisibleTimeout();
+            window.addEventListener('planos-picked-file-ready', finish, { once: true });
+            document.addEventListener('visibilitychange', onVisibility);
+            armVisibleTimeout();
+        });
+    }
     function base64ToFile(meta) {
         if (!meta?.base64) return null;
         const binary = atob(meta.base64);
@@ -1960,30 +2002,25 @@
         return new File([bytes], meta.name || 'archivo.xlsx', { type: meta.mime || 'application/octet-stream' });
     }
     async function restoreAfterPicker() {
-        if (pickerRestoreInProgress || !appState.user?.id) return false;
-        let raw;
-        try { raw = localStorage.getItem(PICKER_CONTEXT_KEY); } catch (_) { return false; }
-        if (!raw) return false;
-        let context;
-        try { context = JSON.parse(raw); } catch (_) {
-            try { localStorage.removeItem(PICKER_CONTEXT_KEY); } catch (_) {}
-            return false;
-        }
-        if (!context || context.userId !== appState.user.id || Date.now() - Number(context.savedAt || 0) > 600_000) {
-            try { localStorage.removeItem(PICKER_CONTEXT_KEY); } catch (_) {}
-            return false;
-        }
+        if (pickerRestoreInProgress) return false;
+        const context = readValidPickerContext();
+        if (!context) return false;
         pickerRestoreInProgress = true;
         let nativeToken = '';
         try {
             let nativeResult = null;
             if (window.planosNative) {
                 nativeResult = await window.planosNative.bridge('consume-picked-file').catch(() => null);
+                if (nativeResult?.pending) {
+                    await waitForPickedFileReady();
+                    if (appState.user?.id !== context.userId) return false;
+                    nativeResult = await window.planosNative.bridge('consume-picked-file').catch(() => null);
+                }
             }
             if (nativeResult?.pending) return false;
             nativeToken = nativeResult?.file?.token || '';
             const shouldRestore = Boolean(
-                nativeResult?.recreated || nativeResult?.file ||
+                nativeResult?.recreated || nativeResult?.file || nativeResult?.cancelled ||
                 (context.pickerKind === 'pdf-import' && Date.now() - Number(context.savedAt || 0) < 120_000) ||
                 (!active && Date.now() - Number(context.savedAt || 0) < 120_000)
             );
@@ -2004,6 +2041,9 @@
             if (context.pickerKind === 'pdf-import') {
                 if (!nativeResult?.cancelled && file && window.pdfWorkflow?.restorePicker) {
                     await window.pdfWorkflow.restorePicker(context, file);
+                } else {
+                    const pdfView = byId('viewImportPDF');
+                    if (pdfView) switchView(pdfView);
                 }
                 return true;
             }
@@ -2026,8 +2066,8 @@
                 if (active.kind === 'pdf') await window.pdfWorkflow?.select?.(context.selectedMarkerId, false);
                 else window.planWorkflow?.select?.(context.selectedMarkerId);
             }
-            if (!nativeResult?.cancelled && window.planExcel?.restorePicker) {
-                await window.planExcel.restorePicker(context, file);
+            if (window.planExcel?.restorePicker) {
+                await window.planExcel.restorePicker(context, file, { cancelled: Boolean(nativeResult?.cancelled) });
             }
             return true;
         } catch (error) {
@@ -2153,7 +2193,7 @@
     }
     window.projectWorkspace = {
         get active() { return active; }, get full() { return full; }, get absolute() { return absolute; }, get selected() { return selectedActions; },
-        preparePlan, trackAutoSaveUpload, trackImportedPlan, showSlowCloudSync, hideSlowCloudSync, showPlanConflict, hidePlanConflict, checkPlanConflicts, syncFromCloud, restoreAfterPicker,
+        preparePlan, trackAutoSaveUpload, trackImportedPlan, showSlowCloudSync, hideSlowCloudSync, showPlanConflict, hidePlanConflict, checkPlanConflicts, syncFromCloud, hasPendingPickerRestore, restoreAfterPicker,
         activate, deactivate, selection, dirty, update, exportActive, listSaved, showSaved, exitFullscreen, deletePlan, modeChanged, keepOnDevice,
         saveActive: async () => true, toggleAutoSave: async () => true,
         reportStatus(message, error = false) { status(message, error); },

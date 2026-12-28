@@ -79,6 +79,10 @@
                 value: row.querySelector('textarea')?.value || '',
             })),
             origin: byId('newButtonOrigin').value,
+            sheet: byId('newButtonSheet').value,
+            piece: byId('newButtonPiece').value,
+            maintenance: newButtonMaintenance.readDraft?.() || null,
+            maintenance_assignment: newButtonAssignment.readDraft?.() || null,
         };
     }
     function modal(id, title, body) {
@@ -597,7 +601,10 @@
                 if (form.sector && [...byId('newButtonSector').options].some(o => o.value === form.sector)) byId('newButtonSector').value = form.sector;
                 if (form.category && [...byId('newButtonCategory').options].some(o => o.value === form.category)) byId('newButtonCategory').value = form.category;
                 if (form.name) byId('newButtonName').value = form.name;
-                if (form.color) byId('newButtonColor').value = form.color;
+                if (form.color) {
+                    byId('newButtonColor').value = form.color;
+                    syncCopiedColorSelection();
+                }
                 byId('newButtonDescriptionEnabled').checked = Boolean(form.descriptionEnabled);
                 byId('newButtonDescriptionOptions').hidden = !form.descriptionEnabled;
                 byId('newButtonDescriptions').replaceChildren();
@@ -613,6 +620,10 @@
                 for (const [id, value] of [['UploadOptions','upload'], ['SheetOptions','sheet'], ['PieceOptions','piece']]) {
                     byId('newButton' + id).hidden = byId('newButtonOrigin').value !== value;
                 }
+                if (form.sheet && [...byId('newButtonSheet').options].some(o => o.value === form.sheet)) {
+                    byId('newButtonSheet').value = form.sheet;
+                }
+                if (form.maintenance) newButtonMaintenance.set(form.maintenance);
                 updateNewButtonMaintenance();
             }
             if (restore?.file) {
@@ -623,11 +634,21 @@
                 } catch (_) {}
                 message(newButtonModal, `Archivo listo: ${restore.file.name}`);
                 startPreStage(newButton, restore.file);
+            } else if (restore?.cancelled) {
+                message(newButtonModal, 'No se seleccionó ningún archivo. Puedes elegir otro o continuar.');
             }
         };
         const populateOptions = (data, assignmentData) => {
             if (assignmentData !== undefined && !appliedAssign) {
-                newButtonAssignment.set(assignmentData);
+                const restoredAssign = restore?.form?.maintenance_assignment;
+                const effectiveAssign = assignmentData && restoredAssign
+                    ? {
+                        ...assignmentData,
+                        responsibles: Array.isArray(restoredAssign.responsibles) ? restoredAssign.responsibles : assignmentData.responsibles,
+                        supervisors: Array.isArray(restoredAssign.supervisors) ? restoredAssign.supervisors : assignmentData.supervisors,
+                    }
+                    : assignmentData;
+                newButtonAssignment.set(effectiveAssign);
                 appliedAssign = true;
                 draftAssignmentReady = true;
             }
@@ -674,6 +695,7 @@
             if (newButton?.context === context) message(newButtonModal, error.message, true);
         } finally {
             if (newButton?.context === context) busy(newButtonModal, false);
+            restore?.onReady?.();
         }
         return selection;
     }
@@ -1252,7 +1274,7 @@
         delete byId('planListingRename').dataset.listingId;
         message(listingsModal, '');
     };
-    async function restorePicker(context, file) {
+    async function restorePicker(context, file, { cancelled = false } = {}) {
         const current = active();
         if (!current?.plan || !context) return false;
         if (context.pickerKind === 'button-assign') {
@@ -1261,16 +1283,29 @@
             if (!marker) return false;
             await assign(current.kind, current.plan, marker);
             if (file && assignment?.marker?.id === marker.id) await previewButtonFile(file);
+            else if (cancelled && assignment?.marker?.id === marker.id) message(sheetModal, 'No se seleccionó ningún archivo.');
             return true;
         }
         if (context.pickerKind === 'new-button') {
-            const optionsPromise = newButtonOptions(null, { form: context.form || null, file });
-            if (current.kind === 'pdf') {
-                const chosen = await optionsPromise;
-                if (chosen && window.pdfWorkflow) {
-                    window.projectWorkspace?.reportStatus('Toca el plano para colocar el botón.');
-                }
-            }
+            const targetPlanId = current.plan.id;
+            const targetKind = current.kind;
+            let resolveReady;
+            const modalReady = new Promise(resolve => { resolveReady = resolve; });
+            const optionsPromise = newButtonOptions(null, {
+                form: context.form || null,
+                file,
+                cancelled,
+                onReady: () => resolveReady(),
+            });
+            optionsPromise.then(async chosen => {
+                if (!chosen) return;
+                const live = active();
+                if (!live || live.kind !== targetKind || live.plan?.id !== targetPlanId) return;
+                await live.setMode('add', chosen);
+            }).catch(error => {
+                window.projectWorkspace?.reportError?.(error?.message || 'No se pudo preparar la colocación del botón.');
+            });
+            await Promise.race([modalReady, optionsPromise]);
             return true;
         }
         if (context.pickerKind === 'plan-workbook') {

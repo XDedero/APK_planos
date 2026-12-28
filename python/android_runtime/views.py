@@ -755,6 +755,9 @@ def open_project(request,pdf_id):
             return JsonResponse({'error':'Inicia sesión para abrir el proyecto.'},status=401)
         from mobileApp.authorization import capabilities
         def result(kind,plan,warning=''):
+            if not plan.draft_of_id and not plan.auto_save:
+                plan.auto_save = True
+                type(plan).objects.filter(pk=plan.pk, auto_save=False).update(auto_save=True)
             cache_project_grant(item, user, plan)
             data=pdf_data(plan) if kind=='pdf' else plan_data(plan,detail=True)
             if item.get('owner_name') and (not data.get('owner_name') or data.get('owner_name') == item.get('owner_username')):
@@ -1083,6 +1086,9 @@ def refresh_project(request,kind,plan_id):
                 plan_already_current=False
         if not plan_already_current:
             return open_project(request,plan.cloud_origin)
+    if not plan.draft_of_id and not plan.auto_save:
+        plan.auto_save = True
+        type(plan).objects.filter(pk=plan.pk, auto_save=False).update(auto_save=True)
     from mobileApp.pdf_views import pdf_data
     from mobileApp.views import plan_data
     from mobileApp.authorization import capabilities

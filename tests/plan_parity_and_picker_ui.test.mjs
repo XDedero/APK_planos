@@ -276,3 +276,46 @@ test('CSS, pdf-viewer, pdf-workflow, project-workflow, transport, and MainActivi
   assert.match(kt, /stopForegroundInboxPolling\(\)/);
   assert.equal(kt.includes('Base64.encodeToString'), false);
 });
+
+test('Android Excel picker recovery never jumps to main menu and enters real button placement mode', () => {
+  const kt = read(path.join(ROOT, 'android/app/src/main/java/cl/planos/local/MainActivity.kt'));
+  const rpgStart = kt.indexOf('override fun onRenderProcessGone');
+  const rpgSlice = kt.slice(rpgStart, kt.indexOf('web.webChromeClient', rpgStart));
+  assert.match(rpgSlice, /if \(waitingForFilePicker \|\| fileCallback != null\)/);
+  assert.match(rpgSlice, /fileCallback = null/);
+  assert.match(rpgSlice, /awaitingPickerResult = true/);
+  assert.match(rpgSlice, /pickerRecreated = true/);
+  assert.match(kt, /outState\.putBoolean\("awaiting-file-picker", fileCallback != null \|\| waitingForFilePicker \|\| awaitingPickerResult\)/);
+  const resStart = kt.indexOf('if (request==31)');
+  const resSlice = kt.slice(resStart, kt.indexOf('if(request==32', resStart));
+  assert.match(resSlice, /pendingPickedFile = info\s+awaitingPickerResult = false/);
+  assert.match(resSlice, /pendingPickedFile = JSONObject\(\)\.put\("cancelled", true\)\s+awaitingPickerResult = false/);
+
+  const authJs = read(path.join(STATIC, 'auth.js'));
+  assert.match(authJs, /hasPendingPickerRestore/);
+  assert.match(authJs, /if \(pendingPickerRestore\)[\s\S]*await pendingPickerRestore/);
+
+  const projWf = read(path.join(STATIC, 'project-workflow.js'));
+  assert.match(projWf, /function hasPendingPickerRestore\(\)/);
+  assert.match(projWf, /function waitForPickedFileReady\(\)/);
+  assert.match(projWf, /if \(nativeResult\?\.pending\)\s*\{\s*await waitForPickedFileReady\(\)/);
+  assert.match(projWf, /window\.planExcel\.restorePicker\(context, file, \{ cancelled: Boolean\(nativeResult\?\.cancelled\) \}\)/);
+
+  const planExcel = read(path.join(STATIC, 'plan-excel.js'));
+  const restoreStart = planExcel.indexOf('async function restorePicker(');
+  const restoreSlice = planExcel.slice(restoreStart, planExcel.indexOf('window.planExcel =', restoreStart));
+  assert.match(restoreSlice, /await live\.setMode\('add', chosen\)/);
+  assert.match(restoreSlice, /Promise\.race\(\[modalReady, optionsPromise\]\)/);
+  assert.match(planExcel, /maintenance: newButtonMaintenance\.readDraft\?\.\(\) \|\| null/);
+  assert.match(planExcel, /maintenance_assignment: newButtonAssignment\.readDraft\?\.\(\) \|\| null/);
+
+  const maintJs = read(path.join(STATIC, 'button-maintenance.js'));
+  assert.match(maintJs, /readDraft\(\)/);
+
+  const pdfViewer = read(path.join(STATIC, 'pdf-viewer.js'));
+  assert.match(pdfViewer, /event\.pointerType === 'touch' \? 14 : 6/);
+  const dxfViewer = read(path.join(STATIC, 'dxf-viewer.js'));
+  assert.match(dxfViewer, /event\.pointerType === 'touch' \? 14 : 6/);
+  const sectorsJs = read(path.join(STATIC, 'plan-sectors.js'));
+  assert.match(sectorsJs, /event\.pointerType==='touch'\?14:6/);
+});

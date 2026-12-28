@@ -76,6 +76,14 @@
         for (const input of [date, interval, unit]) input.addEventListener('input', preview);
         return {
             read,
+            readDraft() {
+                if (!date.value && !interval.value) return null;
+                return {
+                    last_date: date.value || '',
+                    interval: interval.value ? Number(interval.value) : '',
+                    unit: unit.value || 'months',
+                };
+            },
             setRequired(required) {
                 date.required = interval.required = required;
                 requirement.textContent = required ? '(obligatoria)' : '(opcional)';
@@ -192,6 +200,9 @@
                     if (select.value) throw new Error('Pulsa «Añadir» para confirmar la persona elegida.');
                     return [...selected];
                 },
+                readDraft() {
+                    return [...selected];
+                },
             };
         }
         const responsible = connectGroup('responsibles');
@@ -206,6 +217,10 @@
             read() {
                 if (container.hidden) return undefined;
                 return { responsibles: responsible.read(), supervisors: supervisors.read() };
+            },
+            readDraft() {
+                if (container.hidden) return null;
+                return { responsibles: responsible.readDraft(), supervisors: supervisors.readDraft() };
             },
         };
     }

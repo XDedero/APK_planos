@@ -228,6 +228,9 @@ def activate(session):
                         'slug': 'current-company', 'status': 'pending_storage', 'drive_ready': True})
             CompanyBrand.objects.update_or_create(company=company, defaults={'base_color': identity.get('base_color', ''),
                         'revision': identity.get('brand_revision', 1), 'logo_png': base64.b64decode(identity.get('logo_base64', ''))})
+            from mobileApp.models import PdfPlan, Plan
+            PdfPlan.objects.filter(draft_of__isnull=True, auto_save=False).update(auto_save=True)
+            Plan.objects.filter(draft_of__isnull=True, auto_save=False).update(auto_save=True)
             from mobileApp.live_plans import resume_backups
             resume_backups()
         return identity

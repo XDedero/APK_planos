@@ -727,8 +727,12 @@ class PdfPlanViewer {
         const previous = [...this.pointers.values()].map((item) => ({ x: item.x, y: item.y }));
         pointer.x = event.clientX;
         pointer.y = event.clientY;
-        pointer.moved ||= Math.hypot(pointer.x - pointer.startX, pointer.y - pointer.startY) > 6;
+        const moveThreshold = event.pointerType === 'touch' ? 14 : 6;
+        pointer.moved ||= Math.hypot(pointer.x - pointer.startX, pointer.y - pointer.startY) > moveThreshold;
         const current = [...this.pointers.values()];
+        if (current.length === 1 && this.placing && !pointer.moved && !this.gesture) {
+            return;
+        }
         if (current.length === 1 && this.moving && pointer.canMove && !this.gesture) {
             if (pointer.moved) {
                 pointer.preview = this.point(event.clientX, event.clientY, true);

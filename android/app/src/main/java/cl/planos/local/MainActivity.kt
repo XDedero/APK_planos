@@ -359,6 +359,11 @@ class MainActivity: ComponentActivity() {
             }
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 if (::web.isInitialized && view == web) {
+                    if (waitingForFilePicker || fileCallback != null) {
+                        fileCallback = null
+                        awaitingPickerResult = true
+                        pickerRecreated = true
+                    }
                     runCatching { web.destroy() }
                     main.post { if (!isDestroyed) openWebView(null) }
                     return true
@@ -371,12 +376,16 @@ class MainActivity: ComponentActivity() {
                 fileCallback?.onReceiveValue(null)
                 fileCallback = callback
                 waitingForFilePicker = true
+                awaitingPickerResult = true
+                pickerRecreated = false
+                pendingPickedFile = null
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                 intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, params.mode == FileChooserParams.MODE_OPEN_MULTIPLE)
                 try {
                     startActivityForResult(intent, 31)
                 } catch (_: Exception) {
                     waitingForFilePicker = false
+                    awaitingPickerResult = false
                     fileCallback?.onReceiveValue(null)
                     fileCallback = null
                     return false
@@ -488,7 +497,7 @@ class MainActivity: ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("awaiting-apk-install", waitingForInstallPermission)
-        outState.putBoolean("awaiting-file-picker", fileCallback != null || waitingForFilePicker)
+        outState.putBoolean("awaiting-file-picker", fileCallback != null || waitingForFilePicker || awaitingPickerResult)
         pendingPickedFile?.let { outState.putString("pending-picked-file", it.toString()) }
         super.onSaveInstanceState(outState)
     }
@@ -545,16 +554,17 @@ class MainActivity: ComponentActivity() {
         super.onActivityResult(request,result,data)
         if (request==31) {
             waitingForFilePicker = false
-            awaitingPickerResult = false
             val values = if(result==RESULT_OK) data?.clipData?.let { clip -> Array(clip.itemCount) { clip.getItemAt(it).uri } } ?: data?.data?.let { arrayOf(it) } else null
             val activeCallback = fileCallback
             fileCallback = null
             if (activeCallback != null) {
+                awaitingPickerResult = false
                 pickerRecreated = false
                 pendingPickedFile = null
                 activeCallback.onReceiveValue(values)
             } else {
                 pickerRecreated = true
+                awaitingPickerResult = true
                 val chosenUri = values?.firstOrNull()
                 if (result == RESULT_OK && chosenUri != null) {
                     val token = UUID.randomUUID().toString().replace("-", "")
@@ -590,6 +600,7 @@ class MainActivity: ComponentActivity() {
                             JSONObject().put("cancelled", true)
                         }
                         pendingPickedFile = info
+                        awaitingPickerResult = false
                         main.post {
                             if (::web.isInitialized && !isDestroyed) {
                                 web.evaluateJavascript("window.dispatchEvent(new Event('planos-picked-file-ready'))", null)
@@ -597,9 +608,14 @@ class MainActivity: ComponentActivity() {
                         }
                     }
                 } else {
-                    pendingPickedFile = JSONObject().put("cancelled", true)
-                    if (::web.isInitialized && !isDestroyed) {
-                        web.evaluateJavascript("window.dispatchEvent(new Event('planos-picked-file-ready'))", null)
+                    pickerExecutor.execute {
+                        pendingPickedFile = JSONObject().put("cancelled", true)
+                        awaitingPickerResult = false
+                        main.post {
+                            if (::web.isInitialized && !isDestroyed) {
+                                web.evaluateJavascript("window.dispatchEvent(new Event('planos-picked-file-ready'))", null)
+                            }
+                        }
                     }
                 }
             }

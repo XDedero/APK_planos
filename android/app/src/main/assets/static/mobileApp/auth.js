@@ -9,6 +9,7 @@
     let refreshFlight = null;
     let refreshTimer = null;
     let redirectingToCompany = false;
+    let pendingPickerRestore = null;
     const sessionChannel = window.appStartupSession?.channel ??
         (typeof BroadcastChannel === 'function' ? new BroadcastChannel('planos-auth-session') : null);
     const modulesReady = new Promise(resolve => {
@@ -72,6 +73,7 @@
             ? 'La sesión está iniciada, pero no se pudo cargar el visor de planos. Recargue la página para volver a cargarlo.'
             : '';
         if (!user) {
+            pendingPickerRestore = null;
             window.companyAppearance.reset();
             modalSavedPlans.hide();
             document.getElementById('savedPlansContainer').replaceChildren();
@@ -79,9 +81,27 @@
             loginForm.hidden = false;
             switchView(viewLogin);
         } else if (previousId !== user.id || viewLogin.classList.contains('active')) {
-            switchView(viewMainMenu);
-            window.projectWorkspace?.restoreAfterPicker?.();
-            if (permissions.can_view) window.planWorkflow?.restore?.();
+            if (window.projectWorkspace?.hasPendingPickerRestore?.()) {
+                const targetUserId = user.id;
+                const restoreTask = Promise.resolve()
+                    .then(() => window.projectWorkspace.restoreAfterPicker())
+                    .catch(() => false)
+                    .then(restored => {
+                        if (!restored && appState.user?.id === targetUserId && !document.querySelector('.app-view.active')) {
+                            switchView(viewMainMenu);
+                            if (permissions.can_view) window.planWorkflow?.restore?.();
+                        }
+                        return restored;
+                    });
+                pendingPickerRestore = restoreTask;
+                restoreTask.finally(() => {
+                    if (pendingPickerRestore === restoreTask) pendingPickerRestore = null;
+                });
+            } else {
+                switchView(viewMainMenu);
+                window.projectWorkspace?.restoreAfterPicker?.();
+                if (permissions.can_view) window.planWorkflow?.restore?.();
+            }
         }
     }
 
@@ -170,6 +190,10 @@
         } catch (_) {
             applyUser(null);
             showLoginError('No se pudo abrir el almacenamiento local de la aplicación. Cierre y vuelva a abrir la app.');
+        }
+        if (redirectingToCompany) return;
+        if (pendingPickerRestore) {
+            try { await pendingPickerRestore; } catch (_) {}
         }
         if (redirectingToCompany) return;
         appState.authReady = true;

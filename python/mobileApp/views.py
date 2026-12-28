@@ -221,6 +221,9 @@ def plans(request):
 @api_permissions()
 def plan_detail(request, plan_id):
     plan = get_object_or_404(Plan.objects.defer('svg'), pk=plan_id)
+    if not plan.draft_of_id and not plan.auto_save:
+        plan.auto_save = True
+        Plan.objects.filter(pk=plan.pk, auto_save=False).update(auto_save=True)
     return JsonResponse(plan_data(plan, detail=True))
 
 

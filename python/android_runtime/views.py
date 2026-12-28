@@ -944,7 +944,14 @@ def remove_cloud_project(cloud_id):
                         state='done', error='Eliminado: el proyecto ya no existe en la nube.',
                     )
                     RemoteReference.objects.filter(pk__in=keys).delete()
-                removed = permanently_delete_plan_records(copies, keep_cloud=True)
+                ref_name = ((reference.metadata or {}).get('name') or '').strip() if reference else ''
+                removed = permanently_delete_plan_records(
+                    copies,
+                    keep_cloud=True,
+                    extra_cloud_keys=tuple(keys),
+                    extra_cloud_origins=(cloud_id,),
+                    extra_plan_names=(ref_name,) if ref_name else (),
+                )
             from . import engine, pdf_cache
             company_id = ((engine.principal or {}).get('user') or {}).get('company_id')
             if company_id:
@@ -964,7 +971,14 @@ def remove_cloud_project(cloud_id):
         raise CloudError('El servidor no confirmó la eliminación. La copia local se conserva.')
     with transaction.atomic():
         copies = list(PdfPlan.objects.filter(Q(cloud_origin=cloud_id)|Q(cloud_key=receipt['projectKey']),draft_of__isnull=True))
-        removed = permanently_delete_plan_records(copies, keep_cloud=True)
+        item_name = item.get('name', '').strip() if isinstance(item.get('name'), str) else ''
+        removed = permanently_delete_plan_records(
+            copies,
+            keep_cloud=True,
+            extra_cloud_keys=(receipt['projectKey'],) if receipt.get('projectKey') else (),
+            extra_cloud_origins=(cloud_id,),
+            extra_plan_names=(item_name,) if item_name else (),
+        )
     from . import engine, pdf_cache
     company_id = ((engine.principal or {}).get('user') or {}).get('company_id')
     if company_id:

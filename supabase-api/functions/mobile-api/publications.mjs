@@ -1,7 +1,7 @@
 /* Canonical PDF/XLSX publication. OAuth credentials and upload URLs stay here. */
 import {purgeTenantPlan} from './tenant_cleanup.mjs';
 export function createPublications(d) {
-  const {q,db,table,mirror,tenant,project,projects,findProject,canEdit,drive,credentials,requireValue:check,PublicError,digest,repairs,computeMetadataRevision}=d;
+  const {q,db,table,mirror,tenant,project,projects,findProject,canEdit,drive,credentials,requireValue:check,PublicError,digest,repairs,computeMetadataRevision,spareParts=null}=d;
   const fields='id,name,size,md5Checksum,sha256Checksum,parents,modifiedTime,version,trashed,appProperties';
   const MULTIPART_LIMIT=4*1024*1024;
   const uuid=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
@@ -399,7 +399,7 @@ export function createPublications(d) {
       if(wb||key) {
         await tx.unsafe(`DELETE FROM ${table(schema,'workbook_documents')} WHERE (($1 <> '' AND drive_file_id=$1) OR ($2 <> '' AND association_key=$2)) AND NOT EXISTS(SELECT 1 FROM ${table(schema,'pdf_plans')} WHERE workbook_id=${table(schema,'workbook_documents')}.id OR listing_id=${table(schema,'workbook_documents')}.id) AND NOT EXISTS(SELECT 1 FROM ${table(schema,'pdf_markers')} WHERE workbook_id=${table(schema,'workbook_documents')}.id) AND NOT EXISTS(SELECT 1 FROM ${table(schema,'saved_motors')} WHERE workbook_id=${table(schema,'workbook_documents')}.id)`,[wb,key]);
       }
-      await purgeTenantPlan(tx,table,tenantSchema,{projectKey:key,source:src});
+      await purgeTenantPlan(tx,table,tenantSchema,{projectKey:key,source:src,planName:item.name||'',user,spareParts});
       await tx.unsafe('DELETE FROM app_mobile.projects WHERE company_id=$1::uuid AND project_key=$2',[user.company_id,item.projectKey]);
       await tx.unsafe("DELETE FROM app_mobile.operations WHERE company_id=$1::uuid AND entity=$2 AND id<>$3::uuid",[user.company_id,item.projectKey,op.id]);
       await tx.unsafe("UPDATE app_mobile.operations SET state='committed',receipt=$2::jsonb WHERE id=$1::uuid",[op.id,db.json(receipt)]);

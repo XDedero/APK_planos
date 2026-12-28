@@ -221,9 +221,27 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
       }
       lastMaintenanceCheck.set(checkKey, entry);
     }
-    const [row] = await q(`SELECT ${dates} AS day, coalesce((SELECT revision::text
-       FROM ${model(user,'maintenanceinboxstate')} WHERE user_id=$1),'') AS revision`, [uid]);
-    return [user.company_id, uid, user.role, row.day, row.revision].join(':');
+    const withCreatedAt = await hasCreatedAtColumn(user);
+    const pendingSql = user.role === 'administrator'
+      ? `coalesce((SELECT string_agg(sub.id::text, ',') FROM (SELECT id FROM ${model(user,'maintenancesubmission')} WHERE status='pending' ORDER BY id LIMIT 50) sub), '')`
+      : "''";
+    const [row] = await q(`SELECT ${dates} AS day,
+       coalesce((SELECT revision::text FROM ${model(user,'maintenanceinboxstate')} WHERE user_id=$1),'') AS revision,
+       coalesce(stats.total, 0) AS total,
+       coalesce(stats.latest_id::text, '') AS latest_id,
+       coalesce(${withCreatedAt ? 'stats.latest_at::text' : "''"}, '') AS latest_at,
+       ${pendingSql} AS pending_sig
+       FROM (
+         SELECT count(*)::int AS total, max(n.id) AS latest_id${withCreatedAt ? ', max(n.created_at) AS latest_at' : ''}
+         FROM ${model(user,'maintenancenotification')} n
+         WHERE n.recipient_id=$1 AND n.kind <> 'update'
+           AND (n.button_deleted OR n.kind NOT IN ('alert','reminder','retry') OR n.responsible_id=$1)
+       ) stats`, [uid]);
+    return [
+      user.company_id, uid, user.role,
+      String(row.total ?? 0), String(row.latest_id ?? ''), String(row.latest_at ?? ''), String(row.pending_sig ?? ''),
+      row.day, row.revision,
+    ].join(':');
   }
 
   async function snapshot(user, uid) {
@@ -256,7 +274,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
         q(`SELECT id::text AS pk, id::text AS id, maintenance_key::text AS maintenance_key, plan_key, plan_name,
              button_name, piece, defect, assigner_name, assignee_name, status, attempt,
              performed_on::text AS performed_on, title, description, maintenance_title, maintenance_description,
-             maintenance_result, repair_feedback, maintenance_feedback, assigned_by_id
+             maintenance_result, repair_feedback, maintenance_feedback, assigned_by_id, assignee_id
            FROM ${model(user,'defectrepair')} WHERE id = ANY($1::uuid[])`, [repairIds]),
         q(`SELECT id AS pk, repair_id::text AS repair_id, maintenance FROM ${model(user,'repairevidence')}
            WHERE repair_id = ANY($1::uuid[]) ORDER BY id`, [repairIds]),
@@ -268,9 +286,19 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
         list.push({pk: photo.pk, maintenance: photo.maintenance});
         evidenceByRepair.set(photo.repair_id, list);
       }
+      const memberById = (repairs.length && user.role === 'administrator')
+        ? new Map((await getMembers()).map(member => [String(member.id), member]))
+        : new Map();
       for (const repair of repairs) {
-        const {assigned_by_id, ...fields} = repair;
+        const {assigned_by_id, assignee_id, ...fields} = repair;
         const assignedByMe = String(assigned_by_id) === String(uid);
+        const assigner = assigned_by_id != null ? memberById.get(String(assigned_by_id)) : null;
+        const assignedByPrimary = Boolean(assigner && (assigner.primary || assigner.primary_administrator));
+        const isAssignee = assignee_id != null ? String(assignee_id) === String(uid) : true;
+        const canDeclineMe = Boolean(
+          user.role === 'administrator' && repair.status !== 'done'
+          && isAssignee && !assignedByMe && (!assignedByPrimary || user.primary_administrator),
+        );
         let canReviewMe = assignedByMe && user.role === 'administrator';
         if (user.role === 'administrator' && repair.status === 'review' && repair.maintenance_key) {
           const currentBtn = await getButton(repair.maintenance_key);
@@ -281,6 +309,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
           ...fields,
           assigned_by_me: assignedByMe,
           can_review_me: canReviewMe,
+          can_decline_me: canDeclineMe,
           evidence: evidenceByRepair.get(repair.id) || [],
           active_parts: repairPartsMap.get(String(repair.id)) || [],
         });
@@ -331,6 +360,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
         if (row.repair_id) {
           repairTask = repairMap.get(String(row.repair_id)) || null;
           item.repair = repairTask;
+          item.can_decline_repair = Boolean(row.kind === 'repair' && repairTask?.can_decline_me);
           item.can_dismiss = repairTask ? repairTask.status === 'done' : (row.button_deleted || !actions.includes(row.kind));
           if (repairTask?.maintenance_key && repairTask.status === 'open') {
             const currentBtn = await getButton(repairTask.maintenance_key);
@@ -787,5 +817,5 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     });
     return {count: ids.length};
   }
-  return {snapshot, revision, reserve, upload, confirm, decide, evidence, dismiss, confirmDefect, reply, announce, cleanup, button, roles, repairReviewers, mayView, touch, hasCreatedAtColumn};
+  return {snapshot, revision, reserve, upload, confirm, decide, evidence, dismiss, confirmDefect, reply, announce, cleanup, button, roles, repairReviewers, mayView, touch, hasCreatedAtColumn, activeMembers};
 }

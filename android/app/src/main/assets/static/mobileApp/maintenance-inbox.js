@@ -126,12 +126,18 @@
             if (dismissed.has(String(card.dataset.noticeId))) card.remove();
         }
         const list = root.querySelector('#inboxList');
-        if (list && !list.querySelector('article.management-card') && !list.querySelector('[data-inbox-empty]')) {
-            const empty = document.createElement('p');
-            empty.className = 'management-card mb-0';
-            empty.dataset.inboxEmpty = 'true';
-            empty.textContent = 'Aún no tienes notificaciones.';
-            list.append(empty);
+        if (list) {
+            const hasVisible = Boolean(list.querySelector('article.management-card:not([hidden])') || root.querySelector('[data-review-item]'));
+            const empty = list.querySelector('[data-inbox-empty]');
+            if (empty) {
+                empty.hidden = hasVisible;
+            } else if (!hasVisible) {
+                const placeholder = document.createElement('p');
+                placeholder.className = 'management-card mb-0';
+                placeholder.dataset.inboxEmpty = 'true';
+                placeholder.textContent = 'Aún no tienes notificaciones.';
+                list.append(placeholder);
+            }
         }
     }
 
@@ -280,13 +286,14 @@
         if (!item || !list) return;
         const emptyMessage = list.querySelector('[data-inbox-empty]');
         const firstVisible = () => list.querySelector('article[data-notice-id]:not([hidden]), [data-inbox-item]:not([hidden])');
+        const hasVisibleItems = () => Boolean(firstVisible() || body.querySelector('[data-review-item]'));
         showError();
         pending += 1;
         version += 1;
         reading?.abort();
         const wasFocused = item.contains(document.activeElement);
         item.hidden = true;
-        if (emptyMessage) emptyMessage.hidden = Boolean(firstVisible());
+        if (emptyMessage) emptyMessage.hidden = hasVisibleItems();
         if (wasFocused) {
             (list.querySelector('article:not([hidden]) button, [data-inbox-item]:not([hidden]) button') ||
                 inbox.querySelector('nav a'))?.focus();
@@ -306,7 +313,7 @@
             if (item.isConnected) showError('No se pudo eliminar la notificación. Puedes volver a intentarlo.');
         } finally {
             pending -= 1;
-            if (emptyMessage) emptyMessage.hidden = Boolean(firstVisible());
+            if (emptyMessage) emptyMessage.hidden = hasVisibleItems();
             if (!firstVisible() && item.parentElement !== list && list.isConnected &&
                     inbox.querySelector('[data-inbox-pages]')) refreshInbox({ force: true });
         }

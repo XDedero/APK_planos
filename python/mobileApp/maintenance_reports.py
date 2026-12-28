@@ -308,49 +308,128 @@ def refresh_button_inboxes(button, previous=None, *, users=None, created=False):
 
 
 def archive_deleted_button(button):
-    """Keep the notification and latest text after a published button is removed."""
-    if not button.maintenance_key or button.plan.draft_of_id:
+    """Remove all notifications and open work tied to a deleted published button."""
+    if button.plan.draft_of_id:
         return
-    notices = MaintenanceNotification.objects.filter(maintenance_key=button.maintenance_key).exclude(
-        kind=MaintenanceNotification.Kind.REVIEW,
-    )
-    affected = set(notices.values_list('recipient_id', flat=True))
-    report = MaintenanceSubmission.objects.select_for_update().filter(
-        maintenance_key=button.maintenance_key, status__in=OPEN_STATUSES,
-    ).first()
-    approved = LatestMaintenance.objects.filter(pk=button.maintenance_key).first()
-    text = approved or (report if report and report.status == report.Status.PENDING else None)
-    if report or approved:
-        responsible, supervisors = button_users(button)
-        for user in (*responsible, *supervisors):
-            if user.pk not in affected:
-                affected.add(user.pk)
-                MaintenanceNotification.objects.create(
-                    kind=MaintenanceNotification.Kind.CONFIRMED, maintenance_key=button.maintenance_key,
-                    recipient=user, responsible_name='', last_maintenance=(
-                        button.last_maintenance or (approved.performed_on if approved else report.last_maintenance)),
-                    due_date=button.next_maintenance or button.last_maintenance or timezone.localdate(),
-                    button_name=(button.name if isinstance(button, Motor) else button.label) or 'Botón',
-                    plan_name=button.plan.name, day=timezone.localdate(),
-                )
-    if report:
-        mark_for_cleanup(report)
-    values = {'button_deleted': True}
-    if text:
-        values.update(title=text.title, description=text.description)
+    from uuid import UUID
+    from django.db.models import Q
+    from .maintenance_alerts import button_name
+    from .models import DefectRepair, ResolvedDefect
+    from .repair_evidence import release_evidence
+
+    key = button.maintenance_key
+    model = type(button)
+    is_motor = isinstance(button, Motor)
+    label_field = 'name' if is_motor else 'label'
+    if key:
+        pdf_qs = PdfMarker.objects.filter(plan__draft_of__isnull=True, maintenance_key=key)
+        motor_qs = Motor.objects.filter(plan__draft_of__isnull=True, maintenance_key=key)
+        if is_motor:
+            motor_qs = motor_qs.exclude(pk=button.pk)
+        else:
+            pdf_qs = pdf_qs.exclude(pk=button.pk)
+        exclusive_key = not pdf_qs.exists() and not motor_qs.exists()
     else:
-        values['description'] = '\n'.join(
-            f"{row['key']}: {row['value']}" for row in (button.descriptions or []) if row.get('value')
-        )
-    notices.update(**values)
-    touch_inboxes(affected)
+        exclusive_key = False
+    affected = set()
+
+    repair_ids_from_defects = []
+    for row in (button.maintenance_defects or []):
+        raw_id = row.get('repair_id') if isinstance(row, dict) else None
+        if raw_id:
+            try:
+                repair_ids_from_defects.append(UUID(str(raw_id)))
+            except (TypeError, ValueError):
+                pass
+    repair_q = Q()
+    if repair_ids_from_defects:
+        repair_q |= Q(pk__in=repair_ids_from_defects)
+    if exclusive_key:
+        repair_q |= Q(maintenance_key=key)
+    if repair_q:
+        repairs = list(DefectRepair.objects.select_for_update().filter(repair_q))
+        all_repair_ids = [task.pk for task in repairs]
+        if all_repair_ids:
+            repair_notices = MaintenanceNotification.objects.filter(repair_id__in=all_repair_ids)
+            affected.update(repair_notices.values_list('recipient_id', flat=True))
+            repair_notices.delete()
+        open_repair_ids = []
+        for task in repairs:
+            if task.status != DefectRepair.Status.DONE:
+                if task.status == DefectRepair.Status.REVIEW:
+                    confirm_maintenance_parts(repair=task)
+                release_evidence(task)
+                ResolvedDefect.objects.get_or_create(pk=task.pk)
+                if task.assignee_id:
+                    affected.add(task.assignee_id)
+                if task.assigned_by_id:
+                    affected.add(task.assigned_by_id)
+                open_repair_ids.append(task.pk)
+        if open_repair_ids:
+            DefectRepair.objects.filter(pk__in=open_repair_ids).delete()
+
+    defect_q = Q()
+    if exclusive_key:
+        defect_q |= Q(maintenance_key=key)
+    label = button_name(button)
+    raw_label = (getattr(button, label_field, '') or '').strip()
+    if raw_label:
+        same_label = model.objects.filter(
+            plan_id=button.plan_id, **{f'{label_field}__iexact': label},
+        ).exclude(pk=button.pk).exists()
+    else:
+        same_label = False
+    if not same_label:
+        defect_q |= Q(maintenance_key__isnull=True, plan_name=button.plan.name, button_name=label)
+    elif button.maintenance_defects:
+        piece_q = Q()
+        for row in button.maintenance_defects:
+            piece = row.get('key', '').strip() if isinstance(row, dict) else ''
+            if piece:
+                piece_q |= Q(title=piece[:120]) | Q(message__contains=f'· {piece} ·')
+        if piece_q:
+            defect_q |= Q(maintenance_key__isnull=True, plan_name=button.plan.name, button_name=label) & piece_q
+    if defect_q:
+        defect_qs = MaintenanceNotification.objects.filter(
+            kind=MaintenanceNotification.Kind.DEFECT,
+        ).filter(defect_q)
+        affected.update(defect_qs.values_list('recipient_id', flat=True))
+        defect_qs.delete()
+
+    if exclusive_key:
+        for report in MaintenanceSubmission.objects.select_for_update().filter(
+            maintenance_key=key, status__in=OPEN_STATUSES,
+        ):
+            review_notices = MaintenanceNotification.objects.filter(review_report=report)
+            affected.update(review_notices.values_list('recipient_id', flat=True))
+            if report.submitted_by_id:
+                affected.add(report.submitted_by_id)
+            uploading = report.status == report.Status.UPLOADING
+            if not uploading:
+                confirm_maintenance_parts(submission=report)
+            if report.drive_images:
+                mark_for_cleanup(report, restore_parts=uploading)
+                transaction.on_commit(lambda r=report: cleanup_report(r))
+            else:
+                if uploading:
+                    restore_maintenance_parts(
+                        submission=report,
+                        note=f'Devolución de mantención: {report.button_name or ""}'.strip(),
+                    )
+                review_notices.delete()
+                report.delete()
+        remaining = MaintenanceNotification.objects.filter(maintenance_key=key)
+        affected.update(remaining.values_list('recipient_id', flat=True))
+        remaining.delete()
+        LatestMaintenance.objects.filter(pk=key).delete()
+
     if affected:
-        transaction.on_commit(push_worker_wakeup.set)
+        touch_inboxes(affected)
 
 
 def archive_plan_buttons(plan, buttons):
     if not plan.draft_of_id:
-        for button in buttons.filter(maintenance_key__isnull=False).select_for_update().order_by('pk'):
+        for button in buttons.select_for_update().order_by('pk'):
             button.plan = plan
             archive_deleted_button(button)
 
@@ -359,10 +438,10 @@ def cleanup_reports():
     from .repair_evidence import cleanup_repair_evidence
     cleanup_repair_evidence()
     cutoff = timezone.now() - timedelta(hours=1)
-    MaintenanceSubmission.objects.filter(
+    for stale in MaintenanceSubmission.objects.filter(
         status=MaintenanceSubmission.Status.UPLOADING, created_at__lt=cutoff,
-    ).update(status=MaintenanceSubmission.Status.CLEANUP, title='', description='', submitted_by=None,
-             plan_name='', button_name='', responsible_name='')
+    ):
+        mark_for_cleanup(stale)
     queue = MaintenanceSubmission.objects.filter(status=MaintenanceSubmission.Status.CLEANUP).order_by('created_at')
     reports = list(queue[:20])
     if not reports:

@@ -78,10 +78,18 @@
       if (noticeId) dismissed.add(String(noticeId));
       if (card && list) {
         card.remove();
-        if (!list.querySelector('article.management-card') && !list.querySelector('[data-inbox-empty]')) {
+        const hasVisible = Boolean(
+          list.querySelector('article.management-card:not([hidden])')
+          || document.getElementById('maintenanceInbox')?.querySelector('[data-review-item]'),
+        );
+        const existingEmpty = list.querySelector('[data-inbox-empty]');
+        if (existingEmpty) {
+          existingEmpty.hidden = hasVisible;
+        } else if (!hasVisible) {
           const empty = document.createElement('p');
           empty.className = 'management-card mb-0';
           empty.dataset.inboxEmpty = 'true';
+          empty.dataset.nativeCreated = '1';
           empty.textContent = 'Aún no tienes notificaciones.';
           list.append(empty);
         }
@@ -113,7 +121,11 @@
       if (isDismiss) {
         if (noticeId) dismissed.delete(String(noticeId));
         if (card && list) {
-          list.querySelector('[data-inbox-empty]')?.remove();
+          const existingEmpty = list.querySelector('[data-inbox-empty]');
+          if (existingEmpty) {
+            if (existingEmpty.dataset.nativeCreated === '1') existingEmpty.remove();
+            else existingEmpty.hidden = true;
+          }
           if (nextSibling && nextSibling.parentElement === list) list.insertBefore(card, nextSibling);
           else list.append(card);
         }

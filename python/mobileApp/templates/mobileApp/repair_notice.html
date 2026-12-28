@@ -33,7 +33,7 @@
       </form>
     </dialog>
   {% endif %}
-  {% if can_reply and task.assigned_by_id != request.user.pk and task.status != 'done' %}
+  {% if item.can_decline_repair %}
     <form class="d-inline" method="post" action="{% url 'decline_repair' task.pk %}">
       {% csrf_token %}<button type="submit" class="btn btn-outline-danger btn-sm">Eliminar solicitud de arreglo</button>
     </form>

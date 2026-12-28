@@ -1,7 +1,7 @@
 /** Direct batched project queries without N+1 per-project SQL loops. */
 import { purgeTenantPlan } from './tenant_cleanup.mjs';
 
-export function createProjects({ db, q, table, tenant, mirror, requireValue, getPublications, getRepairs, userId }) {
+export function createProjects({ db, q, table, tenant, mirror, requireValue, getPublications, getRepairs, getSpareParts = null, userId }) {
   function resolveGrant(user, owner, grantRow) {
     if (!['administrator', 'worker'].includes(user.role)) return { level: null, sector_id: '' };
     if (user.primary_administrator || owner === user.username) return { level: 'full', sector_id: '' };
@@ -106,13 +106,14 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
     return `COALESCE((SELECT md5(COALESCE(p.name, '') || '|' || COALESCE(to_jsonb(p)->'sectors', '[]'::jsonb)::text || '|' || COALESCE(to_jsonb(p)->'display_settings', '{}'::jsonb)::text || '|' || COALESCE((SELECT json_agg(json_build_object('id', m.id, 'page', m.page, 'x', m.x, 'y', m.y, 'label', m.label, 'sheet', m.sheet_name, 'color', m.button_color, 'cat', m.category_id, 'area', m.has_area, 'rx', m.area_radius_x, 'ry', m.area_radius_y, 'shape', m.area_shape, 'scale', m.button_scale, 'desc', m.show_description, 'descs', m.descriptions, 'psrc', m.piece_source, 'ssheet', m.source_sheet, 'sector', to_jsonb(m)->>'sector_id', 'mkey', m.maintenance_key, 'lm', m.last_maintenance, 'mi', m.maintenance_interval, 'mu', m.maintenance_unit, 'resp', m.maintenance_responsibles, 'sup', m.maintenance_supervisors, 'defects', to_jsonb(m)->'maintenance_defects') ORDER BY m.id)::text FROM ${table(tenantSchema, 'mobileApp_pdfmarker')} m WHERE m.plan_id = p.id), '[]'))), '')`;
   }
 
-  async function pruneOrphanMirrorRow(user, { id, projectKey, workbook } = {}) {
+  async function pruneOrphanMirrorRow(user, { id, projectKey, workbook, name = '' } = {}) {
     const src = String(id || '').trim();
     const key = String(projectKey || '').trim();
     const wb = String(workbook || '').trim();
     if (!src && !key) return;
     const schema = mirror(user);
     const tenantSchema = tenant(user);
+    const spareParts = typeof getSpareParts === 'function' ? getSpareParts() : null;
     const run = async tx => {
       if (tx.unsafe) {
         await tx.unsafe('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [user.company_id + '/' + (key || src)]);
@@ -140,7 +141,7 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
             [user.company_id, key],
           );
         }
-        await purgeTenantPlan(tx, table, tenantSchema, { projectKey: key, source: src });
+        await purgeTenantPlan(tx, table, tenantSchema, { projectKey: key, source: src, planName: name, user, spareParts });
       }
     };
     try {
@@ -193,7 +194,7 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
       versionOnly ? Promise.resolve({}) : repairs.projectState(user, row.association_key),
     ]);
     if (!source || !workbook || source.trashed || workbook.trashed) {
-      await pruneOrphanMirrorRow(user, { id: row.drive_file_id, projectKey: row.association_key, workbook: row.excel_id });
+      await pruneOrphanMirrorRow(user, { id: row.drive_file_id, projectKey: row.association_key, workbook: row.excel_id, name: row.name });
       requireValue(false, 'El proyecto fue eliminado de la nube.', 404);
     }
     requireValue(
@@ -491,6 +492,7 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
               id: check.item.id,
               projectKey: check.item.projectKey,
               workbook: check.item.workbook,
+              name: check.item.name,
             });
             deleted.push({
               cloud_key: check.item.projectKey || '',

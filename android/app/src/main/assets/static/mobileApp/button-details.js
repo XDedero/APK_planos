@@ -451,16 +451,24 @@
             context.saving = false;
             if (isCurrent(context)) {
                 if (finish) render(context);
-                if (context.repeatSave) { context.repeatSave = false; if (isLiveAutoSave()) saveDetails(false); }
+                if (context.repeatSave) { context.repeatSave = false; if (context.mode !== 'maintenance' && isLiveAutoSave()) saveDetails(false); }
                 if (!context.editing && ['name', 'appearance'].includes(context.mode)) modal.hide();
             }
         }
     }
-    async function refreshLive(plan) {
+    async function refreshLive(plan, meta = {}) {
         const context = current;
         if (!context || context.editing || context.saving || !dialog.classList.contains('show')) return;
         const buttons = (context.options.kind === 'pdf' ? plan.markers : plan.motors) || [];
-        const updated = buttons.find(item => item.id === context.button.id);
+        let updated = buttons.find(item => item.id === context.button.id);
+        if (!updated && meta.replaced && context.options.kind === 'pdf') {
+            const matches = buttons.filter(item =>
+                item.page === context.button.page
+                && Math.abs(item.x - context.button.x) < 1e-4
+                && Math.abs(item.y - context.button.y) < 1e-4
+                && (item.sheet_name || '') === (context.button.sheet_name || ''));
+            if (matches.length === 1) updated = matches[0];
+        }
         if (!updated) { modal.hide(); return; }
         Object.assign(context.button, updated);
         render(context);
@@ -474,7 +482,9 @@
         } catch (_) {}
     }
     byId('Save').onclick = () => saveDetails();
-    dialog.addEventListener('change', () => { if (current?.editing && isLiveAutoSave()) saveDetails(false); });
+    dialog.addEventListener('change', () => {
+        if (current?.editing && current.mode !== 'maintenance' && isLiveAutoSave()) saveDetails(false);
+    });
     dialog.addEventListener('hide.bs.modal', event => { if (current?.saving) event.preventDefault(); });
     dialog.addEventListener('hidden.bs.modal', () => {
         const nextAction = closingForAction ? pendingAction : null;

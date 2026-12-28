@@ -1,7 +1,7 @@
 from copy import copy
 from uuid import uuid4
 
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.http import JsonResponse, Http404
 from django.shortcuts import get_object_or_404
@@ -74,6 +74,8 @@ def button_details(request, kind, button_id):
                     if not button.plan.draft_of_id:
                         setattr(button, name_field, name.strip())
                         notify_defects([(button, previous.maintenance_defects)], request.user, catalog=catalog)
+            except PermissionDenied as exc:
+                return error_response(str(exc) or 'Solo un administrador puede asignar arreglos.', status=403)
             except ValidationError as exc:
                 return error_response(exc)
             for field, value in maintenance.items():

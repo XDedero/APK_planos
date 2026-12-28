@@ -398,7 +398,7 @@ async function drive(user:any,path:string,options:RequestInit={}) {
   if(response.status===401) { driveTokens.delete(user.company_id); driveTokenRefreshes.delete(user.company_id); credentialsCache.delete(user.company_id); }
   return response;
 }
-const {projects,projectsWithMeta,project,liveState,setAutoSave,permittedFile,computeMetadataRevision}=createProjects({db,q,table,tenant,mirror,requireValue,getPublications:()=>publications,getRepairs:()=>repairs,userId});
+const {projects,projectsWithMeta,project,liveState,setAutoSave,permittedFile,computeMetadataRevision}=createProjects({db,q,table,tenant,mirror,requireValue,getPublications:()=>publications,getRepairs:()=>repairs,getSpareParts:()=>spareParts,userId});
 
 async function editGrants(user:any,id:string,req:Request) {
   const item=(await projects(user)).find((candidate:any)=>candidate.id===id||candidate.projectKey===id);
@@ -684,7 +684,7 @@ const findProject=async(user:any,key:string)=>{
   try { return await project(user,key,{versionOnly:true}); }
   catch(error:any) { if(error?.status===404) return null; throw error; }
 };
-const publications=createPublications({q,db,table,mirror,tenant,project,projects,findProject,canEdit,drive,credentials,requireValue,PublicError,digest,repairs,computeMetadataRevision});
+const publications=createPublications({q,db,table,mirror,tenant,project,projects,findProject,canEdit,drive,credentials,requireValue,PublicError,digest,repairs,computeMetadataRevision,spareParts});
 
 async function administration(user:any,action:string,req:Request) {
   admin(user);

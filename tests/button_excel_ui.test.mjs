@@ -173,3 +173,16 @@ test('workbook-editor.js seedInitialTile and ensureSheetLayout populate tile cac
   assert.equal(editor.metadata.sheets[1].columns, 26);
   assert.equal(editor.statusCalls.at(-1).tone, 'error');
 });
+
+test('button-details.js disables auto-save while editing maintenance and inbox scripts check data-review-item', () => {
+  const detailsSrc = fs.readFileSync(path.join(staticDir, 'button-details.js'), 'utf8');
+  assert.match(detailsSrc, /dialog\.addEventListener\('change',[\s\S]*current\.mode !== 'maintenance' && isLiveAutoSave\(\)/);
+  assert.match(detailsSrc, /context\.repeatSave = false; if \(context\.mode !== 'maintenance' && isLiveAutoSave\(\)\)/);
+
+  const inboxSrc = fs.readFileSync(path.join(staticDir, 'maintenance-inbox.js'), 'utf8');
+  assert.match(inboxSrc, /root\.querySelector\('\[data-review-item\]'\)/);
+  assert.match(inboxSrc, /const hasVisibleItems = \(\) => Boolean\(firstVisible\(\) \|\| body\.querySelector\('\[data-review-item\]'\)\)/);
+
+  const nativeNotifSrc = fs.readFileSync(path.join(root, 'web/native/notifications.js'), 'utf8');
+  assert.match(nativeNotifSrc, /querySelector\('\[data-review-item\]'\)/);
+});

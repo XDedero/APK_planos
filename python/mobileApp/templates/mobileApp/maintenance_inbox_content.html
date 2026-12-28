@@ -4,7 +4,7 @@
     <h2 id="maintenance-review-heading" class="h4 mb-3">Mantenciones por revisar</h2>
     <div class="d-grid gap-3">
       {% for report in review_page %}
-        <article class="management-card text-break">
+        <article class="management-card text-break" data-review-item>
           <h3 class="h5">{% include 'mobileApp/maintenance_notice_text.html' with heading=True %}</h3>
           {% include 'mobileApp/maintenance_notice_text.html' %}
           {% if report.drive_images %}
@@ -86,9 +86,8 @@
       {% endif %}
     {% endif %}
   </article>
-  {% empty %}
-  <p class="management-card mb-0" data-inbox-empty>{% if not inbox_cached %}Cargando notificaciones…{% else %}Aún no tienes notificaciones.{% endif %}</p>
   {% endfor %}
+  <p class="management-card mb-0" data-inbox-empty{% if page or review_page %} hidden{% endif %}>{% if not inbox_cached %}Cargando notificaciones…{% else %}Aún no tienes notificaciones.{% endif %}</p>
 </div>
 {% if page.has_other_pages %}
   <nav class="d-flex flex-wrap align-items-center gap-3 mt-4" aria-label="Páginas del buzón" data-inbox-pages>

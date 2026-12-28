@@ -13,6 +13,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 test('inbox.revision throttles pruneExpired/ensureOwnAlerts within 60s while reflecting state updates immediately', async () => {
   let stateRev = 'rev-1';
+  let notifTotal = 0;
+  let pendingSig = '';
   let deleteCalls = 0;
   let alertScanCalls = 0;
   const user = { company_id: 'comp-1', username: 'worker_1', role: 'worker', primary_administrator: false, first_name: 'Ana', last_name: 'Op' };
@@ -32,7 +34,7 @@ test('inbox.revision throttles pruneExpired/ensureOwnAlerts within 60s while ref
       return [];
     }
     if (s.includes('maintenanceinboxstate')) {
-      return [{ day: '2026-12-23', revision: stateRev }];
+      return [{ day: '2026-12-23', revision: stateRev, total: notifTotal, latest_id: notifTotal ? '9' : '', latest_at: '', pending_sig: pendingSig }];
     }
     if (s.includes('FROM "tenant_a"."mobileApp_maintenancenotification" n')) {
       return [];
@@ -62,6 +64,13 @@ test('inbox.revision throttles pruneExpired/ensureOwnAlerts within 60s while ref
   assert.equal(deleteCalls, 1, 'Expected pruneExpired to be throttled within 60s on polling revision()');
   assert.equal(alertScanCalls, 1, 'Expected ensureOwnAlerts to be throttled within 60s on polling revision()');
   assert.ok(second.endsWith(':rev-2'), 'Expected revision token to immediately reflect state change');
+
+  notifTotal = 3;
+  pendingSig = '41,42';
+  const third = await inbox.revision(user, 7);
+  assert.notEqual(third, second, 'Expected revision token to reflect live notification and pending submission changes');
+  assert.ok(third.endsWith(':rev-2'));
+  assert.ok(third.includes(':3:9:') && third.includes(':41,42:'));
 
   const snap = await inbox.snapshot(user, 7);
   assert.equal(deleteCalls, 2, 'Expected snapshot() to force pruneExpired check');

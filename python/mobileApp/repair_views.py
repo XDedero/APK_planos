@@ -228,6 +228,16 @@ def decision(data, name):
     return value == 'accept'
 
 
+def can_decline_repair(user, task):
+    if (not task or not is_administrator(user) or task.status == DefectRepair.Status.DONE
+            or task.assignee_id != user.pk or task.assigned_by_id == user.pk):
+        return False
+    if (task.assigned_by_id and task.assigned_by is not None
+            and is_primary_administrator(task.assigned_by) and not is_primary_administrator(user)):
+        return False
+    return True
+
+
 @require_POST
 @never_cache
 def review_repair(request, repair_id):
@@ -300,6 +310,9 @@ def review_repair(request, repair_id):
                     MaintenanceNotification.objects.create(
                         kind=MaintenanceNotification.Kind.GENERAL,
                         recipient_id=task.assignee_id,
+                        maintenance_key=task.maintenance_key,
+                        plan_name=task.plan_name,
+                        button_name=task.button_name,
                         day=timezone.localdate(),
                         sender_name=account_name(request.user),
                         title='Arreglo confirmado',
@@ -337,7 +350,11 @@ def decline_repair(request, repair_id):
         assigned_by=request.user).exclude(status=DefectRepair.Status.DONE)
     key = get_object_or_404(tasks.only('maintenance_key')).maintenance_key
     published_button(key, lock=True)
-    task = get_object_or_404(tasks.select_for_update())
+    task = get_object_or_404(
+        tasks.select_related('assigned_by', 'assigned_by__app_profile').select_for_update(of=('self',))
+    )
+    if not can_decline_repair(request.user, task):
+        raise PermissionDenied
     inspect_recipients = set(
         task.notices.filter(kind=MaintenanceNotification.Kind.INSPECT).values_list('recipient_id', flat=True)
     )
@@ -345,9 +362,17 @@ def decline_repair(request, repair_id):
     detach_defect(task, resolved=False, user=request.user)
     release_evidence(task)
     if task.assigned_by_id:
-        MaintenanceNotification.objects.create(kind=MaintenanceNotification.Kind.GENERAL, recipient_id=task.assigned_by_id,
-            day=timezone.localdate(), sender_name=task.assignee_name, title='Solicitud de arreglo eliminada',
-            message=f'{task.assignee_name} declinó el arreglo de {task.piece} en {task.button_name} del plano {task.plan_name}.')
+        MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.GENERAL,
+            recipient_id=task.assigned_by_id,
+            maintenance_key=task.maintenance_key,
+            plan_name=task.plan_name,
+            button_name=task.button_name,
+            day=timezone.localdate(),
+            sender_name=task.assignee_name,
+            title='Solicitud de arreglo eliminada',
+            message=f'{task.assignee_name} declinó el arreglo de {task.piece} en {task.button_name} del plano {task.plan_name}.',
+        )
     touch_inboxes({pk for pk in (task.assignee_id, task.assigned_by_id, *inspect_recipients) if pk})
     task.delete()
     transaction.on_commit(push_worker_wakeup.set)

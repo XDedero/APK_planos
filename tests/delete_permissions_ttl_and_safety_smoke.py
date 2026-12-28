@@ -294,3 +294,171 @@ with tempfile.TemporaryDirectory(prefix='planos-parity-4cb0-', ignore_cleanup_er
     assert 'Confirmar desperfecto' in inbox_html and 'confirm_defect_notification' in inbox_html
 
     print('PASS: delete permission delegation, permanent delete, 24h TTL, defect confirm, 952851d safety guards, and 3ccf106 UI.')
+
+    # 7. PWA parity checks: can_decline_repair, button_details 403, archive_deleted_button total purge,
+    #    permanently_delete_plan_records with extra_* (no local PdfPlan), and inbox template invariants.
+    from django.core.exceptions import PermissionDenied
+    from mobileApp.button_views import button_details
+    from mobileApp.maintenance_reports import archive_deleted_button
+    from mobileApp.models import LatestMaintenance, MaintenancePartUsage, MaintenanceSubmission, ResolvedDefect, SparePart
+    from mobileApp.repair_views import can_decline_repair, decline_repair
+
+    s2_admin = User.objects.create(username='s2_admin', first_name='Sofía', last_name='Admin2', is_staff=True)
+    s2_admin.set_unusable_password(); s2_admin.save(); s2_admin.user_permissions.add(admin_perm)
+    UserProfile.objects.create(user=s2_admin, rut='66666666-6', role='administrator', can_delete_plans=False)
+
+    s3_admin = User.objects.create(username='s3_admin', first_name='Diego', last_name='Admin3', is_staff=True)
+    s3_admin.set_unusable_password(); s3_admin.save(); s3_admin.user_permissions.add(admin_perm)
+    UserProfile.objects.create(user=s3_admin, rut='77777777-7', role='administrator', can_delete_plans=False)
+
+    mk_perm = uuid4()
+    rep_by_primary = DefectRepair.objects.create(
+        id=uuid4(), maintenance_key=mk_perm, plan_key='pk_p', plan_name='Plano Perm', button_name='B1',
+        piece='Eje', defect='Desgaste', assigned_by=p2, assignee=s2_admin,
+        assigner_name='Ana', assignee_name='Sofía', status=DefectRepair.Status.OPEN, attempt=0,
+    )
+    assert can_decline_repair(s2_admin, rep_by_primary) is False
+    assert can_decline_repair(w2, rep_by_primary) is False
+    req_bad_dec = rf.post(f'/notificaciones/arreglos/{rep_by_primary.pk}/declinar/')
+    req_bad_dec.user = s2_admin
+    try:
+        decline_repair(req_bad_dec, rep_by_primary.pk)
+        raise AssertionError('Expected PermissionDenied when ordinary admin declines primary admin repair')
+    except PermissionDenied:
+        pass
+
+    rep_by_other_admin = DefectRepair.objects.create(
+        id=uuid4(), maintenance_key=mk_perm, plan_key='pk_p', plan_name='Plano Perm', button_name='B2',
+        piece='Polea', defect='Ruido', assigned_by=s3_admin, assignee=s2_admin,
+        assigner_name='Diego', assignee_name='Sofía', status=DefectRepair.Status.OPEN, attempt=0,
+    )
+    assert can_decline_repair(s2_admin, rep_by_other_admin) is True
+    req_ok_dec = rf.post(f'/notificaciones/arreglos/{rep_by_other_admin.pk}/declinar/')
+    req_ok_dec.user = s2_admin
+    resp_ok_dec = decline_repair(req_ok_dec, rep_by_other_admin.pk)
+    assert resp_ok_dec.status_code == 302
+    assert MaintenanceNotification.objects.filter(
+        kind='general', recipient=s3_admin, title='Solicitud de arreglo eliminada',
+        maintenance_key=mk_perm, plan_name='Plano Perm', button_name='B2',
+    ).exists()
+
+    rep_for_primary = DefectRepair.objects.create(
+        id=uuid4(), maintenance_key=mk_perm, plan_key='pk_p', plan_name='Plano Perm', button_name='B3',
+        piece='Tapa', defect='Grieta', assigned_by=s3_admin, assignee=p2,
+        assigner_name='Diego', assignee_name='Ana', status=DefectRepair.Status.OPEN, attempt=0,
+    )
+    assert can_decline_repair(p2, rep_for_primary) is True
+    req_p_dec = rf.post(f'/notificaciones/arreglos/{rep_for_primary.pk}/declinar/')
+    req_p_dec.user = p2
+    assert decline_repair(req_p_dec, rep_for_primary.pk).status_code == 302
+
+    # button_details POST returns 403 JSON when worker attempts to assign a repair
+    wb_bd = WorkbookDocument.objects.create(name='bd.xlsx', content=make_xlsx_bytes(), updated_by=p2)
+    plan_bd = PdfPlan.objects.create(
+        name='Plano BD', source=ContentFile(b'%PDF-1.4\n', name='bd.pdf'), size=9,
+        pages=[{'width': 600, 'height': 800}], workbook=wb_bd, imported_by=w2,
+        owner_username=w2.username, auto_save=True, cloud_key='project_bd',
+    )
+    mk_bd = uuid4()
+    marker_bd = PdfMarker.objects.create(
+        plan=plan_bd, page=1, x=0.4, y=0.4, label='Bomba BD', sheet_name='Datos',
+        workbook=wb_bd, maintenance_key=mk_bd,
+    )
+    req_bd = rf.post(
+        f'/api/buttons/pdf/{marker_bd.pk}/details/',
+        data=json.dumps({
+            'name': 'Bomba BD',
+            'maintenance_defects': [{
+                'key': 'Sello', 'value': 'Fuga', 'urgency': 5,
+                'recipient': str(s2_admin.pk), 'assign_repair': True,
+            }],
+        }),
+        content_type='application/json',
+    )
+    req_bd.user = w2
+    resp_bd = button_details(req_bd, kind='pdf', button_id=marker_bd.pk)
+    assert resp_bd.status_code == 403, (resp_bd.status_code, resp_bd.content)
+
+    # archive_deleted_button removes ALL notifications, open submissions, open/review repairs & LatestMaintenance
+    sub_bd = MaintenanceSubmission.objects.create(
+        maintenance_key=mk_bd, submitted_by=w2, status=MaintenanceSubmission.Status.PENDING,
+        last_maintenance=today, due_date=today, plan_name='Plano BD', button_name='Bomba BD',
+        responsible_name='Eva', title='Prev', description='Ok', drive_images=[],
+    )
+    LatestMaintenance.objects.create(maintenance_key=mk_bd, title='Prev', description='Ok', performed_on=today)
+    rep_bd = DefectRepair.objects.create(
+        id=uuid4(), maintenance_key=mk_bd, plan_key='project_bd', plan_name='Plano BD', button_name='Bomba BD',
+        piece='Sello', defect='Fuga', assigned_by=p2, assignee=w2,
+        assigner_name='Ana', assignee_name='Eva', status=DefectRepair.Status.REVIEW, attempt=1,
+    )
+    MaintenanceNotification.objects.create(
+        kind='review', review_report=sub_bd, maintenance_key=mk_bd, recipient=p2,
+        responsible_name='Eva', day=today, plan_name='Plano BD', button_name='Bomba BD',
+    )
+    MaintenanceNotification.objects.create(
+        kind='defect', maintenance_key=None, recipient=p2,
+        responsible_name='', day=today, plan_name='Plano BD', button_name='Bomba BD',
+        message='Urgencia 8,0/10 · Sello · Bomba BD', description='Fuga',
+    )
+    MaintenanceNotification.objects.create(
+        kind='repair', repair=rep_bd, maintenance_key=mk_bd, recipient=w2,
+        responsible_name='Eva', day=today, plan_name='Plano BD', button_name='Bomba BD',
+    )
+    archive_deleted_button(marker_bd)
+    assert not MaintenanceNotification.objects.filter(plan_name='Plano BD').exists()
+    assert not MaintenanceSubmission.objects.filter(pk=sub_bd.pk).exists()
+    assert not DefectRepair.objects.filter(pk=rep_bd.pk).exists()
+    assert ResolvedDefect.objects.filter(pk=rep_bd.pk).exists()
+    assert not LatestMaintenance.objects.filter(pk=mk_bd).exists()
+
+    # permanently_delete_plan_records with plans=[] and extra_* cleans orphan plan artifacts & preserves low_stock/general
+    mk_ghost = uuid4()
+    rep_ghost = DefectRepair.objects.create(
+        id=uuid4(), maintenance_key=mk_ghost, plan_key='project_ghost', plan_name='Plano Borrado', button_name='G1',
+        piece='P1', defect='D1', assigned_by=p2, assignee=w2,
+        assigner_name='Ana', assignee_name='Eva', status=DefectRepair.Status.DONE, attempt=1,
+    )
+    sub_ghost = MaintenanceSubmission.objects.create(
+        maintenance_key=mk_ghost, submitted_by=w2, status=MaintenanceSubmission.Status.UPLOADING,
+        last_maintenance=today, due_date=today, plan_name='Plano Borrado', button_name='G1',
+        responsible_name='Eva', title='Up', description='', drive_images=[],
+    )
+    sp = SparePart.objects.create(name='Rodamiento Test', is_mandatory=True, stock=3, min_stock=1, alert_enabled=True)
+    MaintenancePartUsage.objects.create(
+        submission=sub_ghost, maintenance_key=mk_ghost, spare_part=sp,
+        part_name=sp.name, quantity=2, stock_deducted=True, status=MaintenancePartUsage.Status.RESERVED,
+    )
+    MaintenanceNotification.objects.create(
+        kind='defect', maintenance_key=None, recipient=p2, responsible_name='', day=today,
+        plan_name='Plano Borrado', button_name='G1', message='Urgencia 9,0/10 · P1 · G1',
+    )
+    n_low = MaintenanceNotification.objects.create(
+        kind='low_stock', maintenance_key=None, recipient=p2, responsible_name='', day=today,
+        plan_name='Plano Borrado', button_name='Rodamiento Test', message='Stock bajo',
+    )
+    n_gen = MaintenanceNotification.objects.create(
+        kind='general', maintenance_key=None, recipient=p2, responsible_name='', day=today,
+        plan_name='', button_name='', title='Anuncio', message='General',
+    )
+    permanently_delete_plan_records(
+        [],
+        keep_cloud=True,
+        extra_cloud_keys=('project_ghost',),
+        extra_plan_names=('Plano Borrado',),
+    )
+    sp.refresh_from_db()
+    assert sp.stock == 5, sp.stock
+    assert not DefectRepair.objects.filter(pk=rep_ghost.pk).exists()
+    assert not MaintenanceSubmission.objects.filter(pk=sub_ghost.pk).exists()
+    assert not MaintenanceNotification.objects.filter(plan_name='Plano Borrado', kind='defect').exists()
+    assert MaintenanceNotification.objects.filter(pk=n_low.pk).exists()
+    assert MaintenanceNotification.objects.filter(pk=n_gen.pk).exists()
+
+    # Template assertions: repair_notice uses item.can_decline_repair; empty hidden when review_page non-empty
+    repair_tpl = (PYTHON / 'mobileApp/templates/mobileApp/repair_notice.html').read_text(encoding='utf-8')
+    assert 'item.can_decline_repair' in repair_tpl
+    inbox_tpl = (PYTHON / 'mobileApp/templates/mobileApp/maintenance_inbox_content.html').read_text(encoding='utf-8')
+    assert 'data-review-item' in inbox_tpl
+    assert 'data-inbox-empty{% if page or review_page %} hidden{% endif %}' in inbox_tpl
+
+    print('PASS: PWA parity checks (can_decline_repair, button_details 403, total button delete, orphan plan cascade, templates).')

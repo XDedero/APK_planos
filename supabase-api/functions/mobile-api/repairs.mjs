@@ -207,7 +207,9 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
 
     let priorMarkers = [];
     if (existingPlan) {
-      priorMarkers = await tx.unsafe(`SELECT id, page, x, y, label, sheet_name AS sheet, maintenance_key::text AS maintenance_key
+      priorMarkers = await tx.unsafe(`SELECT id, page, x, y, label, sheet_name AS sheet, maintenance_key::text AS maintenance_key,
+        last_maintenance::text AS last_maintenance, next_maintenance::text AS next_maintenance,
+        maintenance_responsibles, maintenance_supervisors, button_creator
         ${hasDefects ? ', maintenance_defects' : ''} FROM ${model(user, 'pdfmarker')} WHERE plan_id=$1 ORDER BY id`, [existingPlan.id]);
     } else {
       const [priorProject] = await tx.unsafe(`SELECT manifest FROM app_mobile.projects
@@ -357,8 +359,11 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       return `$${pos}`;
     };
 
+    const sameJsonList = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
     const markerRows = [];
     const defectChanges = [];
+    const scheduleChanges = [];
+    const remainingMarkers = [];
     for (let index = 0; index < m.markers.length; index++) {
       const b = m.markers[index];
       const prior = takePrior(b);
@@ -392,6 +397,7 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       const supervisors = Array.isArray(b.maintenance_supervisors) ? b.maintenance_supervisors : null;
       const creator = typeof b.button_creator === 'string' ? b.button_creator.slice(0, 150) : (op.payload.owner_username || user.username || '');
       const buttonName = (b.label || '').trim() || `Botón ${index + 1}`;
+      remainingMarkers.push({maintenanceKey, label: (b.label || '').trim()});
 
       const values = [
         planId, b.page, b.x, b.y, b.label || '', b.sheet || '', b.sheet ? (existingPlan?.workbook_id ?? null) : null, categoryId,
@@ -405,10 +411,42 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       if (hasDefects) values.push(db.json(cleanedDefects));
       markerRows.push(values);
 
-      if (!sameDefects(priorDefects, cleanedDefects) && (cleanedDefects.length || priorDefects.some(row => row.repair_id))) {
+      if (!sameDefects(priorDefects, cleanedDefects)) {
         defectChanges.push({
           buttonName, maintenanceKey, planName: op.payload.name, planKey: op.entity,
           priorDefects, afterDefects: cleanedDefects,
+        });
+      }
+
+      const priorLast = prior?.last_maintenance ?? prior?.maintenance?.last_date ?? null;
+      const priorDue = prior?.next_maintenance ?? null;
+      const priorResp = Array.isArray(prior?.maintenance_responsibles) ? prior.maintenance_responsibles : null;
+      const priorSup = Array.isArray(prior?.maintenance_supervisors) ? prior.maintenance_supervisors : null;
+      const priorKey = prior?.maintenance_key || null;
+      const priorCreator = typeof prior?.button_creator === 'string' ? prior.button_creator : null;
+      const priorLabel = (prior?.label || '').trim();
+      const schedChanged = Boolean(maintenanceKey) && (
+        !prior
+        || priorKey !== maintenanceKey
+        || priorLast !== lastDate
+        || priorDue !== nextDue
+        || !sameJsonList(priorResp, responsibles)
+        || !sameJsonList(priorSup, supervisors)
+        || (priorCreator !== null && priorCreator !== creator)
+        || (Boolean(nextDue) && priorLabel !== (b.label || '').trim())
+      );
+      if (schedChanged) {
+        scheduleChanges.push({
+          buttonName, maintenanceKey, lastDate, nextDue, responsibles, supervisors, creator,
+          categoryName: typeof b.category_name === 'string' ? b.category_name : '',
+          prior: prior ? {
+            maintenanceKey: priorKey,
+            lastDate: priorLast,
+            nextDue: priorDue,
+            responsibles: priorResp,
+            supervisors: priorSup,
+            creator: priorCreator ?? creator,
+          } : null,
         });
       }
     }
@@ -424,8 +462,28 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       await tx.unsafe(`INSERT INTO ${model(user, 'pdfmarker')}(${markerFields.join(',')}) VALUES${tuples.join(',')}`, args);
     }
 
+    if (unmatched.length) {
+      await purgeDeletedButtons(user, tx, {
+        planName: op.payload.name,
+        remainingMarkers,
+        deletedMarkers: unmatched,
+        tablesReady,
+        hasLatestTable,
+      });
+    }
+
     if (tablesReady && defectChanges.length) {
       await notifyDefects(user, tx, defectChanges);
+    }
+
+    if (scheduleChanges.length) {
+      await syncButtonAlerts(user, tx, {
+        planName: op.payload.name,
+        ownerUid,
+        ownerUsername: op.payload.owner_username || '',
+        scheduleChanges,
+        latestMap,
+      });
     }
 
     if (planId != null && await hasTable(user, 'mobileApp_liveplanstate', tx)) {
@@ -441,8 +499,316 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
     return planId;
   }
 
+  async function purgeDeletedButtons(user, tx, {planName, remainingMarkers, deletedMarkers, tablesReady, hasLatestTable}) {
+    if (!deletedMarkers?.length) return;
+    const hasNotif = await hasTable(user, 'mobileApp_maintenancenotification', tx);
+    const hasSub = await hasTable(user, 'mobileApp_maintenancesubmission', tx);
+    const stillLiveKeys = new Set(remainingMarkers.map(item => item.maintenanceKey).filter(Boolean));
+    const candidateKeys = [...new Set(deletedMarkers.map(item => item.maintenance_key).filter(k => k && uuid.test(String(k))))];
+    if (candidateKeys.length) {
+      const liveOther = await tx.unsafe(
+        `SELECT DISTINCT b.maintenance_key::text AS mk
+         FROM ${model(user, 'pdfmarker')} b
+         JOIN ${model(user, 'pdfplan')} p ON p.id=b.plan_id
+         WHERE p.draft_of_id IS NULL AND b.maintenance_key = ANY($1::uuid[])`,
+        [candidateKeys],
+      );
+      for (const row of (liveOther || [])) {
+        if (row?.mk) stillLiveKeys.add(String(row.mk));
+      }
+    }
+    const remainingLabels = new Set(remainingMarkers.map(item => String(item.label || '').toLowerCase()).filter(Boolean));
+    const touched = new Set();
+
+    for (const deleted of deletedMarkers) {
+      const key = deleted.maintenance_key && uuid.test(String(deleted.maintenance_key)) ? String(deleted.maintenance_key) : null;
+      const exclusiveKey = Boolean(key && !stillLiveKeys.has(key));
+      const defectRepairIds = (Array.isArray(deleted.maintenance_defects) ? deleted.maintenance_defects : [])
+        .map(row => row?.repair_id)
+        .filter(id => id && uuid.test(String(id)))
+        .map(String);
+
+      if (tablesReady && (defectRepairIds.length || exclusiveKey)) {
+        let repairWhere = '';
+        let repairArgs = [];
+        if (defectRepairIds.length && exclusiveKey) {
+          repairWhere = 'id = ANY($1::uuid[]) OR maintenance_key=$2::uuid';
+          repairArgs = [defectRepairIds, key];
+        } else if (defectRepairIds.length) {
+          repairWhere = 'id = ANY($1::uuid[])';
+          repairArgs = [defectRepairIds];
+        } else {
+          repairWhere = 'maintenance_key=$1::uuid';
+          repairArgs = [key];
+        }
+        const repairs = await tx.unsafe(
+          `SELECT id::text AS id, status, assignee_id, assigned_by_id
+           FROM ${model(user, 'defectrepair')} WHERE ${repairWhere} FOR UPDATE`,
+          repairArgs,
+        );
+        const allRepairIds = (repairs || []).map(r => r.id).filter(Boolean);
+        if (hasNotif && allRepairIds.length) {
+          const removedRep = await deleteNotificationsSafe(
+            tx, table, tenant(user), 'repair_id = ANY($1::uuid[])', [allRepairIds], {returning: 'recipient_id'},
+          );
+          for (const row of (removedRep || [])) if (row?.recipient_id) touched.add(row.recipient_id);
+        }
+        for (const task of (repairs || [])) {
+          if (task.status !== 'done') {
+            if (task.status === 'review' && spareParts) {
+              await spareParts.confirmUsage(user, {repairId: task.id}, tx);
+            }
+            await releaseEvidence(user, tx, task.id);
+            await tx.unsafe(`INSERT INTO ${model(user, 'resolveddefect')}(id) VALUES($1::uuid) ON CONFLICT DO NOTHING`, [task.id]);
+            await detachPartUsages(user, tx, task.id);
+            if (task.assignee_id) touched.add(task.assignee_id);
+            if (task.assigned_by_id) touched.add(task.assigned_by_id);
+            await tx.unsafe(`DELETE FROM ${model(user, 'defectrepair')} WHERE id=$1::uuid`, [task.id]);
+          }
+        }
+      }
+
+      if (hasNotif) {
+        const rawLabel = String(deleted.label || '').trim();
+        const label = rawLabel || 'Botón';
+        const sameLabel = Boolean(rawLabel && remainingLabels.has(rawLabel.toLowerCase()));
+        if (!sameLabel) {
+          const removedDef = await deleteNotificationsSafe(
+            tx, table, tenant(user),
+            "kind='defect' AND maintenance_key IS NULL AND plan_name=$1 AND button_name=$2",
+            [planName, label],
+            {returning: 'recipient_id'},
+          );
+          for (const row of (removedDef || [])) if (row?.recipient_id) touched.add(row.recipient_id);
+        } else if (Array.isArray(deleted.maintenance_defects) && deleted.maintenance_defects.length) {
+          for (const entry of deleted.maintenance_defects) {
+            const piece = String(entry?.key || '').trim();
+            if (!piece) continue;
+            const removedDef = await deleteNotificationsSafe(
+              tx, table, tenant(user),
+              "kind='defect' AND maintenance_key IS NULL AND plan_name=$1 AND button_name=$2 AND (title=$3 OR message LIKE $4)",
+              [planName, label, piece.slice(0, 120), `%· ${piece} ·%`],
+              {returning: 'recipient_id'},
+            );
+            for (const row of (removedDef || [])) if (row?.recipient_id) touched.add(row.recipient_id);
+          }
+        }
+      }
+
+      if (exclusiveKey) {
+        if (hasSub) {
+          const openSubs = await tx.unsafe(
+            `SELECT id, status, submitted_by_id, button_name, drive_images
+             FROM ${model(user, 'maintenancesubmission')}
+             WHERE maintenance_key=$1::uuid AND status IN ('uploading','pending') FOR UPDATE`,
+            [key],
+          );
+          for (const report of (openSubs || [])) {
+            if (hasNotif) {
+              const removedRev = await deleteNotificationsSafe(
+                tx, table, tenant(user), 'review_report_id=$1', [report.id], {returning: 'recipient_id'},
+              );
+              for (const row of (removedRev || [])) if (row?.recipient_id) touched.add(row.recipient_id);
+            }
+            if (report.submitted_by_id) touched.add(report.submitted_by_id);
+            const uploading = report.status === 'uploading';
+            if (spareParts) {
+              if (uploading) {
+                await spareParts.restoreUsage(user, null, {
+                  submissionId: report.id,
+                  note: `Devolución de mantención: ${report.button_name || ''}`.trim(),
+                }, tx);
+              } else {
+                await spareParts.confirmUsage(user, {submissionId: report.id}, tx);
+              }
+            }
+            const hasImages = Array.isArray(report.drive_images) && report.drive_images.length > 0;
+            if (hasImages) {
+              await tx.unsafe(
+                `UPDATE ${model(user, 'maintenancesubmission')}
+                 SET status='cleanup', submitted_by_id=NULL, title='', description='', plan_name='', button_name='', responsible_name=''
+                 WHERE id=$1`,
+                [report.id],
+              );
+            } else {
+              if (await hasTable(user, 'mobileApp_maintenancepartusage', tx)) {
+                await tx.unsafe(
+                  `UPDATE ${model(user, 'maintenancepartusage')} SET submission_id=NULL WHERE submission_id=$1`,
+                  [report.id],
+                );
+              }
+              await tx.unsafe(`DELETE FROM ${model(user, 'maintenancesubmission')} WHERE id=$1`, [report.id]);
+            }
+          }
+        }
+        if (hasNotif) {
+          const removedRest = await deleteNotificationsSafe(
+            tx, table, tenant(user), 'maintenance_key=$1::uuid', [key], {returning: 'recipient_id'},
+          );
+          for (const row of (removedRest || [])) if (row?.recipient_id) touched.add(row.recipient_id);
+        }
+        if (hasLatestTable) {
+          await tx.unsafe(`DELETE FROM ${model(user, 'latestmaintenance')} WHERE maintenance_key=$1::uuid`, [key]);
+        }
+      }
+    }
+
+    if (touched.size && inbox?.touch) {
+      await inbox.touch(user, [...touched], tx);
+    }
+  }
+
+  async function syncButtonAlerts(user, tx, {planName, ownerUid, ownerUsername, scheduleChanges, latestMap}) {
+    if (!scheduleChanges?.length || !inbox?.roles || !inbox?.touch || !inbox?.activeMembers) return;
+    if (!(await hasTable(user, 'mobileApp_maintenancenotification', tx))) return;
+    const [dayRow] = await tx.unsafe(`SELECT ${dates} AS today, ((${dates})::date + 2)::text AS limit_day`);
+    const today = dayRow?.today;
+    const limitDay = dayRow?.limit_day;
+    if (!today || !limitDay) return;
+
+    const activeChanges = scheduleChanges.filter(entry =>
+      entry.prior || (entry.nextDue && entry.nextDue <= limitDay),
+    );
+    if (!activeChanges.length) return;
+
+    const members = await inbox.activeMembers(user, tx);
+    const notices = model(user, 'maintenancenotification');
+    const withCreatedAt = await hasNotificationCreatedAt(user, tx);
+    const hasSub = await hasTable(user, 'mobileApp_maintenancesubmission', tx);
+    const touched = new Set();
+
+    for (const entry of activeChanges) {
+      const btnObj = {
+        kind: 'pdf',
+        imported_by_id: ownerUid,
+        owner_username: ownerUsername,
+        button_creator: entry.creator,
+        maintenance_responsibles: entry.responsibles,
+        maintenance_supervisors: entry.supervisors,
+      };
+      const {responsible, supervisors} = await inbox.roles(user, btnObj, tx, members);
+      let oldResponsible = [], oldSupervisors = [];
+      if (entry.prior) {
+        const oldRoles = await inbox.roles(user, {
+          ...btnObj,
+          button_creator: entry.prior.creator,
+          maintenance_responsibles: entry.prior.responsibles,
+          maintenance_supervisors: entry.prior.supervisors,
+        }, tx, members);
+        oldResponsible = oldRoles.responsible;
+        oldSupervisors = oldRoles.supervisors;
+      }
+      const responsibleIds = responsible.map(member => member.id);
+      const removedObs = !entry.nextDue
+        ? await deleteNotificationsSafe(
+          tx, table, tenant(user),
+          "maintenance_key=$1::uuid AND kind IN ('alert','reminder','retry') AND NOT button_deleted",
+          [entry.maintenanceKey],
+          {returning: 'recipient_id'},
+        )
+        : await deleteNotificationsSafe(
+          tx, table, tenant(user),
+          `maintenance_key=$1::uuid AND kind IN ('alert','reminder','retry') AND NOT button_deleted
+           AND NOT (recipient_id = ANY($2::bigint[]) AND last_maintenance IS NOT DISTINCT FROM $3::date AND due_date IS NOT DISTINCT FROM $4::date)`,
+          [entry.maintenanceKey, responsibleIds, entry.lastDate, entry.nextDue],
+          {returning: 'recipient_id'},
+        );
+      for (const row of (removedObs || [])) if (row?.recipient_id) touched.add(row.recipient_id);
+
+      if (entry.nextDue && entry.nextDue <= limitDay && responsible.length && latestMap.get(entry.maintenanceKey) !== today) {
+        const kind = entry.nextDue < today ? 'alert' : 'reminder';
+        for (const member of responsible) {
+          const [retry] = await tx.unsafe(
+            `SELECT 1 FROM ${notices} WHERE kind='retry' AND maintenance_key=$1::uuid
+             AND recipient_id=$2 AND NOT button_deleted
+             AND last_maintenance IS NOT DISTINCT FROM $3::date AND due_date IS NOT DISTINCT FROM $4::date LIMIT 1`,
+            [entry.maintenanceKey, member.id, entry.lastDate, entry.nextDue],
+          );
+          if (retry) continue;
+          const args = [
+            entry.maintenanceKey, member.id, entry.lastDate, entry.nextDue, today,
+            planName, entry.buttonName, entry.categoryName, displayName(member),
+          ];
+          let changed = [];
+          if (kind === 'alert') {
+            changed = await tx.unsafe(
+              `UPDATE ${notices} SET last_maintenance=$3::date, due_date=$4::date, day=$5::date,
+                 plan_name=$6, button_name=$7, category_name=$8, responsible_id=$2, responsible_name=$9,
+                 push_state=CASE WHEN due_date IS DISTINCT FROM $4::date OR last_maintenance IS DISTINCT FROM $3::date THEN 'pending' ELSE push_state END
+               WHERE kind='alert' AND maintenance_key=$1::uuid AND recipient_id=$2 AND NOT button_deleted
+                 AND (day < $5::date OR due_date IS DISTINCT FROM $4::date OR last_maintenance IS DISTINCT FROM $3::date)
+               RETURNING id`,
+              args,
+            );
+          }
+          if (!changed?.length) {
+            await tx.unsafe(
+              `INSERT INTO ${notices}
+                 (maintenance_key, recipient_id, responsible_id, last_maintenance, due_date, day,
+                  plan_name, button_name, category_name, responsible_name, kind, sender_name, message,
+                  title, description, button_deleted, push_state${withCreatedAt ? ', created_at' : ''})
+               VALUES ($1::uuid, $2, $2, $3::date, $4::date, $5::date, $6, $7, $8, $9, $10, '', '', '', '', false, 'pending'${withCreatedAt ? ', now()' : ''})
+               ON CONFLICT DO NOTHING`,
+              [...args, kind],
+            );
+          }
+          touched.add(member.id);
+        }
+      }
+
+      if (hasSub) {
+        const [pendingReport] = await tx.unsafe(
+          `SELECT id, maintenance_key::text AS maintenance_key, submitted_by_id, responsible_name,
+                  last_maintenance::text AS last_maintenance, due_date::text AS due_date,
+                  plan_name, button_name, to_char(created_at AT TIME ZONE 'America/Santiago','YYYY-MM-DD') AS day
+           FROM ${model(user, 'maintenancesubmission')}
+           WHERE maintenance_key=$1::uuid AND status='pending' LIMIT 1 FOR UPDATE`,
+          [entry.maintenanceKey],
+        );
+        if (pendingReport) {
+          const supIds = supervisors.map(member => member.id);
+          const removedRev = await deleteNotificationsSafe(
+            tx, table, tenant(user),
+            'review_report_id=$1 AND NOT (recipient_id = ANY($2::bigint[]))',
+            [pendingReport.id, supIds],
+            {returning: 'recipient_id'},
+          );
+          for (const row of (removedRev || [])) if (row?.recipient_id) touched.add(row.recipient_id);
+          for (const supervisor of supervisors) {
+            await tx.unsafe(
+              `INSERT INTO ${notices}
+                 (kind, maintenance_key, recipient_id, review_report_id, responsible_id, responsible_name,
+                  last_maintenance, due_date, plan_name, button_name, category_name, sender_name,
+                  day, message, title, description, button_deleted, push_state${withCreatedAt ? ', created_at' : ''})
+               VALUES ('review', $1::uuid, $2, $3, $4, $5, $6::date, $7::date, $8, $9, '', '', $10::date, $11, '', '', false, 'pending'${withCreatedAt ? ', now()' : ''})
+               ON CONFLICT DO NOTHING`,
+              [
+                pendingReport.maintenance_key, supervisor.id, pendingReport.id,
+                pendingReport.submitted_by_id, pendingReport.responsible_name || '',
+                pendingReport.last_maintenance, pendingReport.due_date,
+                pendingReport.plan_name || planName, pendingReport.button_name || entry.buttonName,
+                pendingReport.day || today,
+                `${pendingReport.button_name || entry.buttonName} · Plano ${pendingReport.plan_name || planName}. Revisa el reporte de ${pendingReport.responsible_name || ''} en tu buzón.`,
+              ],
+            );
+            touched.add(supervisor.id);
+          }
+        }
+      }
+
+      for (const member of [...responsible, ...supervisors, ...oldResponsible, ...oldSupervisors]) {
+        if (member?.id) touched.add(member.id);
+      }
+    }
+
+    if (touched.size) {
+      await inbox.touch(user, [...touched], tx);
+    }
+  }
+
   async function notifyDefects(user, tx, changes) {
     const pending = [];
+    const removedDefects = [];
     for (const change of changes) {
       const previous = new Map(change.priorDefects.map(row => [row.key.toLowerCase(), row]));
       const after = new Map(change.afterDefects.map(row => [row.key.toLowerCase(), row]));
@@ -450,6 +816,8 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
       for (const [key, old] of previous.entries()) {
         if (old.repair_id && !sameDefect(old, after.get(key))) {
           replacedIds.push(old.repair_id);
+        } else if (!after.has(key) && !old.repair_id) {
+          removedDefects.push({change, old});
         }
       }
       if (replacedIds.length) {
@@ -468,6 +836,27 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
           pending.push({change, row, primary, selected, assigning});
         }
       }
+    }
+    if (removedDefects.length) {
+      const removedRecipients = new Set();
+      for (const {change, old} of removedDefects) {
+        const piece = String(old.key || '');
+        const deleted = change.maintenanceKey
+          ? await deleteNotificationsSafe(
+            tx, table, tenant(user),
+            "kind='defect' AND NOT button_deleted AND ((maintenance_key=$1::uuid AND title=$2) OR (plan_name=$3 AND button_name=$4 AND message LIKE $5))",
+            [change.maintenanceKey, piece.slice(0, 120), change.planName, change.buttonName, `%· ${piece} ·%`],
+            {returning: 'recipient_id'},
+          )
+          : await deleteNotificationsSafe(
+            tx, table, tenant(user),
+            "kind='defect' AND NOT button_deleted AND plan_name=$1 AND button_name=$2 AND message LIKE $3",
+            [change.planName, change.buttonName, `%· ${piece} ·%`],
+            {returning: 'recipient_id'},
+          );
+        for (const row of (deleted || [])) if (row?.recipient_id) removedRecipients.add(row.recipient_id);
+      }
+      if (removedRecipients.size) await inbox.touch(user, [...removedRecipients], tx);
     }
     if (!pending.length) return;
 
@@ -522,8 +911,10 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
         await tx.unsafe(`INSERT INTO ${model(user, 'maintenancenotification')}
           (kind, repair_id, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
            plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state${withCreatedAt ? ', created_at' : ''})
-          VALUES ($1, $2::uuid, $3, NULL, '', NULL, NULL, NULL, (${dates})::date, $4, $5, '', $6, $7, '', $8, false, 'pending'${withCreatedAt ? ', now()' : ''})`,
-          [repairId ? 'repair' : 'defect', repairId, target.id, change.planName, change.buttonName, senderName, message, row.value]);
+          VALUES ($1, $2::uuid, $3, NULL, '', $4::uuid, NULL, NULL, (${dates})::date, $5, $6, '', $7, $8, $9, $10, false, 'pending'${withCreatedAt ? ', now()' : ''})`,
+          [repairId ? 'repair' : 'defect', repairId, target.id, change.maintenanceKey || null,
+           change.planName, change.buttonName, senderName, message,
+           repairId ? '' : String(row.key || '').slice(0, 120), row.value]);
         touched.add(target.id);
       }
     }
@@ -716,8 +1107,9 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
         await tx.unsafe(`INSERT INTO ${noticesTable}
           (kind, repair_id, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
            plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state${withCreatedAt ? ', created_at' : ''})
-          VALUES ('inspect', $1::uuid, $2, NULL, '', NULL, NULL, NULL, $3::date, $4, $5, '', '', $6, '', '', false, 'pending'${withCreatedAt ? ', now()' : ''})`,
-          [task.id, reviewer.id, today, task.plan_name, task.button_name,
+          VALUES ('inspect', $1::uuid, $2, $3, $4, $5::uuid, NULL, NULL, $6::date, $7, $8, '', '', $9, '', '', false, 'pending'${withCreatedAt ? ', now()' : ''})`,
+          [task.id, reviewer.id, task.assignee_id, String(task.assignee_name || '').slice(0, 301),
+           task.maintenance_key || null, today, task.plan_name, task.button_name,
            `${task.assignee_name} solicita validar el arreglo de ${task.piece}.`]);
       }
 
@@ -958,8 +1350,9 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
           await tx.unsafe(`INSERT INTO ${notices}
             (kind, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
              plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state${withCreatedAt ? ', created_at' : ''})
-            VALUES ('general', $1, NULL, '', NULL, NULL, NULL, $2::date, '', '', '', $3, $4, 'Arreglo confirmado', '', false, 'pending'${withCreatedAt ? ', now()' : ''})`,
-            [task.assignee_id, today, reviewerName, `Arreglo de ${task.piece} confirmado por ${reviewerName}.`]);
+            VALUES ('general', $1, NULL, '', $2::uuid, NULL, NULL, $3::date, $4, $5, '', $6, $7, 'Arreglo confirmado', '', false, 'pending'${withCreatedAt ? ', now()' : ''})`,
+            [task.assignee_id, task.maintenance_key || null, today, task.plan_name || '', task.button_name || '',
+             reviewerName, `Arreglo de ${task.piece} confirmado por ${reviewerName}.`]);
         }
         affectedIds.push(...defectRows.map(r => r.recipient_id).filter(Boolean));
       } else {
@@ -986,6 +1379,16 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
         WHERE id=$1::uuid AND assignee_id=$2 AND assigned_by_id IS DISTINCT FROM $2 AND status <> 'done' FOR UPDATE`,
         [repairId, uid]);
       check(task, 'La solicitud de arreglo no existe.', 404);
+      if (task.assigned_by_id && !user.primary_administrator) {
+        const [assignerRow] = await tx.unsafe(
+          `SELECT (coalesce(p.is_primary_administrator, false) OR u.username='company_owner') AS primary
+           FROM ${table(tenant(user), 'auth_user')} u
+           LEFT JOIN ${model(user, 'userprofile')} p ON p.user_id=u.id
+           WHERE u.id=$1 LIMIT 1`,
+          [task.assigned_by_id],
+        );
+        check(!assignerRow?.primary, 'No puedes eliminar una solicitud de arreglo asignada por el administrador principal.', 403);
+      }
       if (spareParts) {
         await spareParts.restoreUsage(user, uid, {repairId: task.id, note: `Arreglo declinado: ${task.piece}`}, tx);
       }
@@ -1000,9 +1403,9 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
         await tx.unsafe(`INSERT INTO ${notices}
           (kind, recipient_id, responsible_id, responsible_name, maintenance_key, last_maintenance, due_date, day,
            plan_name, button_name, category_name, sender_name, message, title, description, button_deleted, push_state${withCreatedAt ? ', created_at' : ''})
-          VALUES ('general', $1, NULL, '', NULL, NULL, NULL, $2::date, '', '', '', $3, $4, 'Solicitud de arreglo eliminada', '', false, 'pending'${withCreatedAt ? ', now()' : ''})`,
-          [task.assigned_by_id, today, task.assignee_name,
-           `${task.assignee_name} declinó el arreglo de ${task.piece} en ${task.button_name} del plano ${task.plan_name}.`]);
+          VALUES ('general', $1, NULL, '', $2::uuid, NULL, NULL, $3::date, $4, $5, '', $6, $7, 'Solicitud de arreglo eliminada', '', false, 'pending'${withCreatedAt ? ', now()' : ''})`,
+          [task.assigned_by_id, task.maintenance_key || null, today, task.plan_name || '', task.button_name || '',
+           task.assignee_name, `${task.assignee_name} declinó el arreglo de ${task.piece} en ${task.button_name} del plano ${task.plan_name}.`]);
       }
       await inbox.touch(user, [task.assignee_id, task.assigned_by_id, ...inspectRows.map(r => r.recipient_id)].filter(Boolean), tx);
       await detachPartUsages(user, tx, task.id);

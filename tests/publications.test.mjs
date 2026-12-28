@@ -110,6 +110,10 @@ test('delete permanently removes project and tombstones without inserting into m
   if(sql.startsWith('SELECT id FROM "tenant_a"."mobileApp_pdfplan"')&&sql.includes('cloud_key='))return [{id:318}];
   if(sql.startsWith('SELECT id FROM "tenant_a"."mobileApp_pdfplan"')&&sql.includes('draft_of_id'))return [{id:318},{id:319}];
   if(sql.includes('SELECT DISTINCT maintenance_key::text AS mk'))return [{mk}];
+  if(sql.includes('SELECT DISTINCT name FROM "tenant_a"."mobileApp_pdfplan"')&&sql.includes('id = ANY'))return [{name:'Plano A'}];
+  if(sql.includes('SELECT id::text AS id, maintenance_key::text AS maintenance_key, assignee_id'))return [{id:'22222222-2222-4222-8222-222222222222',maintenance_key:mk,assignee_id:2,assigned_by_id:1}];
+  if(sql.includes('FROM "tenant_a"."mobileApp_maintenancesubmission"'))return [{id:77,maintenance_key:mk,status:'pending',submitted_by_id:2,button_name:'B1',drive_images:[]}];
+  if(sql.includes('DELETE FROM "tenant_a"."mobileApp_maintenancenotification"'))return [{recipient_id:2}];
   return [];
  }};
  const {api,changes}=fixture({
@@ -124,6 +128,7 @@ test('delete permanently removes project and tombstones without inserting into m
  const tombInsert=idx(s=>s.includes('INSERT INTO "tenant_a"."mobileApp_deletedplanrecord"'));
  assert.equal(tombInsert,-1);
  const iMarker=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_pdfmarker"'));
+ const iReceipt=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_projectsyncreceipt"'));
  const iSaved=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_savedproject"'));
  const iLive=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_liveplanstate"'));
  const iRole=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_planrole_pdf_plans"'));
@@ -131,18 +136,22 @@ test('delete permanently removes project and tombstones without inserting into m
  const iParent=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_pdfplan"')&&!s.includes('draft_of_id IS NOT NULL'));
  const iNotifMk=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_maintenancenotification"')&&s.includes('maintenance_key'));
  const iNotifRep=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_maintenancenotification"')&&s.includes('repair_id'));
+ const iNotifPlan=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_maintenancenotification"')&&s.includes("kind <> 'low_stock'"));
  const iEvidDetach=idx(s=>s.includes('UPDATE "tenant_a"."mobileApp_repairevidence"')&&s.includes('SET repair_id=NULL'));
- const iPartDetach=idx(s=>s.includes('UPDATE "tenant_a"."mobileApp_maintenancepartusage"')&&s.includes('SET repair_id=NULL'));
+ const iPartDel=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_maintenancepartusage"')&&s.includes('repair_id IN'));
+ const iResolvedDel=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_resolveddefect"'));
  const iRepair=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_defectrepair"'));
+ const iSubDel=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_maintenancesubmission"'));
  const iLatest=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_latestmaintenance"'));
+ const iInboxTouch=idx(s=>s.includes('INSERT INTO "tenant_a"."mobileApp_maintenanceinboxstate"'));
  const iGrant=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_planeditgrant"'));
  const iTomb=idx(s=>s.includes('DELETE FROM "tenant_a"."mobileApp_deletedplanrecord"'));
  const iMobile=idx(s=>s.includes('DELETE FROM app_mobile.projects'));
- for(const i of [iMarker,iSaved,iLive,iRole,iDraft,iParent,iNotifMk,iNotifRep,iEvidDetach,iPartDetach,iRepair,iLatest,iGrant,iTomb,iMobile]){
+ for(const i of [iMarker,iReceipt,iSaved,iLive,iRole,iDraft,iParent,iNotifMk,iNotifRep,iNotifPlan,iEvidDetach,iPartDel,iResolvedDel,iRepair,iSubDel,iLatest,iInboxTouch,iGrant,iTomb,iMobile]){
   assert.ok(i>=0,`Expected SQL step to execute (got ${i})`);
  }
- assert.ok(iMarker<iParent&&iSaved<iParent&&iLive<iParent&&iRole<iParent&&iDraft<iParent,'Child rows and drafts must be deleted before mobileApp_pdfplan');
- assert.ok(iNotifMk<iRepair&&iNotifRep<iRepair&&iEvidDetach<iRepair&&iPartDetach<iRepair,'Notifications, evidence, and part usages must be detached/deleted before defectrepair');
+ assert.ok(iMarker<iParent&&iReceipt<iParent&&iSaved<iParent&&iLive<iParent&&iRole<iParent&&iDraft<iParent,'Child rows and drafts must be deleted before mobileApp_pdfplan');
+ assert.ok(iNotifMk<iRepair&&iNotifRep<iRepair&&iEvidDetach<iRepair&&iPartDel<iRepair&&iResolvedDel<iRepair,'Notifications, evidence, part usages, and resolved defects must be cleaned before defectrepair');
  assert.equal(executed[iParent].sql.includes("COALESCE(source,'')=''"),false,'Full PWA plans must be deleted along with APK stubs');
  assert.deepEqual(executed[iParent].args,[[318,319]]);
 });
@@ -477,4 +486,32 @@ test('upload() uses single-shot multipart for <=4MiB and resumable fallback for 
  const partialRes=await apiRes.upload(user,id,'workbook',new Request('https://test.invalid',{method:'PUT',headers:{'Content-Range':'bytes 0-1/4'},body:new Uint8Array([1,2])}));
  assert.deepEqual(partialRes,{offset:2});
  assert.ok(resChanges[0][0].includes('uploadType=resumable'));
+});
+
+test('delete without local mobileApp_pdfplan row still cascades by projectKey and planName while sparing low_stock and general notices',async()=>{
+ const executed=[];
+ const item={id:'pdf_orphan',projectKey:'project_orphan',name:'Plano Fantasma',source:'pdf_orphan',workbook:'wb_orphan',revision:'v1',owner_username:'owner'};
+ const tx={unsafe:async(sql,args=[])=>{
+  executed.push({sql,args});
+  if(sql.includes('information_schema.tables')||sql.includes('information_schema.columns'))return [{ok:1}];
+  if(sql.includes('SELECT id::text AS id, maintenance_key::text AS maintenance_key, assignee_id'))return [];
+  if(sql.includes('FROM "tenant_a"."mobileApp_maintenancesubmission"'))return [{id:88,maintenance_key:'99999999-9999-4999-8999-999999999999',status:'uploading',submitted_by_id:3,button_name:'B1',drive_images:[]}];
+  if(sql.includes('DELETE FROM "tenant_a"."mobileApp_maintenancenotification"'))return [{recipient_id:3}];
+  return [];
+ }};
+ const restoreCalls=[];
+ const {api}=fixture({
+  tenant:()=>'tenant_a',
+  project:async()=>item,
+  spareParts:{restoreUsage:async(_u,_uid,opts)=>{restoreCalls.push(opts);},confirmUsage:async()=>{}},
+  db:{json:v=>v,begin:async cb=>cb(tx)},
+ });
+ await api.remove({...user,primary_administrator:true},'pdf_orphan',{operation_id:id,base_revision:'v1'});
+ assert.equal(restoreCalls.length,1);
+ assert.equal(restoreCalls[0].submissionId,88);
+ const planNotifDel=executed.find(e=>e.sql.includes('DELETE FROM "tenant_a"."mobileApp_maintenancenotification"')&&e.sql.includes("kind <> 'low_stock'"));
+ assert.ok(planNotifDel);
+ assert.deepEqual(planNotifDel.args,[['Plano Fantasma']]);
+ assert.ok(executed.some(e=>e.sql.includes('DELETE FROM "tenant_a"."mobileApp_maintenancesubmission"')));
+ assert.ok(executed.some(e=>e.sql.includes('INSERT INTO "tenant_a"."mobileApp_maintenanceinboxstate"')));
 });

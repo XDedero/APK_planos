@@ -2,7 +2,7 @@ from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.db import IntegrityError, OperationalError, connection, transaction
-from django.db.models import Prefetch
+from django.db.models import Count, Max, Prefetch
 from django.http import HttpResponse, HttpResponseForbidden, Http404, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -16,7 +16,7 @@ from .device_push import push_worker_wakeup
 from .maintenance_alerts import (
     ACTION_KINDS, account_name, current_buttons, generate_alerts, prune_expired_notifications, touch_inboxes,
 )
-from .maintenance_assignments import assigned_buttons, can_report, eligible_users, repair_reviewers, roles_for_button
+from .maintenance_assignments import can_report, eligible_users, repair_reviewers, roles_for_button
 from .maintenance_reports import (
     OPEN_STATUSES, button_users, cleanup_report, matches_cycle, published_button, reserve_report,
     review_report, upload_evidence,
@@ -27,6 +27,7 @@ from .models import (
     MaintenancePartUsage, MaintenanceSubmission, Motor, PdfMarker, RepairEvidence,
 )
 from .pwa import asset_version
+from .repair_views import can_decline_repair
 from .spare_parts import parse_parts_payload, validate_parts_availability
 from .tenant_runtime import offline_user_id, workspace
 
@@ -34,8 +35,26 @@ from .tenant_runtime import offline_user_id, workspace
 def inbox_revision(user):
     revision = MaintenanceInboxState.objects.filter(pk=user.pk).values_list('revision', flat=True).first()
     company = workspace.get()
-    roles = f'{int(can_report(user))}{int(is_administrator(user))}'
-    return f'{company.company_id if company else "main"}:{user.pk}:{roles}:{revision or ""}:{timezone.localdate()}'
+    admin = is_administrator(user)
+    roles = f'{int(can_report(user))}{int(admin)}'
+    stats = MaintenanceNotification.objects.filter(
+        MaintenanceNotification.inbox_visibility(), recipient=user,
+    ).exclude(kind=MaintenanceNotification.Kind.UPDATE).aggregate(
+        total=Count('pk'), latest_id=Max('pk'), latest_at=Max('created_at'),
+    )
+    latest_ts = stats['latest_at'].isoformat() if stats['latest_at'] else ''
+    pending_sig = ''
+    if admin:
+        pending_ids = list(
+            MaintenanceSubmission.objects.filter(status=MaintenanceSubmission.Status.PENDING)
+            .order_by('pk').values_list('pk', flat=True)[:50]
+        )
+        pending_sig = ','.join(str(pk) for pk in pending_ids)
+    return (
+        f'{company.company_id if company else "main"}:{user.pk}:{roles}:'
+        f'{revision or ""}:{timezone.localdate()}:'
+        f'{stats["total"]}:{stats["latest_id"] or ""}:{latest_ts}:{pending_sig}'
+    )
 
 
 def _prune_safely(user):
@@ -46,33 +65,41 @@ def _prune_safely(user):
             raise
 
 
+def _generate_alerts_safely(user):
+    try:
+        generate_alerts(recipient=user)
+    except OperationalError as exc:
+        # SQLite can have a concurrent writer when the local worker just started.
+        if connection.vendor != 'sqlite' or 'locked' not in str(exc).lower():
+            raise
+
+
 @require_GET
 @never_cache
 def notification_changes(request):
     if not request.user.is_authenticated or not request.user.is_active:
         return HttpResponse(status=401)
     _prune_safely(request.user)
+    _generate_alerts_safely(request.user)
     return JsonResponse({'changed': request.GET.get('revision') != inbox_revision(request.user)})
 
 
 @require_GET
 @never_cache
 def notifications(request):
+    partial = request.GET.get('partial') == '1'
     if not request.user.is_authenticated or not request.user.is_active:
+        if partial:
+            return HttpResponse(status=401)
         return redirect('index')
     admin = is_administrator(request.user)
     _prune_safely(request.user)
-    try:
-        generate_alerts(recipient=request.user)
-    except OperationalError as exc:
-        # SQLite can have a concurrent writer when the local worker just started.
-        if connection.vendor != 'sqlite' or 'locked' not in str(exc).lower():
-            raise
+    _generate_alerts_safely(request.user)
     revision = inbox_revision(request.user)
     items = MaintenanceNotification.objects.filter(MaintenanceNotification.inbox_visibility(), recipient=request.user)
     # The pending review cards below render these notices together with their evidence and actions.
     items = items.exclude(kind__in=(MaintenanceNotification.Kind.REVIEW, MaintenanceNotification.Kind.UPDATE)).select_related(
-        'repair', 'spare_part', 'spare_part__category',
+        'repair', 'repair__assigned_by', 'repair__assigned_by__app_profile', 'spare_part', 'spare_part__category',
     ).prefetch_related(
         Prefetch('repair__photos', queryset=RepairEvidence.objects.only('id', 'repair_id', 'maintenance'), to_attr='evidence'),
         Prefetch('repair__part_usages',
@@ -112,8 +139,6 @@ def notifications(request):
     for model in (Motor, PdfMarker):
         candidates = (current_buttons(model).filter(maintenance_key__in=query_keys).select_related('plan', 'category')
                       if query_keys else current_buttons(model).none())
-        if not own_keys and not inspect_repair_keys and not defect_keys and admin:
-            candidates = assigned_buttons(candidates, request.user)
         for button in candidates:
             responsible, supervisors = roles_for_button(button, users)
             buttons[button.maintenance_key] = (button, responsible, supervisors)
@@ -139,6 +164,8 @@ def notifications(request):
             item.can_submit = bool(supervisors)
             item.needs_supervisor = not supervisors
     for item in page:
+        if item.repair_id:
+            item.can_decline_repair = can_decline_repair(request.user, item.repair)
         if item.repair_id and item.repair.status == DefectRepair.Status.OPEN:
             cat_id, cat_name = button_categories.get(item.repair.maintenance_key, ('', ''))
             item.button_category_id = cat_id
@@ -162,7 +189,6 @@ def notifications(request):
                      to_attr='active_parts'),
         ).order_by('created_at', 'pk')
         review_page = Paginator(pending, 25).get_page(request.GET.get('revision'))
-    partial = request.GET.get('partial') == '1'
     context = {
         'page': page,
         'can_reply': admin, 'inbox_revision': revision,
@@ -273,6 +299,8 @@ def decide_maintenance(request, report_id):
         report = review_report(report, request.user, accept=decision == 'accept')
     except ValidationError as exc:
         messages.error(request, ' '.join(exc.messages))
+    except IntegrityError:
+        messages.error(request, 'No se pudo completar la revisión. Recarga el buzón e intenta nuevamente.')
     else:
         cleanup_report(report)
         messages.success(request, 'Mantención confirmada.' if decision == 'accept' else 'Reporte rechazado.')

@@ -31,7 +31,12 @@ def eligible_users(user=None, *, sync=False):
                     *CompanyAccount.objects.filter(company_id=company.company_id, role__in=('worker', 'administrator')),
                 ]
             return [workspace_user(account) for account in accounts]
-    return list(get_user_model().objects.filter(is_active=True).select_related('app_profile').order_by('pk'))
+    return list(
+        get_user_model().objects.filter(is_active=True)
+        .select_related('app_profile')
+        .prefetch_related('user_permissions', 'groups__permissions')
+        .order_by('pk')
+    )
 
 
 def primary_administrator(users):

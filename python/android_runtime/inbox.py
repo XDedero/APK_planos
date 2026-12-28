@@ -44,7 +44,7 @@ def _non_empty_uploads(files):
     return [f for f in files if not (getattr(f, 'size', 0) == 0 and getattr(f, 'name', '') in ('', 'documento'))]
 
 
-def prepare_item(item, user_pk=None):
+def prepare_item(item, user_pk=None, *, is_admin=False):
     for field in ('day', 'last_maintenance', 'due_date'):
         value = item.get(field)
         if isinstance(value, str) and value:
@@ -79,6 +79,16 @@ def prepare_item(item, user_pk=None):
         repair['assigned_by_id'] = user_pk if repair.get('assigned_by_me') else None
         repair.setdefault('active_parts', [])
         item['can_review_repair'] = bool(repair.get('can_review_me') or repair.get('assigned_by_me'))
+        if 'can_decline_repair' in item:
+            item['can_decline_repair'] = bool(item['can_decline_repair'])
+        elif 'can_decline_me' in repair:
+            item['can_decline_repair'] = bool(repair['can_decline_me'])
+        else:
+            # Backward-compatible fallback for older cached snapshots before edge update
+            item['can_decline_repair'] = bool(
+                is_admin and item.get('kind') == 'repair'
+                and not repair.get('assigned_by_me') and repair.get('status') != 'done'
+            )
     if item.get('kind') == 'defect' and not item.get('button_deleted'):
         item['can_dismiss'] = False
     item['can_confirm_defect'] = bool(item.get('can_confirm_defect'))
@@ -280,10 +290,11 @@ def _build_inbox_context(request, raw_data, *, page_number=None, review_page_num
     from mobileApp.tenant_runtime import offline_user_id
 
     data = filter_snapshot(raw_data)
+    admin = is_administrator(request.user)
     queued = {row.entity for row in PendingOperation.objects.filter(kind='maintenance', state__in=['pending', 'uploading'])}
     queued_repairs = {row.entity for row in PendingOperation.objects.filter(kind='repair', state__in=['pending', 'uploading'])}
     for item in data.get('items', []):
-        prepare_item(item, request.user.pk)
+        prepare_item(item, request.user.pk, is_admin=admin)
         if 'notice:' + str(item['pk']) in queued:
             item['awaiting_review'] = True
             item['responsible_id'] = request.user.pk
@@ -297,7 +308,7 @@ def _build_inbox_context(request, raw_data, *, page_number=None, review_page_num
     return {
         'page': Paginator(data.get('items', []), 25).get_page(page_number),
         'review_page': Paginator(data.get('reviews', []), 25).get_page(review_page_number),
-        'can_reply': request.user.is_staff,
+        'can_reply': admin,
         'inbox_revision': data.get('revision', ''),
         'inbox_user_id': offline_user_id(request),
         'inbox_cached': bool(raw_data),

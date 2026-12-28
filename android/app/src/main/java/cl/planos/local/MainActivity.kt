@@ -17,6 +17,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
 import androidx.webkit.*
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.*
 import java.util.UUID
@@ -69,7 +70,32 @@ class MainActivity: ComponentActivity() {
     @Volatile private var awaitingPickerResult = false
     @Volatile private var pickerRecreated = false
     @Volatile private var pendingPickedFile: JSONObject? = null
+    @Volatile private var pickerReturnPath: String = ""
+    @Volatile private var pendingPickerContext: String? = null
     private val pickedTokenRegex = Regex("^[0-9a-f]{32}$")
+
+    private fun safeReturnPath(rawUrl: String?): String {
+        if (rawUrl.isNullOrBlank()) return ""
+        return runCatching {
+            val uri = Uri.parse(rawUrl)
+            val validOrigin = uri.scheme == null || (uri.scheme == "https" && uri.host == "appassets.androidplatform.net")
+            if (!validOrigin) return@runCatching ""
+            val path = uri.path ?: ""
+            if (path == "/notificaciones" || path == "/notificaciones/") "/notificaciones/" else ""
+        }.getOrDefault("")
+    }
+
+    private fun serializeStagedFile(info: JSONObject): JSONObject? {
+        val token = info.optString("token")
+        val staged = if (pickedTokenRegex.matches(token)) File(pendingPickerDir(), "$token.bin") else null
+        if (staged == null || !staged.isFile) return null
+        return JSONObject()
+            .put("token", token)
+            .put("name", info.optString("name", "archivo"))
+            .put("mime", info.optString("mime", "application/octet-stream"))
+            .put("size", info.optLong("size", staged.length()))
+            .put("url", "/__picked_file/$token")
+    }
 
     private fun pendingPickerDir(): File {
         val dir = File(filesDir, "pending-picker")
@@ -111,6 +137,12 @@ class MainActivity: ComponentActivity() {
         awaitingPickerResult = state?.getBoolean("awaiting-file-picker") ?: false
         pickerRecreated = state != null && waitingForFilePicker
         pendingPickedFile = state?.getString("pending-picked-file")?.let { raw -> runCatching { JSONObject(raw) }.getOrNull() }
+        pickerReturnPath = if (pickerRecreated || pendingPickedFile != null) {
+            safeReturnPath(state?.getString("picker-return-path"))
+        } else ""
+        pendingPickerContext = if (pickerRecreated || pendingPickedFile != null) {
+            state?.getString("picker-context")
+        } else null
         pickerExecutor.execute {
             runCatching {
                 val dir = pendingPickerDir()
@@ -202,6 +234,15 @@ class MainActivity: ComponentActivity() {
                 requestApkUpdate(id, reply)
                 return@addWebMessageListener
             }
+            if (value.optString("type") == "set-picker-context") {
+                val raw = value.optString("context", "")
+                if (raw.length <= 32 * 1024) {
+                    pendingPickerContext = raw.ifEmpty { null }
+                }
+                val result = JSONObject().put("id", id).put("result", true)
+                main.post { if (!isDestroyed) reply.postMessage(result.toString()) }
+                return@addWebMessageListener
+            }
             if (value.optString("type") == "consume-picked-file") {
                 pickerExecutor.execute {
                     val result = JSONObject().put("id", id)
@@ -209,25 +250,33 @@ class MainActivity: ComponentActivity() {
                     val stillWaiting = awaitingPickerResult && info == null
                     if (stillWaiting) {
                         val pendingPayload = JSONObject().put("pending", true).put("recreated", true)
+                        pendingPickerContext?.let { pendingPayload.put("context", it) }
                         result.put("result", pendingPayload)
                         main.post { if (!isDestroyed) reply.postMessage(result.toString()) }
                         return@execute
                     }
                     val wasRecreated = pickerRecreated
+                    val savedContext = pendingPickerContext
                     pendingPickedFile = null
                     pickerRecreated = false
+                    pickerReturnPath = ""
+                    pendingPickerContext = null
                     val payload = JSONObject().put("recreated", wasRecreated || info != null)
                         .put("cancelled", info?.optBoolean("cancelled", false) == true)
+                    savedContext?.let { payload.put("context", it) }
                     if (info != null && !info.optBoolean("cancelled", false)) {
-                        val token = info.optString("token")
-                        val staged = if (pickedTokenRegex.matches(token)) File(pendingPickerDir(), "$token.bin") else null
-                        if (staged != null && staged.isFile) {
-                            payload.put("file", JSONObject()
-                                .put("token", token)
-                                .put("name", info.optString("name", "archivo"))
-                                .put("mime", info.optString("mime", "application/octet-stream"))
-                                .put("size", info.optLong("size", staged.length()))
-                                .put("url", "/__picked_file/$token"))
+                        val validFiles = JSONArray()
+                        val rawFiles = info.optJSONArray("files")
+                        if (rawFiles != null && rawFiles.length() > 0) {
+                            for (i in 0 until rawFiles.length()) {
+                                rawFiles.optJSONObject(i)?.let { serializeStagedFile(it) }?.let { validFiles.put(it) }
+                            }
+                        } else {
+                            serializeStagedFile(info)?.let { validFiles.put(it) }
+                        }
+                        if (validFiles.length() > 0) {
+                            payload.put("file", validFiles.getJSONObject(0))
+                            payload.put("files", validFiles)
                         }
                     }
                     result.put("result", payload)
@@ -237,9 +286,18 @@ class MainActivity: ComponentActivity() {
             }
             if (value.optString("type") == "clear-picked-file") {
                 val token = value.optString("token")
+                val tokens = value.optJSONArray("tokens")
                 pickerExecutor.execute {
                     if (pickedTokenRegex.matches(token)) {
                         runCatching { File(pendingPickerDir(), "$token.bin").delete() }
+                    }
+                    if (tokens != null) {
+                        for (i in 0 until tokens.length()) {
+                            val item = tokens.optString(i)
+                            if (pickedTokenRegex.matches(item)) {
+                                runCatching { File(pendingPickerDir(), "$item.bin").delete() }
+                            }
+                        }
                     }
                     val result = JSONObject().put("id", id).put("result", true)
                     main.post { if (!isDestroyed) reply.postMessage(result.toString()) }
@@ -360,6 +418,7 @@ class MainActivity: ComponentActivity() {
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 if (::web.isInitialized && view == web) {
                     if (waitingForFilePicker || fileCallback != null) {
+                        if (pickerReturnPath.isEmpty()) pickerReturnPath = safeReturnPath(view.url)
                         fileCallback = null
                         awaitingPickerResult = true
                         pickerRecreated = true
@@ -379,6 +438,7 @@ class MainActivity: ComponentActivity() {
                 awaitingPickerResult = true
                 pickerRecreated = false
                 pendingPickedFile = null
+                pickerReturnPath = safeReturnPath(view.url)
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                 intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, params.mode == FileChooserParams.MODE_OPEN_MULTIPLE)
                 try {
@@ -386,6 +446,7 @@ class MainActivity: ComponentActivity() {
                 } catch (_: Exception) {
                     waitingForFilePicker = false
                     awaitingPickerResult = false
+                    pickerReturnPath = ""
                     fileCallback?.onReceiveValue(null)
                     fileCallback = null
                     return false
@@ -394,9 +455,12 @@ class MainActivity: ComponentActivity() {
             }
         }
         setContentView(web)
-        web.loadUrl(when (intent.action) {
-            InboxWorker.OPEN_INBOX -> "$origin/notificaciones/"
-            InboxWorker.OPEN_UPDATE -> "$origin/?actualizar=1"
+        val resumeInbox = (pickerRecreated || awaitingPickerResult || pendingPickedFile != null) &&
+            pickerReturnPath == "/notificaciones/"
+        web.loadUrl(when {
+            resumeInbox -> "$origin/notificaciones/"
+            intent.action == InboxWorker.OPEN_INBOX -> "$origin/notificaciones/"
+            intent.action == InboxWorker.OPEN_UPDATE -> "$origin/?actualizar=1"
             else -> "$origin/"
         })
         SyncWorker.schedule(applicationContext)
@@ -497,7 +561,15 @@ class MainActivity: ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("awaiting-apk-install", waitingForInstallPermission)
+        val pickerActive = fileCallback != null || waitingForFilePicker || awaitingPickerResult || pendingPickedFile != null
         outState.putBoolean("awaiting-file-picker", fileCallback != null || waitingForFilePicker || awaitingPickerResult)
+        if (pickerActive) {
+            if (pickerReturnPath.isEmpty() && ::web.isInitialized) {
+                pickerReturnPath = safeReturnPath(web.url)
+            }
+            if (pickerReturnPath.isNotEmpty()) outState.putString("picker-return-path", pickerReturnPath)
+            pendingPickerContext?.let { outState.putString("picker-context", it) }
+        }
         pendingPickedFile?.let { outState.putString("pending-picked-file", it.toString()) }
         super.onSaveInstanceState(outState)
     }
@@ -561,42 +633,58 @@ class MainActivity: ComponentActivity() {
                 awaitingPickerResult = false
                 pickerRecreated = false
                 pendingPickedFile = null
+                pickerReturnPath = ""
+                pendingPickerContext = null
                 activeCallback.onReceiveValue(values)
+                main.post {
+                    if (::web.isInitialized && !isDestroyed) {
+                        web.evaluateJavascript("window.dispatchEvent(new Event('planos-picker-closed'))", null)
+                    }
+                }
             } else {
                 pickerRecreated = true
                 awaitingPickerResult = true
-                val chosenUri = values?.firstOrNull()
-                if (result == RESULT_OK && chosenUri != null) {
-                    val token = UUID.randomUUID().toString().replace("-", "")
-                    val staged = File(pendingPickerDir(), "$token.bin")
+                val chosenUris = values?.take(5).orEmpty()
+                if (result == RESULT_OK && chosenUris.isNotEmpty()) {
                     pickerExecutor.execute {
-                        val info = runCatching {
-                            val name = contentResolver.query(chosenUri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                                if (cursor.moveToFirst()) cursor.getString(0) else null
-                            } ?: "archivo"
-                            val mime = contentResolver.getType(chosenUri) ?: "application/octet-stream"
-                            val maxBytes = 25 * 1024 * 1024L
-                            var total = 0L
-                            contentResolver.openInputStream(chosenUri)?.use { input ->
-                                staged.outputStream().buffered().use { output ->
-                                    val buf = ByteArray(64 * 1024)
-                                    while (true) {
-                                        val read = input.read(buf)
-                                        if (read < 0) break
-                                        total += read
-                                        if (total > maxBytes) throw IOException("File too large")
-                                        output.write(buf, 0, read)
+                        val stagedFiles = JSONArray()
+                        val maxBytes = 25 * 1024 * 1024L
+                        for (chosenUri in chosenUris) {
+                            val token = UUID.randomUUID().toString().replace("-", "")
+                            val staged = File(pendingPickerDir(), "$token.bin")
+                            val entry = runCatching {
+                                val name = contentResolver.query(chosenUri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                                } ?: "archivo"
+                                val mime = contentResolver.getType(chosenUri) ?: "application/octet-stream"
+                                var total = 0L
+                                contentResolver.openInputStream(chosenUri)?.use { input ->
+                                    staged.outputStream().buffered().use { output ->
+                                        val buf = ByteArray(64 * 1024)
+                                        while (true) {
+                                            val read = input.read(buf)
+                                            if (read < 0) break
+                                            total += read
+                                            if (total > maxBytes) throw IOException("File too large")
+                                            output.write(buf, 0, read)
+                                        }
                                     }
-                                }
-                            } ?: throw IOException("Unavailable")
-                            JSONObject()
-                                .put("token", token)
-                                .put("name", name)
-                                .put("mime", mime)
-                                .put("size", total)
-                                .put("url", "/__picked_file/$token")
-                        }.getOrElse {
-                            staged.delete()
+                                } ?: throw IOException("Unavailable")
+                                JSONObject()
+                                    .put("token", token)
+                                    .put("name", name)
+                                    .put("mime", mime)
+                                    .put("size", total)
+                                    .put("url", "/__picked_file/$token")
+                            }.getOrElse {
+                                staged.delete()
+                                null
+                            }
+                            if (entry != null) stagedFiles.put(entry)
+                        }
+                        val info = if (stagedFiles.length() > 0) {
+                            JSONObject(stagedFiles.getJSONObject(0).toString()).put("files", stagedFiles)
+                        } else {
                             JSONObject().put("cancelled", true)
                         }
                         pendingPickedFile = info

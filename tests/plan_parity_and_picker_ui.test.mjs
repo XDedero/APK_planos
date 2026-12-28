@@ -333,3 +333,36 @@ test('project-workflow.js shows .planproj progress bar on export and uses faster
   assert.match(wf, /const activePollDelays = window\.planosNative \? \[150, 200, 300, 400, 500\] : pollDelays;/);
   assert.match(wf, /activePollDelays\[Math\.min\(pollIndex\+\+, activePollDelays\.length - 1\)\]/);
 });
+
+test('Android inbox maintenance/repair image picker recovery preserves route, multi-images, form draft, and spare parts', () => {
+  const kt = read(path.join(ROOT, 'android/app/src/main/java/cl/planos/local/MainActivity.kt'));
+  assert.match(kt, /private fun safeReturnPath\(rawUrl: String\?\)/);
+  assert.match(kt, /outState\.putString\("picker-return-path", pickerReturnPath\)/);
+  assert.match(kt, /outState\.putString\("picker-context", it\)/);
+  assert.match(kt, /val resumeInbox = \(pickerRecreated \|\| awaitingPickerResult \|\| pendingPickedFile != null\) &&\s+pickerReturnPath == "\/notificaciones\/"/);
+  assert.match(kt, /resumeInbox -> "\$origin\/notificaciones\/"/);
+  assert.match(kt, /val chosenUris = values\?\.take\(5\)\.orEmpty\(\)/);
+  assert.match(kt, /payload\.put\("files", validFiles\)/);
+  assert.match(kt, /if \(value\.optString\("type"\) == "set-picker-context"\)/);
+  assert.match(kt, /val tokens = value\.optJSONArray\("tokens"\)/);
+  assert.match(kt, /window\.dispatchEvent\(new Event\('planos-picker-closed'\)\)/);
+
+  const notifJs = read(path.join(ROOT, 'web/native/notifications.js'));
+  assert.match(notifJs, /const INBOX_PICKER_KEY = 'planos\.inboxPickerContext\.v1'/);
+  assert.match(notifJs, /set-picker-context/);
+  assert.match(notifJs, /consume-picked-file/);
+  assert.match(notifJs, /clear-picked-file/);
+  assert.match(notifJs, /assignFilesToInput/);
+  assert.match(notifJs, /new DataTransfer\(\)/);
+  assert.match(notifJs, /saveDraftFiles/);
+  assert.match(notifJs, /readDraftFiles/);
+  assert.match(notifJs, /clearFormDraftFiles/);
+  assert.match(notifJs, /spare-parts:restore/);
+  assert.match(notifJs, /planos-picked-file-ready/);
+  assert.match(notifJs, /planos-picker-closed/);
+  assert.match(notifJs, /location\.replace\('\/notificaciones\/'\)/);
+
+  const pickerJs = read(path.join(STATIC, 'spare-part-picker.js'));
+  assert.match(pickerJs, /hidden\.dataset\.selectedMeta = JSON\.stringify\(meta\)/);
+  assert.match(pickerJs, /document\.addEventListener\('spare-parts:restore'/);
+});

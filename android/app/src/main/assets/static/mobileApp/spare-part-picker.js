@@ -22,6 +22,7 @@
         const hidden = picker.querySelector('[data-picker-input]');
         if (!hidden) return;
         const payload = [];
+        const meta = [];
         for (const [id, entry] of state.selected.entries()) {
             if (entry.qtyInput?.isConnected) {
                 const raw = parseInt(entry.qtyInput.value, 10);
@@ -30,8 +31,18 @@
                 }
             }
             payload.push({ spare_part_id: Number(id), quantity: entry.quantity });
+            meta.push({
+                spare_part_id: Number(id),
+                quantity: entry.quantity,
+                name: entry.part.name || '',
+                code: entry.part.code || '',
+                category_name: entry.part.category_name || '',
+                is_mandatory: Boolean(entry.part.is_mandatory),
+                stock: entry.part.stock === undefined ? null : entry.part.stock,
+            });
         }
         hidden.value = JSON.stringify(payload);
+        hidden.dataset.selectedMeta = JSON.stringify(meta);
     }
 
     function stockLabel(part) {
@@ -301,5 +312,29 @@
             const state = getState(picker);
             if (state.loaded) loadParts(picker, { force: true });
         }
+    });
+
+    document.addEventListener('spare-parts:restore', event => {
+        const picker = event.target?.closest?.('[data-spare-part-picker]');
+        if (!picker || !Array.isArray(event.detail)) return;
+        const state = getState(picker);
+        state.selected.clear();
+        for (const item of event.detail) {
+            const id = String(item?.spare_part_id ?? item?.id ?? '');
+            const qty = parseInt(item?.quantity, 10);
+            if (!id || !Number.isFinite(qty) || qty < 1) continue;
+            const known = state.parts.find(p => String(p.id) === id);
+            const part = known || {
+                id: Number(id),
+                name: String(item.name || `Repuesto #${id}`),
+                code: String(item.code || ''),
+                category_name: String(item.category_name || ''),
+                is_mandatory: Boolean(item.is_mandatory),
+                stock: item.stock === undefined ? null : item.stock,
+            };
+            state.selected.set(id, { part, quantity: qty });
+        }
+        renderSelected(picker, state);
+        if (state.loaded) renderOptions(picker, state);
     });
 })();

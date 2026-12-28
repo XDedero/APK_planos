@@ -281,17 +281,17 @@ with tempfile.TemporaryDirectory(prefix='planos-inbox-smoke-', ignore_cleanup_er
     # 12. Empty optional file uploads (maintenance & repair) must NOT trigger 5 MB validation error.
     from django.core.exceptions import ValidationError
     from django.core.files.uploadedfile import SimpleUploadedFile
-    from mobileApp.maintenance_storage import MAX_IMAGE_BYTES, prepared_images
+    from mobileApp.maintenance_storage import MAX_UPLOAD_IMAGE_BYTES, prepared_images
     try:
         prepared_images([SimpleUploadedFile('empty.jpg', b'', content_type='image/jpeg')])
         raise AssertionError('Expected ValidationError for empty image')
     except ValidationError as exc:
         assert 'vacía' in str(exc) and '5 MB' not in str(exc), str(exc)
     try:
-        prepared_images([SimpleUploadedFile('big.jpg', b'x' * (MAX_IMAGE_BYTES + 1), content_type='image/jpeg')])
+        prepared_images([SimpleUploadedFile('big.jpg', b'x' * (MAX_UPLOAD_IMAGE_BYTES + 1), content_type='image/jpeg')])
         raise AssertionError('Expected ValidationError for oversized image')
     except ValidationError as exc:
-        assert '5 MB' in str(exc), str(exc)
+        assert '25 MB' in str(exc), str(exc)
 
     worker_b = {
         'principal_id': 'worker-b', 'company_id': company_b, 'username': 'worker_b',
@@ -387,4 +387,219 @@ with tempfile.TemporaryDirectory(prefix='planos-inbox-smoke-', ignore_cleanup_er
         raise AssertionError(f'{proc.stdout}\n{proc.stderr}')
     assert 'TRANSPORT_EMPTY_FILE_SKIP_OK' in proc.stdout
 
-    print('PASS: local-first inbox open, worker pre-warm, async merge, instant dismiss, race protection, background sync, empty file handling & account isolation.')
+    # 13. Local cache patch helpers, action HTML payloads & planosBack lock while sending.
+    cache_sample = {
+        'revision': 'rev-patch-1',
+        'items': [
+            {
+                'pk': 777, 'kind': 'alert', 'day': '2026-12-19', 'due_date': '2026-12-18',
+                'plan_name': 'Planta', 'button_name': 'Bomba 7', 'responsible_name': 'Carla',
+                'is_responsible': True, 'can_submit': True, 'awaiting_review': False, 'can_dismiss': False,
+            },
+            {
+                'pk': 778, 'kind': 'general', 'day': '2026-12-19', 'title': 'Intacto', 'message': 'No tocar',
+                'can_dismiss': True,
+            },
+            {
+                'pk': 779, 'kind': 'repair', 'day': '2026-12-19', 'repair_id': repair_id,
+                'button_name': 'Bomba 7', 'plan_name': 'Planta', 'message': 'Reparar sello',
+                'can_dismiss': False,
+                'repair': {
+                    'id': repair_id, 'pk': repair_id, 'piece': 'Sello', 'defect': 'Fuga',
+                    'plan_name': 'Planta', 'button_name': 'Bomba 7', 'assigner_name': 'Admin',
+                    'assignee_name': 'Carla', 'status': 'open', 'attempt': 0,
+                    'assigned_by_me': False, 'can_review_me': False, 'evidence': [], 'active_parts': [],
+                },
+            },
+            {
+                'pk': 780, 'kind': 'inspect', 'day': '2026-12-19', 'repair_id': repair_id,
+                'button_name': 'Bomba 7', 'plan_name': 'Planta', 'message': 'Revisar arreglo',
+                'can_dismiss': False,
+                'repair': {
+                    'id': repair_id, 'pk': repair_id, 'piece': 'Sello', 'defect': 'Fuga',
+                    'plan_name': 'Planta', 'button_name': 'Bomba 7', 'assigner_name': 'Admin',
+                    'assignee_name': 'Carla', 'status': 'review', 'attempt': 1,
+                    'assigned_by_me': True, 'can_review_me': True, 'evidence': [], 'active_parts': [],
+                },
+            },
+        ],
+        'reviews': [{
+            'pk': 55, 'button_name': 'Bomba 7', 'title': 'Filtro', 'description': 'Ok',
+            'submitted_by': 'Carla', 'performed_on': '2026-12-19', 'drive_images': [], 'active_parts': [],
+        }],
+        'events': [],
+    }
+    inbox.save_remote_snapshot(cache_sample)
+    assert inbox.mark_local_notice_awaiting_review(777) is True
+    patched = inbox.read_local_inbox()
+    p777 = next(i for i in patched['items'] if i['pk'] == 777)
+    p778 = next(i for i in patched['items'] if i['pk'] == 778)
+    assert p777['awaiting_review'] is True and p777['can_submit'] is False and p778['title'] == 'Intacto'
+    assert inbox.mark_local_repair_status(repair_id, 'review', message='Arreglo enviado a revisión.') is True
+    p779 = next(i for i in inbox.read_local_inbox()['items'] if i['pk'] == 779)
+    assert p779['repair']['status'] == 'review' and p779['message'] == 'Arreglo enviado a revisión.'
+    inbox.remove_local_inspect(repair_id)
+    assert not any(i['pk'] == 780 for i in inbox.read_local_inbox()['items'])
+    assert inbox.mark_local_repair_status(repair_id, 'open', feedback='Falta torque') is True
+    p779 = next(i for i in inbox.read_local_inbox()['items'] if i['pk'] == 779)
+    assert p779['repair']['status'] == 'open' and p779['repair']['repair_feedback'] == 'Falta torque'
+
+    # Reset cache and verify submit / submit_repair / decide / confirm-defect / review_repair / decline_repair return html + revision
+    PendingOperation.objects.filter(kind__in=['maintenance', 'repair']).delete()
+    inbox.save_remote_snapshot(cache_sample)
+    with patch('android_runtime.publication.synchronize', return_value={'retry': False, 'syncing': False, 'count': 0}):
+        # Mark op done during synchronized call to verify online done path
+        def _mark_done_sync(only_ids=None, **_kw):
+            PendingOperation.objects.filter(pk__in=only_ids or []).update(state='done')
+            return {'retry': False, 'syncing': False, 'count': 0}
+
+        with patch('android_runtime.publication.synchronize', side_effect=_mark_done_sync):
+            m_done = json.loads(engine.dispatch(json.dumps({
+                'url': 'https://appassets.androidplatform.net/notificaciones/777/mantencion/',
+                'method': 'POST',
+                'multipart': [
+                    {'name': 'title', 'value': 'Mantención hecha'},
+                    {'name': 'description', 'value': 'Listo'},
+                    {'name': 'used_parts', 'value': '[]'},
+                ],
+            })))
+            r_done = json.loads(engine.dispatch(json.dumps({
+                'url': f'https://appassets.androidplatform.net/notificaciones/arreglos/{repair_id}/informar/',
+                'method': 'POST',
+                'multipart': [
+                    {'name': 'attempt', 'value': '0'},
+                    {'name': 'title', 'value': 'Arreglo hecho'},
+                    {'name': 'description', 'value': 'Listo'},
+                    {'name': 'used_parts', 'value': '[]'},
+                ],
+            })))
+    m_done_body = json.loads(m_done['text'])
+    r_done_body = json.loads(r_done['text'])
+    assert m_done['status'] == 200 and m_done_body['url'] == '/notificaciones/' and 'Reporte en espera de revisión.' in m_done_body['html']
+    assert r_done['status'] == 200 and r_done_body['url'] == '/notificaciones/' and 'Arreglo enviado a revisión.' in r_done_body['html']
+    assert 'rev-patch-1' == m_done_body['revision'] == r_done_body['revision']
+
+    # Admin actions (decide, confirm_defect, review_repair reject & accept, decline_repair) also return html + revision
+    with patch('android_runtime.engine.secret_store'), patch(
+        'android_runtime.cloud.request',
+        side_effect=lambda p, *a, **kw: (
+            {'user': user_b, 'access_token': 'tok-b', 'offline_until': time.time() + 86400}
+            if p == '/auth/login' else {'users': [], 'categories': []}
+        ),
+    ):
+        call('/api/auth/logout/', {})
+        call('/api/auth/login/', {'username': '11111111-1', 'password': 'pw'})
+    inbox.save_remote_snapshot({
+        **cache_sample,
+        'items': [
+            *cache_sample['items'],
+            {'pk': 781, 'kind': 'defect', 'day': '2026-12-19', 'button_name': 'Bomba 7', 'plan_name': 'Planta',
+             'message': 'Desperfecto', 'can_dismiss': False, 'can_confirm_defect': True},
+        ],
+    })
+    with patch('android_runtime.cloud.request', return_value={'saved': True}):
+        d_res = json.loads(engine.dispatch(json.dumps({
+            'url': 'https://appassets.androidplatform.net/notificaciones/mantenciones/55/revisar/',
+            'method': 'POST',
+            'multipart': [{'name': 'decision', 'value': 'accept'}],
+        })))
+        cd_res = json.loads(engine.dispatch(json.dumps({
+            'url': 'https://appassets.androidplatform.net/notificaciones/781/confirmar-desperfecto/',
+            'method': 'POST',
+            'multipart': [],
+        })))
+        rr_rej = json.loads(engine.dispatch(json.dumps({
+            'url': f'https://appassets.androidplatform.net/notificaciones/arreglos/{repair_id}/revisar/',
+            'method': 'POST',
+            'multipart': [
+                {'name': 'attempt', 'value': '1'},
+                {'name': 'repair_decision', 'value': 'reject'},
+                {'name': 'repair_feedback', 'value': 'Revisar perno'},
+            ],
+        })))
+        rr_acc = json.loads(engine.dispatch(json.dumps({
+            'url': f'https://appassets.androidplatform.net/notificaciones/arreglos/{repair_id}/revisar/',
+            'method': 'POST',
+            'multipart': [{'name': 'attempt', 'value': '1'}, {'name': 'repair_decision', 'value': 'accept'}],
+        })))
+        dc_res = json.loads(engine.dispatch(json.dumps({
+            'url': f'https://appassets.androidplatform.net/notificaciones/arreglos/{repair_id}/declinar/',
+            'method': 'POST',
+            'multipart': [],
+        })))
+    for resp in (d_res, cd_res, rr_rej, rr_acc, dc_res):
+        body = json.loads(resp['text'])
+        assert resp['status'] == 200 and body['url'] == '/notificaciones/' and 'html' in body and 'revision' in body, (resp, body)
+    assert '/notificaciones/mantenciones/55/revisar/' not in json.loads(d_res['text'])['html']
+    assert 'data-notice-id="781"' not in json.loads(cd_res['text'])['html']
+    assert 'data-notice-id="780"' not in json.loads(rr_rej['text'])['html']
+
+    # Verify offline 202 submit returns awaiting_review html
+    with patch('android_runtime.engine.secret_store'), patch(
+        'android_runtime.cloud.request',
+        side_effect=lambda p, *a, **kw: (
+            {'user': worker_b, 'access_token': 'tok-w', 'offline_until': time.time() + 86400}
+            if p == '/auth/login' else {'users': [], 'categories': []}
+        ),
+    ):
+        call('/api/auth/logout/', {})
+        call('/api/auth/login/', {'username': '22222222-2', 'password': 'pw'})
+    PendingOperation.objects.filter(kind__in=['maintenance', 'repair']).delete()
+    inbox.save_remote_snapshot(cache_sample)
+    with patch('android_runtime.publication.synchronize', return_value={'retry': True, 'syncing': False, 'count': 1}):
+        off_m = json.loads(engine.dispatch(json.dumps({
+            'url': 'https://appassets.androidplatform.net/notificaciones/777/mantencion/',
+            'method': 'POST',
+            'multipart': [
+                {'name': 'title', 'value': 'Offline'},
+                {'name': 'description', 'value': 'En cola'},
+                {'name': 'used_parts', 'value': '[]'},
+            ],
+        })))
+    off_m_body = json.loads(off_m['text'])
+    assert off_m['status'] == 202 and 'Reporte en espera de revisión.' in off_m_body['html']
+
+    # Verify transport.js window.planosBack() blocks closing dialog while a form inside is sending
+    back_check = r"""
+    const fs = require('node:fs');
+    const vm = require('node:vm');
+    const assert = require('node:assert/strict');
+    let closed = 0;
+    let isSending = true;
+    const fakeDialog = {
+      querySelector: sel => sel === 'form[data-sending="true"]' && isSending ? {} : null,
+      close() { closed += 1; },
+    };
+    const env = {
+      console, Map, Set, URL, Event: class {}, CustomEvent: class {},
+      Headers: class { [Symbol.iterator]() { return [][Symbol.iterator](); } },
+      Response: class {}, Request: class {}, DOMException: Error,
+      Blob: class {}, FormData: class {}, URLSearchParams,
+      crypto: { randomUUID: () => '11111111-1111-4111-8111-111111111111' },
+      location: { origin: 'https://appassets.androidplatform.net', href: 'https://appassets.androidplatform.net/' },
+      navigator: { onLine: true },
+      PlanosNative: { postMessage() {} },
+      document: {
+        addEventListener() {},
+        querySelectorAll: sel => sel === 'dialog[open]' ? [fakeDialog] : [],
+        querySelector: () => null,
+      },
+      fetch: async () => ({}),
+      dispatchEvent() {},
+    };
+    env.window = env;
+    vm.createContext(env);
+    vm.runInContext(fs.readFileSync('web/native/transport.js', 'utf8'), env);
+    assert.equal(env.window.planosBack(), true);
+    assert.equal(closed, 0, 'planosBack must NOT close dialog while form is sending');
+    isSending = false;
+    assert.equal(env.window.planosBack(), true);
+    assert.equal(closed, 1, 'planosBack must close dialog once form is no longer sending');
+    console.log('TRANSPORT_BACK_LOCK_OK');
+    """
+    proc2 = subprocess.run(['node', '-e', back_check], cwd=str(ROOT), capture_output=True, text=True)
+    if proc2.returncode != 0:
+        raise AssertionError(f'{proc2.stdout}\n{proc2.stderr}')
+    assert 'TRANSPORT_BACK_LOCK_OK' in proc2.stdout
+
+    print('PASS: local-first inbox open, worker pre-warm, async merge, instant dismiss, race protection, background sync, empty file handling, cache patch helpers & account isolation.')

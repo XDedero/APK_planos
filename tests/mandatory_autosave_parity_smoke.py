@@ -452,29 +452,70 @@ function makeDomEnv() {
   assert.equal(lightbox.open, false);
   assert.equal(panel.open, true, '#inboxPanel must stay open after closing lightbox');
 
-  // Submit review form inside open #inboxPanel -> must refresh in-place via fetch, NOT location.assign
+  // Submit review form inside open #inboxPanel -> disables buttons with Procesando…, syncs atomically (NO stale partial=1 fetch!)
+  let resolveReview;
+  const origFetchMain = env.fetch;
+  env.fetch = (url, opts) => {
+    const u = String(url);
+    fetches.push({ url: u, method: opts?.method || 'GET' });
+    if (u.includes('/revisar/')) {
+      return new Promise(resolve => { resolveReview = () => resolve({ ok: true, status: 200, json: async () => ({ url: '/notificaciones/', revision: 'rev-local', html: '<div data-inbox-content data-user="7" data-revision="rev-local">local-patched</div>' }) }); });
+    }
+    if (u.includes('/notificaciones/sincronizar/')) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ changed: true, revision: 'rev-2', html: '<div data-inbox-content data-user="7" data-revision="rev-2">updated-accept</div>' }) });
+    }
+    if (u.includes('partial=1')) {
+      return Promise.resolve({ ok: true, redirected: false, text: async () => '<div data-inbox-content data-user="7" data-revision="rev-1"></div>' });
+    }
+    return Promise.resolve({ ok: true, status: 204, json: async () => ({}) });
+  };
+  const acceptBtn = makeNode('button'); acceptBtn.tagName = 'BUTTON'; acceptBtn.textContent = 'Aceptar mantención'; acceptBtn.disabled = false;
+  const rejectBtn = makeNode('button'); rejectBtn.tagName = 'BUTTON'; rejectBtn.textContent = 'Rechazar y volver a avisar'; rejectBtn.disabled = false;
   const fetchesBefore = fetches.length;
   const fakeForm = new FakeForm();
   fakeForm.method = 'POST';
   fakeForm.action = 'http://localhost/notificaciones/mantenciones/12/revisar/';
   fakeForm.dataset = {};
-  fakeForm.querySelector = () => null;
-  fakeForm.querySelectorAll = () => [];
+  fakeForm.querySelector = sel => sel === 'button[type="submit"]' ? acceptBtn : null;
+  fakeForm.querySelectorAll = sel => sel.includes('button[type="submit"]') ? [acceptBtn, rejectBtn] : [];
   fakeForm.hasAttribute = () => false;
   fakeForm.append = () => {};
   const submitEvt = {
     target: fakeForm,
-    submitter: null,
+    submitter: acceptBtn,
     defaultPrevented: false,
     preventDefault() { this.defaultPrevented = true; },
     stopPropagation() {},
   };
   for (const fn of docListeners.get('submit') || []) fn(submitEvt);
+  assert.equal(acceptBtn.disabled, true, 'Accept button must disable immediately');
+  assert.equal(rejectBtn.disabled, true, 'Sibling button must disable immediately');
+  assert.equal(acceptBtn.textContent, 'Procesando…', 'Admin action must show Procesando… immediately');
+  // Background refresh while sending must be blocked
+  const fetchesMid = fetches.length;
+  doc.dispatchEvent(new CE('visibilitychange'));
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(fetches.length, fetchesMid, 'Background refresh must not run while submitting');
+  resolveReview();
   await new Promise(r => setTimeout(r, 40));
   assert.equal(assignedUrls.length, 0, 'Submitting inside open #inboxPanel must refresh panel in-place instead of navigating away');
-  assert.ok(fetches.slice(fetchesBefore).some(f => f.url.includes('partial=1')), 'planos-inbox-refresh must reload panel content');
+  assert.ok(fetches.slice(fetchesBefore).some(f => f.url.includes('/notificaciones/sincronizar/')), 'Must sync directly after 200');
+  assert.equal(fetches.slice(fetchesBefore).some(f => f.url.includes('partial=1')), false, 'Must NOT fetch stale partial=1 when atomic html is returned');
+  assert.equal(inboxBody.firstElementChild.dataset.revision, 'rev-2');
 
-  // Verify submitting inside <dialog class="repair-dialog"> closes modal, resets form, and refreshes inbox with ignoreWriting
+  // Verify submitting inside <dialog class="repair-dialog"> keeps dialog open while sending, shows Enviando…, then closes & applies html atomically
+  let resolveRepair;
+  env.fetch = (url, opts) => {
+    const u = String(url);
+    fetches.push({ url: u, method: opts?.method || 'GET' });
+    if (u.includes('/informar/')) {
+      return new Promise(resolve => { resolveRepair = () => resolve({ ok: true, status: 200, json: async () => ({ url: '/notificaciones/', revision: 'rev-local', html: '<div data-inbox-content data-user="7" data-revision="rev-local">repair-review</div>' }) }); });
+    }
+    if (u.includes('/notificaciones/sincronizar/')) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ changed: false, revision: 'rev-local' }) });
+    }
+    return origFetchMain(url, opts);
+  };
   const modalDlg = makeNode('dialog');
   modalDlg.id = 'report-77';
   modalDlg.open = true;
@@ -484,12 +525,15 @@ function makeDomEnv() {
   modalDlg.close = () => { modalClosedCount += 1; origClose(); };
   const repairDetails = makeNode('details');
   repairDetails.open = true;
+  const repairSubmitBtn = makeNode('button'); repairSubmitBtn.tagName = 'BUTTON'; repairSubmitBtn.textContent = 'Enviar a revisión'; repairSubmitBtn.disabled = false;
+  const repairCancelBtn = makeNode('button'); repairCancelBtn.tagName = 'BUTTON'; repairCancelBtn.textContent = 'Cancelar'; repairCancelBtn.disabled = false;
+  modalDlg._queriesAll = new Map([['button[data-close-dialog]', [repairCancelBtn]]]);
   const repairForm = new FakeForm();
   repairForm.method = 'POST';
   repairForm.action = 'http://localhost/notificaciones/arreglos/11111111-1111-4111-8111-111111111111/informar/';
   repairForm.dataset = {};
-  repairForm.querySelector = () => null;
-  repairForm.querySelectorAll = () => [];
+  repairForm.querySelector = sel => sel === 'button[type="submit"]' ? repairSubmitBtn : null;
+  repairForm.querySelectorAll = sel => sel.includes('data-close-dialog') ? [repairSubmitBtn, repairCancelBtn] : [repairSubmitBtn];
   repairForm.hasAttribute = () => false;
   repairForm.append = () => {};
   repairForm.reset = () => { modalResetCount += 1; };
@@ -497,41 +541,79 @@ function makeDomEnv() {
   inboxBody._queriesAll = new Map([['dialog[open]', [modalDlg]], ['details[open]', [repairDetails]]]);
   const fetchesBeforeModal = fetches.length;
   for (const fn of docListeners.get('submit') || []) fn({
-    target: repairForm, submitter: null, defaultPrevented: false,
+    target: repairForm, submitter: repairSubmitBtn, defaultPrevented: false,
     preventDefault() { this.defaultPrevented = true; }, stopPropagation() {},
   });
+  assert.equal(modalDlg.open, true, 'Dialog must stay OPEN while sending');
+  assert.equal(repairSubmitBtn.disabled, true);
+  assert.equal(repairCancelBtn.disabled, true);
+  assert.equal(repairSubmitBtn.textContent, 'Enviando…');
+  resolveRepair();
   await new Promise(r => setTimeout(r, 40));
-  assert.equal(modalDlg.open, false, 'Submitting inside repair dialog must close dialog');
+  assert.equal(modalDlg.open, false, 'Submitting inside repair dialog must close dialog once finished');
   assert.equal(modalClosedCount >= 1, true);
-  assert.equal(repairDetails.open, false, 'Submitting inside details must close details');
+  assert.equal(repairDetails.open, false, 'Submitting inside details must close details once finished');
   assert.equal(modalResetCount, 1, 'Submitting must reset form');
-  assert.ok(fetches.slice(fetchesBeforeModal).some(f => f.url.includes('partial=1')), 'Inbox must refresh even when dialog was open');
+  assert.equal(fetches.slice(fetchesBeforeModal).some(f => f.url.includes('partial=1')), false, 'Fallback result.html must avoid stale partial=1');
   inboxBody._queriesAll = new Map();
 
-  // Verify submit error unlocks submitting flag so user can retry
+  // Verify maintenance submit shows Enviando… and falls back to result.html if sync fails
+  env.fetch = (url, opts) => {
+    const u = String(url);
+    fetches.push({ url: u, method: opts?.method || 'GET' });
+    if (u.includes('/mantencion/')) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ url: '/notificaciones/', revision: 'rev-local', html: '<div data-inbox-content data-user="7" data-revision="rev-local">waiting-review</div>' }) });
+    }
+    if (u.includes('/notificaciones/sincronizar/')) {
+      return Promise.reject(new Error('offline blip'));
+    }
+    return origFetchMain(url, opts);
+  };
+  const maintBtn = makeNode('button'); maintBtn.tagName = 'BUTTON'; maintBtn.textContent = 'Enviar a revisión'; maintBtn.disabled = false;
+  const maintForm = new FakeForm();
+  maintForm.method = 'POST';
+  maintForm.action = 'http://localhost/notificaciones/55/mantencion/';
+  maintForm.dataset = {};
+  maintForm.querySelector = sel => sel === 'button[type="submit"]' ? maintBtn : null;
+  maintForm.querySelectorAll = () => [maintBtn];
+  maintForm.hasAttribute = () => false;
+  maintForm.append = () => {};
+  const fetchesBeforeMaint = fetches.length;
+  for (const fn of docListeners.get('submit') || []) fn({
+    target: maintForm, submitter: maintBtn, defaultPrevented: false,
+    preventDefault() { this.defaultPrevented = true; }, stopPropagation() {},
+  });
+  assert.equal(maintBtn.textContent, 'Enviando…');
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(fetches.slice(fetchesBeforeMaint).some(f => f.url.includes('partial=1')), false, 'If sync drops after 200, must use result.html');
+  assert.equal(inboxBody.firstElementChild.htmlText.includes('waiting-review'), true);
+
+  // Verify submit error restores button labels/enabled state & unlocks submitting flag so user can retry
+  const badBtn = makeNode('button'); badBtn.tagName = 'BUTTON'; badBtn.textContent = 'Aceptar mantención'; badBtn.disabled = false;
   const badForm = new FakeForm();
   badForm.method = 'POST';
   badForm.action = 'http://localhost/notificaciones/mantenciones/12/revisar/';
   badForm.dataset = {};
-  badForm.querySelector = () => null;
-  badForm.querySelectorAll = () => [];
+  badForm.querySelector = sel => sel === 'button[type="submit"]' ? badBtn : null;
+  badForm.querySelectorAll = () => [badBtn];
   badForm.hasAttribute = () => false;
   badForm.append = () => {};
-  const origFetch = env.fetch;
   env.fetch = async (url, opts) => {
     if (String(url).includes('/revisar/')) return { ok: false, status: 400, json: async () => ({ error: 'Error de validación' }) };
-    return origFetch(url, opts);
+    return origFetchMain(url, opts);
   };
   for (const fn of docListeners.get('submit') || []) fn({
-    target: badForm, submitter: null, defaultPrevented: false,
+    target: badForm, submitter: badBtn, defaultPrevented: false,
     preventDefault() { this.defaultPrevented = true; }, stopPropagation() {},
   });
   await new Promise(r => setTimeout(r, 30));
-  env.fetch = origFetch;
+  assert.equal(badBtn.disabled, false, 'Error must re-enable submit button');
+  assert.equal(badBtn.textContent, 'Aceptar mantención', 'Error must restore original button label');
+  env.fetch = origFetchMain;
   const fetchesAfterErr = fetches.length;
   doc.dispatchEvent(new CE('planos-inbox-refresh'));
   await new Promise(r => setTimeout(r, 30));
-  assert.ok(fetches.slice(fetchesAfterErr).some(f => f.url.includes('partial=1')), 'After submit error, submitting must be unlocked');
+  assert.ok(fetches.slice(fetchesAfterErr).some(f => f.url.includes('partial=1')), 'Refresh without detail must still fall back to partial=1');
 
   // Verify cold offline/error sync shows error + Retry even when navigator.onLine is false
   const coldEnv = {
@@ -705,6 +787,8 @@ def run_browser_e2e_checks():
         )
 
         fail_inbox = {'active': True}
+        fail_repair_once = {'active': True}
+        decide_delay = {'seconds': 0.0}
 
         def fake_cloud(path, data=None, *, output=None, method=None, timeout=None):
             if path == '/health':
@@ -722,11 +806,25 @@ def run_browser_e2e_checks():
             if path.startswith('/inbox/changes'):
                 rev = path.split('revision=')[-1] if 'revision=' in path else ''
                 return {'changed': rev != inbox_payload['revision']}
+            if path.startswith('/inbox/decide/91'):
+                if decide_delay['seconds']:
+                    time.sleep(decide_delay['seconds'])
+                inbox_payload['revision'] = 'rev-e2e-2'
+                inbox_payload['reviews'] = [r for r in inbox_payload['reviews'] if r['pk'] != 91]
+                inbox_payload['items'].insert(0, {
+                    'pk': 99, 'kind': 'confirmed', 'day': '2026-12-28',
+                    'button_name': 'Bomba E2E', 'plan_name': 'Plano E2E',
+                    'can_dismiss': True, 'message': 'Mantención aceptada por administración.',
+                })
+                return {'saved': True}
             if path.startswith('/spare-parts'):
                 return {'parts': []}
             if path.startswith('/directory'):
                 return {'users': []}
             if path.startswith('/inbox/repairs/submit/') or path.startswith('/inbox/repairs/confirm/'):
+                if path.startswith('/inbox/repairs/submit/') and fail_repair_once['active']:
+                    fail_repair_once['active'] = False
+                    raise cloud.CloudError('Error temporal de validación.', 400)
                 return {'committed': True}
             if path.startswith('/maintenance/'):
                 return {'ok': True}
@@ -821,9 +919,31 @@ def run_browser_e2e_checks():
         base_url = f'http://127.0.0.1:{server.server_address[1]}'
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+        def _e2e_sync(work=None, only_ids=None):
+            from android_runtime.models import PendingOperation as _PO
+            if only_ids:
+                ops = list(_PO.objects.filter(pk__in=only_ids))
+                for op in ops:
+                    if op.kind == 'repair':
+                        if fail_repair_once['active']:
+                            fail_repair_once['active'] = False
+                            op.state = 'conflict'
+                            op.error = 'Error temporal de validación.'
+                            op.save(update_fields=['state', 'error'])
+                        else:
+                            time.sleep(0.45)
+                            op.state = 'done'
+                            op.save(update_fields=['state'])
+                            inbox_payload['revision'] = 'rev-e2e-rep'
+                            for it in inbox_payload['items']:
+                                if it.get('pk') == 42 and isinstance(it.get('repair'), dict):
+                                    it['repair']['status'] = 'review'
+                                    it['message'] = 'Arreglo enviado a revisión.'
+            return {'retry': False, 'syncing': False, 'count': 0}
+
         try:
             with patch('android_runtime.cloud.request', side_effect=fake_cloud), \
-                    patch('android_runtime.publication.synchronize', return_value={'retry': False, 'syncing': False, 'count': 0}):
+                    patch('android_runtime.publication.synchronize', side_effect=_e2e_sync):
                 with sync_playwright() as p:
                     try:
                         browser = p.chromium.launch(headless=True)
@@ -865,14 +985,42 @@ def run_browser_e2e_checks():
                     page.locator('#inboxPanel dialog.evidence-lightbox [data-evidence-close]').first.click()
                     page.wait_for_function('document.querySelector("#inboxPanel dialog.evidence-lightbox")?.open === false', timeout=5000)
                     assert page.evaluate('document.getElementById("inboxPanel").open === true')
-                    # Submit repair modal WITHOUT attaching any image -> must close modal, zero 5 MB error
+                    # 1) Repair modal 400 error -> stays open with input intact & buttons restored
                     page.locator('#inboxPanel button[data-open-dialog="report-42"]').click()
                     page.wait_for_function('document.getElementById("report-42")?.open === true', timeout=5000)
                     page.locator('#report-42 input[name="title"]').fill('Sello cambiado')
                     page.locator('#report-42 textarea[name="description"]').fill('Sin imagen adjunta')
                     page.locator('#report-42 button[type="submit"]').click()
+                    page.wait_for_function('document.querySelector("#report-42 [role=alert]")?.textContent?.includes("Error temporal")', timeout=8000)
+                    assert page.evaluate('document.getElementById("report-42").open === true')
+                    assert page.locator('#report-42 input[name="title"]').input_value() == 'Sello cambiado'
+                    assert page.locator('#report-42 button[type="submit"]').is_disabled() is False
+                    assert 'Enviar a revisión' in (page.locator('#report-42 button[type="submit"]').text_content() or '')
+
+                    # 2) Submit repair modal WITH simulated latency and NO image -> stays open showing Enviando… + spinner, Escape blocked, then closes atomically to review state
+                    page.locator('#report-42 button[type="submit"]').click()
+                    page.wait_for_function('document.querySelector("#report-42 button[type=submit]")?.textContent?.includes("Enviando…")', timeout=5000)
+                    assert page.locator('#report-42 button[type="submit"]').is_disabled() is True
+                    assert page.locator('#report-42 button[data-close-dialog]').is_disabled() is True
+                    assert page.locator('#report-42 .spinner-border').count() == 1
+                    page.keyboard.press('Escape')
+                    assert page.evaluate('document.getElementById("report-42")?.open === true'), 'Escape must not close dialog while sending'
                     page.wait_for_function('!document.getElementById("report-42") || document.getElementById("report-42").open === false', timeout=8000)
+                    page.wait_for_function('document.getElementById("inboxPanel")?.textContent?.includes("Arreglo enviado a revisión.")', timeout=5000)
+                    assert page.locator('#inboxPanel button[data-open-dialog="report-42"]').count() == 0, 'Empty repair form must not be reopenable after send'
                     assert '5 MB' not in (page.locator('#inboxPanel').text_content() or '')
+
+                    # 3) Admin accept maintenance review 91 WITH simulated latency -> Procesando… + disabled buttons -> atomic swap removes review 91 & shows Mantención aceptada
+                    decide_delay['seconds'] = 0.45
+                    accept_btn = page.locator('#inboxPanel form[action*="/mantenciones/91/revisar/"] button[value="accept"]')
+                    reject_btn = page.locator('#inboxPanel form[action*="/mantenciones/91/revisar/"] button[value="reject"]')
+                    accept_btn.click()
+                    page.wait_for_function('document.querySelector("#inboxPanel form[action*=\\"/mantenciones/91/revisar/\\"] button[value=accept]")?.textContent?.includes("Procesando…")', timeout=5000)
+                    assert accept_btn.is_disabled() is True and reject_btn.is_disabled() is True
+                    assert page.locator('#inboxPanel form[action*="/mantenciones/91/revisar/"] .spinner-border').count() == 1
+                    page.wait_for_function('document.getElementById("inboxPanel")?.textContent?.includes("Mantención aceptada")', timeout=8000)
+                    assert page.locator('#inboxPanel form[action*="/mantenciones/91/revisar/"]').count() == 0
+
                     page.locator('#inboxPanel [data-inbox-back]').click()
                     page.wait_for_function('document.getElementById("inboxPanel")?.open === false', timeout=5000)
 

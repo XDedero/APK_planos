@@ -41,6 +41,20 @@
     update('state');
   }
 
+  function loadingLabelFor(pathname) {
+    if (/\/mantencion\/?$|\/informar\/?$/.test(pathname)) return 'Enviando…';
+    if (/\/contrasena\/?$/.test(pathname)) return 'Guardando…';
+    return 'Procesando…';
+  }
+
+  document.addEventListener('cancel', event => {
+    const target = event.target;
+    if (typeof HTMLDialogElement === 'function' && target instanceof HTMLDialogElement
+        && target.querySelector?.('form[data-sending="true"]')) {
+      event.preventDefault();
+    }
+  }, true);
+
   bindDeviceNotifications(document.getElementById('deviceNotifications'));
   document.addEventListener('inbox-device-ready', event => {
     bindDeviceNotifications(event.detail || document.getElementById('deviceNotifications'));
@@ -60,9 +74,32 @@
     if (event.submitter?.name && !body.has(event.submitter.name)) {
       body.append(event.submitter.name, event.submitter.value || '');
     }
-    const originalLabels = new Map();
-    for (const button of form.querySelectorAll('button[type="submit"]')) {
-      originalLabels.set(button, button.textContent);
+    const modal = form.closest?.('dialog');
+    const dialogRoot = modal && modal.id !== 'inboxPanel' ? modal : null;
+    const buttonStates = new Map();
+    const lockButton = button => {
+      if (!button || buttonStates.has(button)) return;
+      buttonStates.set(button, { text: button.textContent, disabled: Boolean(button.disabled) });
+      button.disabled = true;
+    };
+    for (const button of form.querySelectorAll('button[type="submit"], button[data-close-dialog]')) lockButton(button);
+    if (dialogRoot) {
+      for (const button of dialogRoot.querySelectorAll('button[data-close-dialog]')) lockButton(button);
+    }
+    const submitButtons = form.querySelectorAll('button[type="submit"]');
+    const activeButton = (event.submitter && event.submitter.tagName === 'BUTTON' ? event.submitter : null)
+      || submitButtons[0]
+      || null;
+    if (!isDismiss && activeButton) {
+      lockButton(activeButton);
+      activeButton.textContent = loadingLabelFor(pathname);
+      if (typeof document.createElement === 'function' && typeof activeButton.prepend === 'function') {
+        const spinner = document.createElement('span');
+        spinner.className = 'spinner-border spinner-border-sm me-1';
+        spinner.setAttribute?.('role', 'status');
+        spinner.setAttribute?.('aria-hidden', 'true');
+        activeButton.prepend(spinner);
+      }
     }
     const status = document.createElement('p');
     status.className = 'text-danger small mb-0 mt-2';
@@ -96,6 +133,7 @@
       }
     } else {
       form.querySelector('[data-native-status]')?.remove();
+      document.dispatchEvent(new CustomEvent('planos-inbox-submit-start'));
     }
     try {
       const response = await fetch(form.action, {
@@ -104,16 +142,51 @@
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || 'No se pudo confirmar la operación.');
       if (!isDismiss) {
-        const modal = form.closest?.('dialog');
-        if (modal && modal.id !== 'inboxPanel' && modal.open) modal.close();
-        const details = form.closest?.('details');
-        if (details) details.open = false;
-        if (typeof form.reset === 'function') form.reset();
         const panel = document.getElementById('inboxPanel');
         const nextUrl = result?.url ? new URL(result.url, location.origin) : null;
         if (panel?.open && nextUrl?.pathname === '/notificaciones/') {
-          document.dispatchEvent(new CustomEvent('planos-inbox-refresh'));
+          let nextHtml = typeof result?.html === 'string' ? result.html : '';
+          let nextRevision = typeof result?.revision === 'string' ? result.revision : '';
+          let nextSynced = Boolean(result?.synced);
+          const isQueuedOffline = response.status === 202;
+          const inboxEl = document.getElementById('maintenanceInbox');
+          const syncUrlBase = inboxEl?.dataset?.syncUrl || '';
+          const currentRev = inboxEl?.querySelector?.('[data-inbox-content]')?.dataset?.revision || '';
+          if (!isQueuedOffline && navigator.onLine !== false && syncUrlBase) {
+            const syncUrl = new URL(syncUrlBase, location.origin);
+            syncUrl.searchParams.set('revision', currentRev);
+            const controller = typeof AbortController === 'function' ? new AbortController() : null;
+            const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
+            try {
+              const syncResp = await fetch(syncUrl, {
+                cache: 'no-store',
+                credentials: 'same-origin',
+                ...(controller ? { signal: controller.signal } : {}),
+              });
+              const syncData = syncResp?.ok ? await syncResp.json().catch(() => null) : null;
+              if (syncData && syncData.changed && typeof syncData.html === 'string') {
+                nextHtml = syncData.html;
+                nextRevision = typeof syncData.revision === 'string' ? syncData.revision : nextRevision;
+                nextSynced = true;
+              }
+            } catch (_) {
+              // Keep locally patched HTML returned by the POST when sync times out or drops.
+            } finally {
+              if (timer !== null) clearTimeout(timer);
+            }
+          }
+          if (dialogRoot && dialogRoot.open) dialogRoot.close();
+          const details = form.closest?.('details');
+          if (details) details.open = false;
+          if (typeof form.reset === 'function') form.reset();
+          document.dispatchEvent(new CustomEvent('planos-inbox-refresh', {
+            detail: { html: nextHtml, revision: nextRevision, synced: nextSynced },
+          }));
         } else {
+          if (dialogRoot && dialogRoot.open) dialogRoot.close();
+          const details = form.closest?.('details');
+          if (details) details.open = false;
+          if (typeof form.reset === 'function') form.reset();
           location.assign(result.url);
         }
       }
@@ -136,9 +209,9 @@
         status.textContent = error.message;
         form.append(status);
       }
-      for (const button of form.querySelectorAll('button[type="submit"]')) {
-        button.disabled = false;
-        if (originalLabels.has(button)) button.textContent = originalLabels.get(button);
+      for (const [button, state] of buttonStates.entries()) {
+        button.disabled = state.disabled;
+        button.textContent = state.text;
       }
     } finally {
       delete form.dataset.sending;

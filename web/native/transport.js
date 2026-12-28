@@ -105,7 +105,12 @@
   },true);
   window.planosBack=()=>{
     const overlays=[...document.querySelectorAll('dialog[open]')];
-    if(overlays.length){overlays.at(-1).close();return true;}
+    if(overlays.length){
+      const top=overlays.at(-1);
+      if(top.querySelector?.('form[data-sending="true"]')) return true;
+      top.close();
+      return true;
+    }
     const modal=document.querySelector('.modal.show');
     if(modal){bootstrap.Modal.getInstance(modal)?.hide();return true;}
     if(window.workbookEditor?.visible){window.workbookEditor.requestClose();return true;}

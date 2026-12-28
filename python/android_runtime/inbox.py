@@ -304,6 +304,86 @@ def remove_local_repair(repair_id, directory=None):
         write_local_inbox(cached, directory)
 
 
+def mark_local_notice_awaiting_review(notification_id, directory=None):
+    target_id = str(notification_id)
+    with _cache_lock:
+        cached = read_local_inbox(directory)
+        if not cached:
+            return False
+        changed = False
+        for item in cached.get('items', []):
+            if str(item.get('pk')) == target_id:
+                item['awaiting_review'] = True
+                item['can_submit'] = False
+                item['is_responsible'] = True
+                changed = True
+        if changed:
+            write_local_inbox(cached, directory)
+        return changed
+
+
+def mark_local_repair_status(repair_id, status, *, message=None, feedback=None, directory=None):
+    target_id = str(repair_id)
+    with _cache_lock:
+        cached = read_local_inbox(directory)
+        if not cached:
+            return False
+        changed = False
+        for item in cached.get('items', []):
+            repair = item.get('repair')
+            if str(item.get('repair_id')) != target_id and (not isinstance(repair, dict) or str(repair.get('id')) != target_id):
+                continue
+            if item.get('kind') == 'inspect' and status == 'open':
+                continue
+            if isinstance(repair, dict):
+                repair['status'] = status
+                if feedback is not None:
+                    repair['repair_feedback'] = feedback
+                changed = True
+            if message is not None:
+                item['message'] = message
+                changed = True
+        if changed:
+            write_local_inbox(cached, directory)
+        return changed
+
+
+def remove_local_inspect(repair_id, directory=None):
+    target_id = str(repair_id)
+    with _cache_lock:
+        cached = read_local_inbox(directory)
+        if not cached:
+            return
+        removed_ids = {
+            str(item.get('pk')) for item in cached.get('items', [])
+            if item.get('kind') == 'inspect' and str(item.get('repair_id')) == target_id
+        }
+        if not removed_ids:
+            return
+        cached['items'] = [item for item in cached.get('items', []) if str(item.get('pk')) not in removed_ids]
+        cached['events'] = [
+            ev for ev in cached.get('events', [])
+            if ev.get('kind') == 'review' or str(ev.get('id', '')).split(':', 1)[0] not in removed_ids
+        ]
+        write_local_inbox(cached, directory)
+
+
+def _action_json_response(request, *, message_text, status=200):
+    messages.success(request, message_text)
+    cached = read_local_inbox()
+    html = render_to_string(
+        'mobileApp/maintenance_inbox_content.html',
+        _build_inbox_context(request, cached),
+        request=request,
+    )
+    return JsonResponse({
+        'url': reverse('notifications'),
+        'revision': cached.get('revision', ''),
+        'html': html,
+        'synced': False,
+    }, status=status)
+
+
 def _build_inbox_context(request, raw_data, *, page_number=None, review_page_number=None):
     from mobileApp.tenant_runtime import offline_user_id
 
@@ -486,8 +566,8 @@ def submit(request, notification_id):
     synchronize(only_ids=[operation.pk])
     operation.refresh_from_db()
     if operation.state == 'done':
-        messages.success(request, 'Mantención enviada a revisión.')
-        return JsonResponse({'url': reverse('notifications')})
+        mark_local_notice_awaiting_review(notification_id)
+        return _action_json_response(request, message_text='Mantención enviada a revisión.', status=200)
     if operation.state == 'conflict':
         error_message = operation.error or 'No se pudo enviar el informe de mantención.'
         for path in operation.payload.get('images', []):
@@ -495,8 +575,11 @@ def submit(request, notification_id):
         operation.delete()
         return JsonResponse({'error': error_message}, status=409)
     schedule()
-    messages.success(request, 'Informe guardado en este dispositivo. Se enviará cuando haya conexión.')
-    return JsonResponse({'url': reverse('notifications')}, status=202)
+    return _action_json_response(
+        request,
+        message_text='Informe guardado en este dispositivo. Se enviará cuando haya conexión.',
+        status=202,
+    )
 
 
 @require_POST
@@ -549,8 +632,7 @@ def confirm_defect(request, notification_id):
                 remove_local_notice(item.get('pk'))
     else:
         remove_local_notice(notification_id)
-    messages.success(request, 'Desperfecto confirmado.')
-    return JsonResponse({'url': reverse('notifications')})
+    return _action_json_response(request, message_text='Desperfecto confirmado.', status=200)
 
 
 @require_POST
@@ -567,8 +649,7 @@ def action(request, action, identifier):
         return JsonResponse({'error': str(exc)}, status=exc.status)
     if action == 'decide':
         remove_local_review(identifier)
-    messages.success(request, 'La acción se confirmó en la nube.')
-    return JsonResponse({'url': reverse('notifications')})
+    return _action_json_response(request, message_text='La acción se confirmó en la nube.', status=200)
 
 
 @require_GET
@@ -700,8 +781,8 @@ def submit_repair(request, repair_id):
     operation.refresh_from_db()
     if operation.state == 'done':
         DefectRepair.objects.filter(pk=repair_id).update(status=DefectRepair.Status.REVIEW, attempt=attempt + 1)
-        messages.success(request, 'Arreglo enviado a revisión.')
-        return JsonResponse({'url': reverse('notifications')})
+        mark_local_repair_status(repair_id, 'review', message='Arreglo enviado a revisión.')
+        return _action_json_response(request, message_text='Arreglo enviado a revisión.', status=200)
     if operation.state == 'conflict':
         error_message = operation.error or 'No se pudo enviar el informe de arreglo.'
         for item in operation.payload.get('photos', []):
@@ -709,8 +790,11 @@ def submit_repair(request, repair_id):
         operation.delete()
         return JsonResponse({'error': error_message}, status=409)
     schedule()
-    messages.success(request, 'Informe de arreglo guardado en este dispositivo. Se enviará cuando haya conexión.')
-    return JsonResponse({'url': reverse('notifications')}, status=202)
+    return _action_json_response(
+        request,
+        message_text='Informe de arreglo guardado en este dispositivo. Se enviará cuando haya conexión.',
+        status=202,
+    )
 
 
 def send_repair_report(operation, work, client):
@@ -760,12 +844,14 @@ def review_repair(request, repair_id):
         detach_local_repair(repair_id, resolved=True)
         remove_local_repair(repair_id)
     else:
+        feedback = request.POST.get('repair_feedback', '')
         DefectRepair.objects.filter(pk=repair_id).update(
             status=DefectRepair.Status.OPEN,
-            repair_feedback=request.POST.get('repair_feedback', ''),
+            repair_feedback=feedback,
         )
-    messages.success(request, 'Revisión de arreglo confirmada.')
-    return JsonResponse({'url': reverse('notifications')})
+        remove_local_inspect(repair_id)
+        mark_local_repair_status(repair_id, 'open', feedback=feedback)
+    return _action_json_response(request, message_text='Revisión de arreglo confirmada.', status=200)
 
 
 @require_POST
@@ -778,8 +864,7 @@ def decline_repair(request, repair_id):
         return JsonResponse({'error': str(exc)}, status=exc.status)
     detach_local_repair(repair_id, resolved=False)
     remove_local_repair(repair_id)
-    messages.success(request, 'Solicitud de arreglo eliminada.')
-    return JsonResponse({'url': reverse('notifications')})
+    return _action_json_response(request, message_text='Solicitud de arreglo eliminada.', status=200)
 
 
 @require_GET

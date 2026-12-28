@@ -404,10 +404,37 @@
         prepareDevice();
     }
 
-    document.addEventListener('planos-inbox-refresh', () => {
+    document.addEventListener('planos-inbox-submit-start', () => {
+        submitting = true;
+        version += 1;
+        forceQueued = false;
+        reading?.abort();
+        reading = null;
+    });
+    document.addEventListener('planos-inbox-refresh', event => {
         submitting = false;
         for (const dialog of body.querySelectorAll('dialog[open]')) dialog.close();
         for (const details of body.querySelectorAll('details[open]')) details.open = false;
+        const detail = event?.detail;
+        if (detail && typeof detail.html === 'string' && detail.html) {
+            version += 1;
+            forceQueued = false;
+            reading?.abort();
+            reading = null;
+            const user = userId();
+            const template = document.createElement('template');
+            template.innerHTML = detail.html;
+            const next = template.content.querySelector('[data-inbox-content]');
+            if (next) {
+                if (typeof detail.revision === 'string') next.dataset.revision = detail.revision;
+                if (next.dataset) next.dataset.cached = '1';
+                if (applyContentNode(next, user)) {
+                    showError();
+                    showStatus();
+                    return;
+                }
+            }
+        }
         refreshInbox({ force: true, ignoreWriting: true });
     });
     document.addEventListener('planos-inbox-submit-error', () => {

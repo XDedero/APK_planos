@@ -117,6 +117,88 @@ h3 { font-size: 1.05rem; font-weight: 700; margin-bottom: 1.25rem; }
   box-shadow: 0 12px 40px rgb(0 0 0 / 45%);
 }
 .evidence-lightbox-status { margin: 0; color: #e2e8f0; font-size: .95rem; }
+.inbox-heading-row {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+}
+.inbox-heading-row h1 { margin-bottom: 0; }
+.inbox-sync-spinner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.35rem;
+  height: 1.35rem;
+  flex-shrink: 0;
+}
+.inbox-sync-spinner[hidden] { display: none !important; }
+.inbox-spinner-ring {
+  width: 1.15rem;
+  height: 1.15rem;
+  border: 2.5px solid var(--company-border, #cbd5e1);
+  border-top-color: var(--company-primary, #2455aa);
+  border-radius: 50%;
+  animation: inboxSpin .75s linear infinite;
+}
+@keyframes inboxSpin { to { transform: rotate(360deg); } }
+.inbox-action-progress {
+  display: block;
+  flex: 1 0 100%;
+  width: 100%;
+  max-width: 24rem;
+  margin-top: .65rem;
+  padding: .5rem .7rem;
+  border: 1px solid var(--company-border, #b8cce5);
+  border-radius: 10px;
+  background: var(--company-soft, #eff6ff);
+  color: var(--company-ink, #163862);
+  font-size: .8rem;
+  line-height: 1.25;
+}
+.inbox-action-progress[hidden] { display: none !important; }
+.inbox-action-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  font-weight: 600;
+}
+.inbox-action-progress-label { min-width: 0; overflow-wrap: anywhere; }
+.inbox-action-progress-timer {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  font-size: .72rem;
+  padding: .08rem .45rem;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, .12);
+  color: var(--company-primary, #1d4ed8);
+}
+.inbox-action-progress-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  margin-top: .35rem;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(37, 99, 235, .16);
+}
+.inbox-action-progress-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 42%;
+  border-radius: 999px;
+  background: var(--company-primary, #2455aa);
+  animation: inboxProgressSlide 1.15s ease-in-out infinite;
+}
+@keyframes inboxProgressSlide {
+  0% { transform: translateX(-105%); }
+  50% { transform: translateX(70%); }
+  100% { transform: translateX(245%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .inbox-spinner-ring { animation-duration: 1.6s; }
+  .inbox-action-progress-fill { width: 100%; animation: none; opacity: .65; }
+}
 @media (max-width: 760px) {
   .management-grid { grid-template-columns: 1fr; }
   .management-summary { gap: .5rem; }

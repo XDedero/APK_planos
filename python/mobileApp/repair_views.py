@@ -68,32 +68,36 @@ def confirm_defect_notification(request, notification_id):
         kind=MaintenanceNotification.Kind.DEFECT,
         button_deleted=False,
     )
-    if not is_primary_administrator(request.user):
-        button = published_button(notice.maintenance_key) if notice.maintenance_key else None
+    button = published_button(notice.maintenance_key) if notice.maintenance_key else (
+        PdfMarker.objects.filter(
+            plan__draft_of__isnull=True, plan__name=notice.plan_name, label=notice.button_name,
+        ).select_related('plan').first()
+        or Motor.objects.filter(
+            plan__draft_of__isnull=True, plan__name=notice.plan_name, name=notice.button_name,
+        ).select_related('plan').first()
+    )
+    is_primary = is_primary_administrator(request.user)
+    if not is_primary:
         if button is not None:
             if request.user not in button_users(button, sync=True)[1]:
                 raise PermissionDenied
         elif notice.recipient_id != request.user.pk:
             raise PermissionDenied
-    if notice.maintenance_key and notice.title:
-        siblings = MaintenanceNotification.objects.filter(
-            kind=MaintenanceNotification.Kind.DEFECT,
-            button_deleted=False,
-        ).filter(
-            Q(pk=notice.pk) | Q(maintenance_key=notice.maintenance_key, title=notice.title),
-        )
+    if not is_primary and button is None:
+        siblings = MaintenanceNotification.objects.filter(pk=notice.pk)
     else:
+        match_q = Q(pk=notice.pk)
+        if notice.maintenance_key and notice.title:
+            match_q |= Q(maintenance_key=notice.maintenance_key, title=notice.title)
+        match_q |= Q(
+            plan_name=notice.plan_name,
+            button_name=notice.button_name,
+            description=notice.description,
+        ) & (Q(message=notice.message) | Q(title='') | Q(maintenance_key__isnull=True))
         siblings = MaintenanceNotification.objects.filter(
             kind=MaintenanceNotification.Kind.DEFECT,
             button_deleted=False,
-        ).filter(
-            Q(pk=notice.pk) | Q(
-                plan_name=notice.plan_name,
-                button_name=notice.button_name,
-                message=notice.message,
-                description=notice.description,
-            ),
-        )
+        ).filter(match_q)
     affected = set(siblings.values_list('recipient_id', flat=True))
     siblings.delete()
     touch_inboxes(affected)

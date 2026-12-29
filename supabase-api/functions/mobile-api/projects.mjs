@@ -6,6 +6,7 @@ export function createProjects({ db, q, table, tenant, mirror, requireValue, get
     if (!['administrator', 'worker'].includes(user.role)) return { level: null, sector_id: '' };
     if (user.primary_administrator || owner === user.username) return { level: 'full', sector_id: '' };
     if (grantRow?.level === 'sector') return { level: 'sector', sector_id: grantRow.sector_id || '' };
+    if (grantRow?.level === 'add') return { level: 'add', sector_id: '' };
     const level = user.role === 'administrator' || grantRow?.level === 'full' ? 'full' : grantRow ? 'add' : null;
     return { level, sector_id: '' };
   }

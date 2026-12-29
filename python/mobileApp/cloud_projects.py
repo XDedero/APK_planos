@@ -28,6 +28,13 @@ class CloudUnavailable(Exception):
         self.code = code
 
 
+class DriveStorageError(CloudUnavailable, OSError):
+    """Raised by GoogleDriveStorage so both CloudUnavailable and OSError handlers catch it."""
+    def __init__(self, message, *, code='unavailable'):
+        OSError.__init__(self, message)
+        self.code = code
+
+
 def command_json(command, message, *, timeout, env=None):
     try:
         result = subprocess.run(command, cwd=settings.BASE_DIR, capture_output=True, text=True,

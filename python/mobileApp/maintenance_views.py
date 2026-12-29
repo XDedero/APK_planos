@@ -2,7 +2,7 @@ from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.db import IntegrityError, OperationalError, connection, transaction
-from django.db.models import Count, Max, Prefetch
+from django.db.models import Count, Max, Prefetch, Q
 from django.http import HttpResponse, HttpResponseForbidden, Http404, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -44,16 +44,29 @@ def inbox_revision(user):
     )
     latest_ts = stats['latest_at'].isoformat() if stats['latest_at'] else ''
     pending_sig = ''
-    if admin:
-        pending_ids = list(
-            MaintenanceSubmission.objects.filter(status=MaintenanceSubmission.Status.PENDING)
-            .order_by('pk').values_list('pk', flat=True)[:50]
-        )
-        pending_sig = ','.join(str(pk) for pk in pending_ids)
+    if admin or can_report(user):
+        sub_stats = MaintenanceSubmission.objects.filter(
+            status=MaintenanceSubmission.Status.PENDING,
+        ).aggregate(total=Count('pk'), latest_id=Max('pk'), latest_at=Max('created_at'))
+        sub_ts = sub_stats['latest_at'].isoformat() if sub_stats['latest_at'] else ''
+        pending_sig = f'{sub_stats["total"]}:{sub_stats["latest_id"] or ""}:{sub_ts}'
+    repair_stats = DefectRepair.objects.filter(
+        Q(assignee=user) | Q(notices__recipient=user),
+    ).aggregate(
+        total=Count('pk', distinct=True),
+        max_attempt=Max('attempt'),
+        open_count=Count('pk', distinct=True, filter=Q(status=DefectRepair.Status.OPEN)),
+        review_count=Count('pk', distinct=True, filter=Q(status=DefectRepair.Status.REVIEW)),
+        done_count=Count('pk', distinct=True, filter=Q(status=DefectRepair.Status.DONE)),
+    )
+    repair_sig = (
+        f'{repair_stats["total"]}:{repair_stats["max_attempt"] or ""}:'
+        f'{repair_stats["open_count"]}:{repair_stats["review_count"]}:{repair_stats["done_count"]}'
+    )
     return (
         f'{company.company_id if company else "main"}:{user.pk}:{roles}:'
         f'{revision or ""}:{timezone.localdate()}:'
-        f'{stats["total"]}:{stats["latest_id"] or ""}:{latest_ts}:{pending_sig}'
+        f'{stats["total"]}:{stats["latest_id"] or ""}:{latest_ts}:{pending_sig}:{repair_sig}'
     )
 
 
@@ -176,11 +189,17 @@ def notifications(request):
                 admin and item.repair.status == DefectRepair.Status.REVIEW
                 and request.user in repair_reviewers(item.repair, button=button, users=users)
             )
+        if item.repair_id and hasattr(item.repair, 'evidence'):
+            item.repair.repair_photos = [p for p in item.repair.evidence if not p.maintenance]
+            item.repair.maintenance_photos = [p for p in item.repair.evidence if p.maintenance]
         if item.kind == MaintenanceNotification.Kind.DEFECT and not item.button_deleted:
             item.can_confirm_defect = bool(
                 is_primary_administrator(request.user)
                 or (admin and (item.maintenance_key in authorized_keys or item.maintenance_key not in buttons))
             )
+            item.dismissible = not item.can_confirm_defect
+        else:
+            item.dismissible = item.can_dismiss
     review_page = None
     if admin:
         pending = pending.filter(maintenance_key__in=authorized_keys).prefetch_related(
@@ -251,8 +270,8 @@ def submit_maintenance(request, notification_id):
         used_parts = parse_parts_payload(request.POST.get('used_parts'))
         validate_parts_availability(used_parts)
         images = prepared_images(request.FILES.getlist('images'))
-        report = reserve_report(request.user, notice, title, description, used_parts=used_parts)
-        upload_evidence(report, images)
+        report = reserve_report(request.user, notice, title, description)
+        upload_evidence(report, images, used_parts=used_parts, actor=request.user)
     except ValidationError as exc:
         messages.error(request, ' '.join(exc.messages))
     except EvidenceUnavailable as exc:

@@ -27,7 +27,10 @@
     let canManage = false;
     let searchTimer = null;
     let epoch = 0;
+    let movementsEpoch = 0;
     let editingPart = null;
+    let editingOriginalStock = null;
+    let editingOriginalTracking = false;
     let adjustingPart = null;
     let openOnLogin = new URLSearchParams(location.search).get('inventario') === '1';
 
@@ -263,8 +266,11 @@
         byId('sparePartCategory').value = part?.category_id || '';
         const mandatory = part ? part.is_mandatory : true;
         byId('sparePartType').value = mandatory ? 'required' : 'optional';
-        byId('sparePartTrackStock').checked = part ? part.stock !== null : true;
+        const tracking = part ? part.stock !== null : true;
+        byId('sparePartTrackStock').checked = tracking;
         byId('sparePartStock').value = part?.stock ?? '';
+        editingOriginalStock = part ? part.stock : null;
+        editingOriginalTracking = tracking;
         byId('sparePartMinStock').value = part?.min_stock ?? '';
         byId('sparePartAlertEnabled').checked = part ? part.alert_enabled : true;
         syncFormRules();
@@ -281,6 +287,7 @@
         const alertEnabled = mandatory ? true : (tracking && byId('sparePartAlertEnabled').checked);
         const rawStock = byId('sparePartStock').value.trim();
         const rawMin = byId('sparePartMinStock').value.trim();
+        const nextStock = tracking ? (rawStock === '' ? null : Number(rawStock)) : null;
         const payload = {
             action: editingPart ? 'update' : 'create',
             id: editingPart?.id,
@@ -289,10 +296,12 @@
             description: byId('sparePartDescription').value.trim(),
             category_id: byId('sparePartCategory').value || null,
             is_mandatory: mandatory,
-            stock: tracking ? (rawStock === '' ? null : Number(rawStock)) : null,
             min_stock: tracking && rawMin !== '' ? Number(rawMin) : null,
             alert_enabled: alertEnabled,
         };
+        if (!editingPart || tracking !== editingOriginalTracking || nextStock !== editingOriginalStock) {
+            payload.stock = nextStock;
+        }
         submitBtn.disabled = true;
         try {
             await postJson('/api/spare-parts/manage/', payload);
@@ -327,9 +336,15 @@
     async function loadMovements(partId) {
         const box = byId('spareAdjustMovements');
         if (!box) return;
+        const currentEpoch = ++movementsEpoch;
         box.textContent = 'Cargando movimientos…';
         try {
             const data = await request(`/api/spare-parts/${partId}/movements/`);
+            if (currentEpoch !== movementsEpoch || adjustingPart?.id !== partId) return;
+            if (data.part) {
+                adjustingPart = data.part;
+                byId('spareAdjustCurrent').textContent = `Stock actual: ${data.part.stock ?? 'Sin control'} · Límite: ${data.part.min_stock ?? 'Sin límite'}`;
+            }
             const rows = data.movements || [];
             if (!rows.length) {
                 box.textContent = 'Aún no hay movimientos registrados.';
@@ -358,7 +373,9 @@
             }
             box.replaceChildren(frag);
         } catch (error) {
-            box.textContent = error.message;
+            if (currentEpoch === movementsEpoch && adjustingPart?.id === partId) {
+                box.textContent = error.message;
+            }
         }
     }
 
@@ -456,12 +473,19 @@
         reload: load,
         reset() {
             epoch++;
+            movementsEpoch++;
             clearTimeout(searchTimer);
             parts = [];
             categories = [];
             canManage = false;
             editingPart = null;
+            editingOriginalStock = null;
+            editingOriginalTracking = false;
             adjustingPart = null;
+            if (searchInput) searchInput.value = '';
+            if (mandatoryFilter) mandatoryFilter.value = '';
+            if (categoryFilter) categoryFilter.value = '';
+            if (lowStockFilter) lowStockFilter.checked = false;
             formModal?.hide();
             adjustModal?.hide();
             listEl.replaceChildren();

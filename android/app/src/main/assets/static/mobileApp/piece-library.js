@@ -3,7 +3,7 @@
     const byId = (id) => document.getElementById(id);
     const view = byId('viewSavedMotors');
     const onDevice = Boolean(window.planosNative);
-    let target = null, registerContext = null, searchTimer = null, epoch = 0, nextOffset = null, canManage = false, refreshTimer;
+    let target = null, registerContext = null, searchTimer = null, epoch = 0, pickerEpoch = 0, pickerNextOffset = null, nextOffset = null, canManage = false, refreshTimer;
     const registerModal = document.createElement('div');
     registerModal.className = 'modal fade motor-register-modal';
     registerModal.tabIndex = -1;
@@ -29,7 +29,7 @@
     picker.setAttribute('aria-labelledby', 'savedMotorPickerTitle');
     picker.innerHTML = `<div class="modal-dialog modal-dialog-centered modal-dialog-scrollable"><div class="modal-content">
       <div class="modal-header"><h2 id="savedMotorPickerTitle" class="modal-title fs-5">Importar pieza guardada</h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"></button></div>
-      <div class="modal-body"><p id="savedMotorPickerStatus" class="small" role="status"></p><input type="search" id="savedMotorPickerSearch" class="form-control mb-2" placeholder="Buscar por nombre" aria-label="Buscar pieza guardada"><div id="savedMotorPickerList" class="saved-motors-list"></div></div></div></div>`;
+      <div class="modal-body"><p id="savedMotorPickerStatus" class="small" role="status"></p><input type="search" id="savedMotorPickerSearch" class="form-control mb-2" placeholder="Buscar por nombre" aria-label="Buscar pieza guardada"><div id="savedMotorPickerList" class="saved-motors-list"></div><button type="button" id="btnMoreSavedMotorPicker" class="btn btn-outline-secondary btn-sm w-100 mt-2" hidden>Cargar más</button></div></div></div>`;
     document.body.append(picker);
     const pickerController = new bootstrap.Modal(picker);
 
@@ -106,7 +106,7 @@
             use.className = 'btn btn-sm btn-success';
             use.textContent = 'Usar en botón seleccionado';
             use.disabled = !target;
-            use.onclick = () => useRecord(record, pickerMode);
+            use.onclick = () => useRecord(record, pickerMode, use);
             actions.append(use);
         }
         row.append(title, meta, actions);
@@ -150,30 +150,43 @@
         finally { if (version === epoch) more.disabled = false; }
     }
 
-    async function refreshPicker() {
+    async function refreshPicker(append = false) {
+        const version = ++pickerEpoch;
+        const offset = append ? pickerNextOffset || 0 : 0;
+        const moreBtn = byId('btnMoreSavedMotorPicker');
         byId('savedMotorPickerStatus').textContent = target ? `Se vinculará la hoja de motor a ${target.name}.` : 'Seleccione un botón del plano para asignarle una pieza.';
         try {
-            const data = await request(`/api/piece-library/?q=${encodeURIComponent(byId('savedMotorPickerSearch').value)}`);
+            const data = await request(`/api/piece-library/?q=${encodeURIComponent(byId('savedMotorPickerSearch').value)}&offset=${offset}`);
+            if (version !== pickerEpoch) return;
             canManage = data.can_manage === true;
             const list = byId('savedMotorPickerList');
-            list.replaceChildren();
-            for (const record of data.pieces) list.append(card(record, true));
-            if (!data.pieces.length) byId('savedMotorPickerStatus').textContent = 'No se encontraron piezas guardadas.';
-        } catch (error) { byId('savedMotorPickerStatus').textContent = error.message; }
+            if (!append) list.replaceChildren();
+            const visibleIds = new Set([...list.children].map(row => row.dataset.pieceId));
+            for (const record of data.pieces) {
+                if (!visibleIds.has(String(record.id))) list.append(card(record, true));
+            }
+            pickerNextOffset = data.next_offset ?? null;
+            if (moreBtn) moreBtn.hidden = pickerNextOffset === null;
+            if (!append && !data.pieces.length) byId('savedMotorPickerStatus').textContent = 'No se encontraron piezas guardadas.';
+        } catch (error) {
+            if (version === pickerEpoch) byId('savedMotorPickerStatus').textContent = error.message;
+        }
     }
 
     async function chooseForTarget() {
         if (!(await window.workbookEditor.requestClose())) return;
         byId('savedMotorPickerSearch').value = '';
+        pickerNextOffset = null;
         pickerController.show();
         refreshPicker();
     }
 
-    async function useRecord(record, pickerMode) {
+    async function useRecord(record, pickerMode, triggerButton = null) {
         const selected = target;
         if (!selected) return;
         const status = byId(pickerMode ? 'savedMotorPickerStatus' : 'savedMotorsStatus');
         status.textContent = 'Vinculando la hoja de la pieza…';
+        if (triggerButton) triggerButton.disabled = true;
         try {
             const result = await post(selected.assign_url, { saved_piece_id: record.id });
             const workbook = selected.apply(result);
@@ -183,6 +196,7 @@
                 pickerController.hide();
             } else await window.workbookEditor.open(workbook);
         } catch (error) { status.textContent = error.message; }
+        finally { if (triggerButton) triggerButton.disabled = !target; }
     }
 
     async function registerCurrent(editor) {
@@ -190,6 +204,7 @@
         if (editor.context === 'piece-import') return saveNewPiece(editor);
         editor.commitAll();
         if (editor.hasUnsavedChanges && !(await editor.save())) return;
+        if (!editor.visible || !editor.canSavePiece) return;
         if (!editor.pieceEdit && (editor.pieceRegistration || editor.metadata.motor_registration)?.registered) {
             editor.setStatus('Esta pieza ya existe en Piezas guardadas.');
             return;
@@ -285,7 +300,8 @@
     });
     byId('btnSavedMotorsBack').addEventListener('click', () => switchView(viewMainMenu));
     byId('savedMotorsSearch').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => refresh(), 180); });
-    byId('savedMotorPickerSearch').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(refreshPicker, 180); });
+    byId('savedMotorPickerSearch').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => refreshPicker(), 180); });
+    byId('btnMoreSavedMotorPicker')?.addEventListener('click', () => refreshPicker(true));
     byId('btnMoreSavedMotors').addEventListener('click', () => refresh(true));
     const create = document.createElement('div');
     create.className = 'modal';
@@ -547,7 +563,9 @@
         if (!editor.visible || editor.epoch !== context.epoch || editor.busy) return;
         editor.setBusy(true);editor.setStatus('Abriendo el archivo de reemplazo…');
         try {
-            const body=new FormData();body.append('category_id',context.category);body.append('file',await window.workbookFields.normalizeUpload(file));
+            const body=new FormData();
+            if (context.category) body.append('category_id',context.category);
+            body.append('file',await window.workbookFields.normalizeUpload(file));
             const result=await request('/api/piece-library/import/',{method:'POST',body});
             if (!editor.visible || editor.epoch !== context.epoch) return;
             editor.close(true);

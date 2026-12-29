@@ -56,16 +56,19 @@ class GoogleDriveStorage(Storage):
                     pass
 
     def command(self, *args):
-        from .cloud_projects import command_json
+        from .cloud_projects import CloudUnavailable, DriveStorageError, command_json
         from .tenant_runtime import drive_environment
-        result = command_json(
-            ['node', str(settings.BASE_DIR / 'scripts/drive-storage.js'), *args],
-            'No se pudo acceder al archivo privado en Google Drive.', timeout=120, env=drive_environment(),
-        )
+        try:
+            result = command_json(
+                ['node', str(settings.BASE_DIR / 'scripts/drive-storage.js'), *args],
+                'No se pudo acceder al archivo privado en Google Drive.', timeout=120, env=drive_environment(),
+            )
+        except CloudUnavailable as exc:
+            raise DriveStorageError(str(exc), code=exc.code) from exc
         if not result.get('ok'):
             if result.get('missing'):
                 raise FileNotFoundError('El archivo ya no esta en Drive.')
-            raise OSError('No se pudo completar la operacion de almacenamiento en Drive.')
+            raise DriveStorageError('No se pudo completar la operacion de almacenamiento en Drive.')
         return result
 
     @staticmethod

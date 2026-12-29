@@ -225,6 +225,8 @@
                 if (account.level === 'sector') {
                     if (hasSectors && sectorsById.has(account.sector_id)) {
                         draftGrants.set(account.id, {level: 'sector', sector_id: account.sector_id});
+                    } else if (!isSectorCreator) {
+                        draftGrants.set(account.id, {level: '__deleted_sector__', sector_id: ''});
                     }
                 } else if (account.level && allowedLevels.has(account.level)) {
                     draftGrants.set(account.id, {level: account.level, sector_id: ''});
@@ -287,6 +289,7 @@
             function levelDescription(entry) {
                 if (entry.level === 'full') return 'Edición total';
                 if (entry.level === 'add') return 'Solo agregar';
+                if (entry.level === '__deleted_sector__') return 'Sector eliminado (sin acceso)';
                 const sector = sectorsById.get(entry.sector_id);
                 return sector ? `Solo en sector: ${sector.name}` : 'Solo en sector';
             }
@@ -334,6 +337,15 @@
                 const uid = Number(userSelect.value);
                 const entry = draftGrants.get(uid) || {level: '', sector_id: ''};
                 controls.hidden = false;
+                let orphanOption = levelSelect.querySelector('option[value="__deleted_sector__"]');
+                if (entry.level === '__deleted_sector__') {
+                    if (!orphanOption) {
+                        orphanOption = new Option('Sector eliminado (sin acceso)', '__deleted_sector__');
+                        levelSelect.append(orphanOption);
+                    }
+                } else {
+                    orphanOption?.remove();
+                }
                 levelSelect.value = entry.level || '';
                 const sectorMode = levelSelect.value === 'sector' && hasSectors;
                 sectorField.hidden = !sectorMode;
@@ -550,6 +562,12 @@
                     }
                     continue;
                 }
+                const archived = Number(saved.live_archived_revision || 0);
+                if (targetRevision && archived < targetRevision) {
+                    autoSaveProgressEl.value = 35;
+                    autoSaveDetailEl.textContent = 'Preparando archivos para la nube…';
+                    continue;
+                }
                 if (saved.cloud_status === 'error') {
                     if (isRetryableCloudError(saved.cloud_error) && (!errorGraceUntil || Date.now() < errorGraceUntil)) {
                         errorGraceUntil ||= Date.now() + 6500;
@@ -569,12 +587,6 @@
                     return;
                 }
                 errorGraceUntil = 0;
-                const archived = Number(saved.live_archived_revision || 0);
-                if (targetRevision && archived < targetRevision) {
-                    autoSaveProgressEl.value = 35;
-                    autoSaveDetailEl.textContent = 'Preparando archivos para la nube…';
-                    continue;
-                }
                 if (saved.cloud_status === 'pending') {
                     autoSaveProgressEl.value = Math.max(40, Math.min(95, saved.cloud_progress || 45));
                     autoSaveDetailEl.textContent = uploadStages[saved.cloud_stage] || 'Subiendo a la nube…';
@@ -888,13 +900,17 @@
         if (checkingChanges) return;
         checkingChanges = true;
         let slowBannerShown = false;
+        let retrySoon = false;
         try {
             const current = active;
             const plan = current?.plan;
-            if (!plan || plan.is_draft || document.hidden || !navigator.onLine
-                || current.isBusy?.() || saving || deleting
+            if (!plan || plan.is_draft || document.hidden || !navigator.onLine) return;
+            if (current.isBusy?.() || saving || deleting
                 || window.relOffline?.liveSending || window.planSectors?.editing
-                || current.viewer?.pointers?.size || (current.areaPanel && !current.areaPanel.hidden)) return;
+                || current.viewer?.pointers?.size || (current.areaPanel && !current.areaPanel.hidden)) {
+                retrySoon = true;
+                return;
+            }
             const epoch = editEpoch;
             const baseUrl = plan.live_changes_url || (`/api/projects/${plan.kind}/${plan.id}/changes/`);
             const known = plan._liveRevision ?? plan.live_revision ?? '';
@@ -935,7 +951,11 @@
             const data = await response.json().catch(() => null);
             if (!data?.plan) return;
             if (active?.plan !== plan || editEpoch !== epoch || current.isBusy?.() || saving || deleting
-                || window.relOffline?.liveSending || window.planSectors?.editing) return;
+                || window.relOffline?.liveSending || window.planSectors?.editing
+                || current.viewer?.pointers?.size || (current.areaPanel && !current.areaPanel.hidden)) {
+                retrySoon = true;
+                return;
+            }
             applyLivePlan(current, data.plan, data.revision);
         } catch (_) {
             // Keep the current view while reconnecting.
@@ -943,7 +963,7 @@
         } finally {
             checkingChanges = false;
             if (slowBannerShown) hideSlowCloudSync('Plano actualizado desde la nube.');
-            scheduleReceiveChanges();
+            scheduleReceiveChanges(retrySoon ? 600 : undefined);
         }
     }
     async function syncFromCloud({ reason = 'sync', checkDrive = true } = {}) {
@@ -956,8 +976,10 @@
         }
         const current = active;
         const plan = current?.plan;
-        if (!plan || plan.is_draft || saving || deleting || current.isBusy?.() || window.planSectors?.editing) {
+        if (!plan || plan.is_draft || saving || deleting || current.isBusy?.() || window.planSectors?.editing
+            || current.viewer?.pointers?.size || (current.areaPanel && !current.areaPanel.hidden)) {
             cloudSyncing = false;
+            if (plan && !plan.is_draft) scheduleReceiveChanges(600);
             return;
         }
         const slow = Boolean(window.appSignalMeter?.isSlow?.());
@@ -1131,7 +1153,11 @@
                 planExportProgressEl.value = pct;
             }
         }, 100);
-        const stem = String(planName || active?.plan?.name || 'proyecto').replace(/\.[^.]+$/, '').trim() || 'proyecto';
+        const stem = String(planName || active?.plan?.name || 'proyecto')
+            .replace(/\.[^.]+$/, '')
+            .replace(/[\\/:*?"<>|]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim() || 'proyecto';
         const filename = `${stem}.planproj`;
         try {
             if (window.planosNative?.bridge) {
@@ -1145,6 +1171,13 @@
                 if (!response.ok) {
                     const data = await response.json().catch(() => ({}));
                     throw new Error(data.error || 'No se pudo generar el archivo .planproj.');
+                }
+                const contentType = String(response.headers?.get?.('content-type') || '');
+                if (response.redirected || /text\/html/i.test(contentType)) {
+                    throw new Error('Tu sesión expiró. Inicia sesión nuevamente para exportar el plano.');
+                }
+                if (contentType && !/(?:zip|octet-stream)/i.test(contentType)) {
+                    throw new Error('La respuesta del servidor no corresponde a un archivo .planproj válido.');
                 }
                 const blob = await response.blob();
                 const blobUrl = URL.createObjectURL(blob);
@@ -2265,7 +2298,8 @@
     byId('projectFileInput').addEventListener('change', async (event) => {
         const file = event.target.files[0];
         event.target.value = '';
-        if (!file) return;
+        if (!file || isBusy()) return;
+        if (!(await window.workbookEditor?.requestClose?.())) return;
         if (!/\.planproj$/i.test(file.name) || !file.size || file.size > 100 * 1024 * 1024) {
             byId('pdfError').textContent = 'Selecciona un proyecto .planproj con contenido y de hasta 100 MB.';
             byId('pdfError').hidden = false;
@@ -2279,7 +2313,7 @@
             const data = await request('/api/projects/import/', { method: 'POST', body });
             if (await openPlan(data.kind, data.plan) === false) return;
             status('Proyecto importado con sus botones y archivos. Auto guardado activo.');
-        } catch (error) { byId('pdfError').textContent = error.message; byId('pdfError').hidden = false; }
+        } catch (error) { byId('pdfStatus').textContent = ''; byId('pdfError').textContent = error.message; byId('pdfError').hidden = false; }
         finally { byId('btnImportProject').disabled = false; }
     });
     document.addEventListener('workbook:saved', dirty);

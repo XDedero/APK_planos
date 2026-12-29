@@ -357,10 +357,10 @@ def import_shared_project(plan, source, markers, books, manifest, user, *, resto
     plan.save()
     PdfMarker.objects.bulk_create([PdfMarker(plan=plan, page=item['page'], x=item['x'], y=item['y'],
         label=item.get('label', ''),
-        has_area=item.get('has_area', False),
-        area_radius_x=item.get('area_radius_x'),
-        area_radius_y=item.get('area_radius_y'),
-        area_color=item.get('area_color', 'rgba(59, 130, 246, 0.25)'),
+        has_area=bool(item.get('has_area', False)),
+        area_radius_x=float(item['area_radius_x']) if item.get('area_radius_x') not in (None, '') else None,
+        area_radius_y=float(item['area_radius_y']) if item.get('area_radius_y') not in (None, '') else None,
+        area_color=(item.get('area_color')[:50] if isinstance(item.get('area_color'), str) and item.get('area_color') else 'rgba(59, 130, 246, 0.25)'),
         workbook=document, sheet_name=item['sheet'], category_id=category_for(item), **detail) for item, detail in zip(markers, details)])
     return 'pdf', plan
 
@@ -413,6 +413,16 @@ def import_downloaded_project(manifest, source, book_content, user, *, restore_m
             raise ValidationError('Un botón PDF tiene página o coordenadas no válidas.')
         if not isinstance(marker.get('label', ''), str) or len(marker.get('label', '')) > 120:
             raise ValidationError('El nombre de un botón no es válido.')
+        if 'has_area' in marker and marker['has_area'] is not None and type(marker['has_area']) is not bool:
+            raise ValidationError('El área de un botón no es válida.')
+        for radius_key in ('area_radius_x', 'area_radius_y'):
+            rv = marker.get(radius_key)
+            if rv not in (None, ''):
+                if type(rv) not in (int, float) or not finite(rv) or not 0 < rv <= 1:
+                    raise ValidationError('El radio del área de un botón no es válido.')
+        area_color = marker.get('area_color')
+        if area_color is not None and (not isinstance(area_color, str) or len(area_color) > 50):
+            raise ValidationError('El color del área de un botón no es válido.')
 
     plan = PdfPlan(name=name, size=len(source), imported_by=user, owner_username=user.get_username(), pages=pages, auto_save=True)
     try:
@@ -489,6 +499,16 @@ def import_project(upload, user, *, restore_maintenance=False):
                     raise ValidationError('Un botón PDF tiene página o coordenadas no válidas.')
                 if not isinstance(marker.get('label', ''), str) or len(marker.get('label', '')) > 120:
                     raise ValidationError('El nombre de un botón no es válido.')
+                if 'has_area' in marker and marker['has_area'] is not None and type(marker['has_area']) is not bool:
+                    raise ValidationError('El área de un botón no es válida.')
+                for radius_key in ('area_radius_x', 'area_radius_y'):
+                    rv = marker.get(radius_key)
+                    if rv not in (None, ''):
+                        if type(rv) not in (int, float) or not finite(rv) or not 0 < rv <= 1:
+                            raise ValidationError('El radio del área de un botón no es válido.')
+                area_color = marker.get('area_color')
+                if area_color is not None and (not isinstance(area_color, str) or len(area_color) > 50):
+                    raise ValidationError('El color del área de un botón no es válido.')
     except ValidationError:
         raise
     except (BadZipFile, KeyError, ValueError, TypeError, OSError, RuntimeError, UnicodeError, EOFError, ZlibError) as exc:

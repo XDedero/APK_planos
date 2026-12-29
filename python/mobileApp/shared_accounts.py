@@ -4,11 +4,12 @@ import time
 from uuid import uuid4
 
 from django.conf import settings
-from django.contrib.auth import get_user_model
+from django.contrib.auth import get_user_model, logout as django_logout
 from django.contrib.auth.models import Permission
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.http import JsonResponse
+from django.shortcuts import redirect
 
 from .cloud_projects import CloudUnavailable, supabase_query
 from .models import UserProfile
@@ -61,6 +62,9 @@ def apply_account(data):
             if profile.cloud_revision >= int(data['revision']):
                 return user, False
         else:
+            stale_rut = UserProfile.objects.select_related('user').filter(rut=data['rut']).first()
+            if stale_rut and stale_rut.cloud_id and str(stale_rut.cloud_id) != str(data['id']) and not stale_rut.user.is_active:
+                remove_local_account(stale_rut.cloud_id)
             if UserProfile.objects.filter(rut=data['rut']).exists() or get_user_model().objects.filter(username=data['username']).exists():
                 raise ValidationError('Existe una cuenta local con la misma identidad. Debe revisarse antes de vincularla al registro compartido.')
             user = get_user_model()(username=data['username'])
@@ -123,11 +127,31 @@ def sync_login(rut):
 
 
 def sync_accounts():
-    for data in query('SELECT * FROM app_identity.accounts ORDER BY id;'):
+    # Process deactivated rows first so reusing a deleted user's RUT never collides.
+    for data in query('SELECT * FROM app_identity.accounts ORDER BY is_active ASC, id;'):
         if data['is_active']:
             apply_account(data)
         else:
             remove_local_account(data['id'])
+
+
+_last_best_effort_sync = 0.0
+
+
+def sync_accounts_best_effort(*, min_interval=30.0):
+    global _last_best_effort_sync
+    if not enabled():
+        return
+    now = time.monotonic()
+    with _lock:
+        if now - _last_best_effort_sync < min_interval:
+            return
+        _last_best_effort_sync = now
+    try:
+        sync_accounts()
+    except (CloudUnavailable, ValidationError):
+        with _lock:
+            _last_best_effort_sync = 0.0
 
 
 def remove_local_account(identifier):
@@ -165,21 +189,41 @@ class SharedAccountMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
+        path = getattr(request, 'path', '')
+        if path == '/api/auth/logout/':
+            return self.get_response(request)
         profile = getattr(request.user, 'app_profile', None) if request.user.is_authenticated else None
         if enabled() and profile and profile.cloud_id:
             key = str(profile.cloud_id)
             try:
+                now = time.monotonic()
                 with _lock:
                     cached = _checked.get(key)
-                    if cached is None or time.monotonic() - cached[0] > 5:
-                        rows = query('SELECT * FROM app_identity.accounts WHERE id=' + literal(key) + '::uuid;')
-                        cached = (time.monotonic(), rows[0] if rows else None)
+                if cached is None or now - cached[0] > 5:
+                    rows = query('SELECT * FROM app_identity.accounts WHERE id=' + literal(key) + '::uuid;')
+                    cached = (time.monotonic(), rows[0] if rows else None)
+                    with _lock:
+                        if len(_checked) >= 256:
+                            cutoff = cached[0] - 300
+                            for stale in [k for k, v in _checked.items() if v[0] < cutoff]:
+                                _checked.pop(stale, None)
+                            while len(_checked) >= 256:
+                                _checked.pop(next(iter(_checked)), None)
                         _checked[key] = cached
                 if cached[1] is None:
-                    return JsonResponse({'error': 'Esta cuenta ya no está disponible.'}, status=401)
+                    django_logout(request)
+                    if path.startswith('/api/'):
+                        return JsonResponse({'error': 'Esta cuenta ya no está disponible.'}, status=401)
+                    return redirect('index')
+                if cached[1].get('is_active') and request.user.is_active and profile.cloud_revision >= int(cached[1]['revision']):
+                    # Unchanged account: no transaction or extra queries per request.
+                    return self.get_response(request)
                 user, changed = apply_account(cached[1])
                 if changed or not user.is_active:
-                    return JsonResponse({'error': 'Los permisos o la contraseña cambiaron. Vuelva a iniciar sesión.'}, status=401)
+                    django_logout(request)
+                    if path.startswith('/api/'):
+                        return JsonResponse({'error': 'Los permisos o la contraseña cambiaron. Vuelva a iniciar sesión.'}, status=401)
+                    return redirect('index')
                 request.user = user
             except (CloudUnavailable, ValidationError) as exc:
                 return JsonResponse({'error': str(exc)}, status=503)

@@ -177,7 +177,7 @@ test('workbook-editor.js seedInitialTile and ensureSheetLayout populate tile cac
 test('button-details.js disables auto-save while editing maintenance and inbox scripts check data-review-item', () => {
   const detailsSrc = fs.readFileSync(path.join(staticDir, 'button-details.js'), 'utf8');
   assert.match(detailsSrc, /dialog\.addEventListener\('change',[\s\S]*current\.mode !== 'maintenance' && isLiveAutoSave\(\)/);
-  assert.match(detailsSrc, /context\.repeatSave = false; if \(context\.mode !== 'maintenance' && isLiveAutoSave\(\)\)/);
+  assert.match(detailsSrc, /context\.repeatSave = false;[\s\S]*if \(nextFinish \|\| \(context\.mode !== 'maintenance' && isLiveAutoSave\(\)\)\)/);
 
   const inboxSrc = fs.readFileSync(path.join(staticDir, 'maintenance-inbox.js'), 'utf8');
   assert.match(inboxSrc, /root\.querySelector\('\[data-review-item\]'\)/);

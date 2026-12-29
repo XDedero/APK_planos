@@ -1,4 +1,6 @@
 /** Account administration uses the same identities as sign-in. */
+import {deleteNotificationsSafe} from './tenant_cleanup.mjs';
+
 export function createAccountAdministration({db, table, central, tenant, legacy, rut, passwordValid, passwordHash, requireValue}) {
   const roles = ['administrator', 'worker', 'viewer'];
 
@@ -103,6 +105,34 @@ export function createAccountAdministration({db, table, central, tenant, legacy,
       await sql.unsafe(`INSERT INTO ${grants}(user_id,permission_id) SELECT $1,id FROM (${permission}) p ON CONFLICT DO NOTHING`, [row.id]);
     } else {
       await sql.unsafe(`DELETE FROM ${grants} WHERE user_id=$1 AND permission_id IN (${permission})`, [row.id]);
+    }
+    if (fields.role === 'viewer' && account.role !== 'viewer') {
+      const [hasNotif] = await sql.unsafe(
+        "SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_maintenancenotification'",
+        [schema],
+      );
+      if (hasNotif) {
+        const removed = await deleteNotificationsSafe(
+          sql, table, schema,
+          "recipient_id=$1 AND kind IN ('alert','reminder','retry') AND NOT button_deleted",
+          [row.id],
+          {returning: 'id'},
+        );
+        if (removed?.length) {
+          const [hasInboxState] = await sql.unsafe(
+            "SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name='mobileApp_maintenanceinboxstate'",
+            [schema],
+          );
+          if (hasInboxState) {
+            await sql.unsafe(
+              `INSERT INTO ${table(schema, 'mobileApp_maintenanceinboxstate')}(user_id, revision)
+               VALUES ($1, gen_random_uuid())
+               ON CONFLICT (user_id) DO UPDATE SET revision=EXCLUDED.revision`,
+              [row.id],
+            );
+          }
+        }
+      }
     }
   }
 

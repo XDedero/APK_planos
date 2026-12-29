@@ -571,6 +571,10 @@ function createSpareHarness() {
       if (s.startsWith('DELETE FROM')) {
         if (s.includes("kind='inspect'")) {
           state.notifications = state.notifications.filter(n => !(n.repair_id === args[0] && n.kind === 'inspect'));
+        } else if (s.includes("kind='low_stock'") && s.includes('spare_part_id=$1')) {
+          const removed = state.notifications.filter(n => n.kind === 'low_stock' && n.spare_part_id === args[0]);
+          state.notifications = state.notifications.filter(n => !(n.kind === 'low_stock' && n.spare_part_id === args[0]));
+          return removed.map(n => ({recipient_id: n.recipient_id}));
         } else if (s.includes('WHERE review_report_id=$1')) {
           state.notifications = state.notifications.filter(n => n.review_report_id !== args[0]);
         } else if (s.includes("kind IN ('alert','reminder','retry')")) {
@@ -682,9 +686,23 @@ test('spare parts CRUD, mandatory/optional rules, category sorting, and low_stoc
   assert.equal(afterRestock.part.stock, 6);
   assert.equal(afterRestock.part.low_stock_alert_active, false);
   assert.equal(afterRestock.movements[0].type, 'restock');
+  assert.equal(state.notifications.filter(n => n.kind === 'low_stock').length, 0, 'Restocking must clear stale low_stock alerts');
+
+  // Re-trigger low_stock alerts before deleting to verify deletion also removes stale low_stock notifications.
+  await spareParts.adjust(ownerUser, 1, motorRes.part.id, {mode: 'set', amount: 1});
+  assert.equal(state.notifications.filter(n => n.kind === 'low_stock').length, 3);
+
+  // parseUsedParts must reject duplicate entries whose merged sum exceeds MAX_PART_QUANTITY.
+  assert.throws(
+    () => spareParts.parseUsedParts([
+      {spare_part_id: motorRes.part.id, quantity: 60000},
+      {spare_part_id: motorRes.part.id, quantity: 60000},
+    ]),
+    /La cantidad por repuesto debe estar entre 1 y 100000/,
+  );
 
   // Deleting a spare part with movements, maintenance usages, and low_stock notifications must succeed
-  // (CASCADE movements, SET_NULL part usages and notifications — matching Django on_delete semantics).
+  // (CASCADE movements, SET_NULL part usages, and delete stale low_stock alerts — matching PWA e11fd24).
   state.partUsages.push({
     id: 900, submission_id: null, repair_id: null, maintenance_key: MAINT_KEY,
     spare_part_id: motorRes.part.id, part_name: 'Rodamiento SKF', part_code: 'SKF-6205',
@@ -695,8 +713,7 @@ test('spare parts CRUD, mandatory/optional rules, category sorting, and low_stoc
   assert.equal(state.spareParts.some(p => p.id === motorRes.part.id), false);
   assert.equal(state.movements.some(m => m.spare_part_id === motorRes.part.id), false);
   assert.equal(state.partUsages.find(u => u.id === 900)?.spare_part_id, null);
-  assert.equal(state.notifications.filter(n => n.kind === 'low_stock' && n.spare_part_id === motorRes.part.id).length, 0);
-  assert.equal(state.notifications.filter(n => n.kind === 'low_stock' && n.spare_part_id === null).length, 3);
+  assert.equal(state.notifications.filter(n => n.kind === 'low_stock').length, 0);
 });
 
 test('inbox /changes generates own alerts, keeps primary admin in dual supervisors, and keeps stock deducted on reject (1389d97)', async () => {

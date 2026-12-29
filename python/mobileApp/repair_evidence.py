@@ -5,7 +5,7 @@ import logging
 from django.db import transaction
 from django.utils import timezone
 
-from .maintenance_storage import EvidenceDrive, EvidenceUnavailable
+from .maintenance_storage import EvidenceDrive, EvidenceUnavailable, InvalidEvidenceId
 from .models import RepairEvidence
 
 
@@ -42,8 +42,12 @@ def cleanup_repair_evidence():
         for pk in ids:
             with transaction.atomic():
                 photo = expired.select_for_update().filter(pk=pk).first()
-                if photo:
+                if not photo:
+                    continue
+                try:
                     drive.delete(photo.drive_id)
-                    photo.delete()
+                except InvalidEvidenceId:
+                    logging.getLogger(__name__).warning('Se descartó una referencia inválida de evidencia temporal (%s).', pk)
+                photo.delete()
     except EvidenceUnavailable:
         logging.getLogger(__name__).warning('Se reintentará eliminar la evidencia temporal del arreglo.')

@@ -67,9 +67,18 @@ def resolve(part, target):
     return target.lstrip('/') if target.startswith('/') else posixpath.normpath(posixpath.join(posixpath.dirname(part), target))
 
 
+def _part_key(parts, canonical):
+    if canonical in parts:
+        return canonical
+    target = canonical.lower()
+    return next((name for name in parts if name.lower() == target), canonical)
+
+
 def sheet_names(content):
     with ZipFile(BytesIO(bytes(content))) as archive:
-        return [item.get('name') for item in ET.fromstring(archive.read('xl/workbook.xml')).find('{' + S + '}sheets')]
+        by_lower = {name.lower(): name for name in archive.namelist()}
+        book_name = by_lower.get('xl/workbook.xml', 'xl/workbook.xml')
+        return [item.get('name') for item in ET.fromstring(archive.read(book_name)).find('{' + S + '}sheets')]
 
 
 def read_sheet_origins(content):
@@ -126,14 +135,19 @@ def unique_name(names, requested):
 
 
 def recalculate(parts):
-    path = 'xl/_rels/workbook.xml.rels'
+    by_lower = {name.lower(): name for name in parts}
+    path = by_lower.get('xl/_rels/workbook.xml.rels', 'xl/_rels/workbook.xml.rels')
     relations = ET.fromstring(parts[path])
     for item in list(relations):
         if item.get('Type', '').endswith('/calcChain'):
             relations.remove(item)
-            parts.pop(resolve('xl/workbook.xml', item.get('Target')), None)
+            resolved = resolve('xl/workbook.xml', (item.get('Target') or '').replace('\\', '/'))
+            actual = by_lower.get(resolved.lower())
+            if actual:
+                parts.pop(actual, None)
     parts[path] = xml(relations)
-    book = ET.fromstring(parts['xl/workbook.xml'])
+    book_path = by_lower.get('xl/workbook.xml', 'xl/workbook.xml')
+    book = ET.fromstring(parts[book_path])
     calc = book.find('{' + S + '}calcPr')
     if calc is None:
         calc = ET.Element('{' + S + '}calcPr')
@@ -141,12 +155,14 @@ def recalculate(parts):
         book.insert(list(book).index(extension) if extension is not None else len(book), calc)
     calc.set('fullCalcOnLoad', '1')
     calc.set('forceFullCalc', '1')
-    parts['xl/workbook.xml'] = xml(book, parts['xl/workbook.xml'])
-    types = ET.fromstring(parts['[Content_Types].xml'])
+    parts[book_path] = xml(book, parts[book_path])
+    remaining = {name.lower() for name in parts}
+    types_path = by_lower.get('[content_types].xml', '[Content_Types].xml')
+    types = ET.fromstring(parts[types_path])
     for item in list(types):
-        if item.tag.endswith('Override') and item.get('PartName').lstrip('/') not in parts:
+        if item.tag.endswith('Override') and item.get('PartName', '').lstrip('/').lower() not in remaining:
             types.remove(item)
-    parts['[Content_Types].xml'] = xml(types)
+    parts[types_path] = xml(types)
 
 
 def rename_sheet(content, old, requested):
@@ -188,7 +204,7 @@ def formula_rewriter(renames, tables=None):
 def arrange_sheets(content, renames, order):
     """Change tab names and positions without rebuilding individual sheets."""
     parts = package(content)
-    book_path = 'xl/workbook.xml'
+    book_path = _part_key(parts, 'xl/workbook.xml')
     book = ET.fromstring(parts[book_path])
     sheets = book.find('{' + S + '}sheets')
     original_order = [item.get('name') for item in sheets]
@@ -255,11 +271,13 @@ def _default_styles_xml():
 def _styles(target, source):
     """Deduplicate style definitions, then remap all style indices."""
     empty = {'numFmtId': {}, 'fontId': {}, 'fillId': {}, 'borderId': {}, 'xfId': {}, 'cell': {}, 'dxf': {}, 'table_style': {}}
-    if 'xl/styles.xml' not in source:
+    source_styles_key = _part_key(source, 'xl/styles.xml')
+    if source_styles_key not in source:
         return empty
-    target_original = target.get('xl/styles.xml')
+    target_styles_key = _part_key(target, 'xl/styles.xml')
+    target_original = target.get(target_styles_key)
     target_root = ET.fromstring(target_original or _default_styles_xml())
-    source_root = ET.fromstring(source['xl/styles.xml'])
+    source_root = ET.fromstring(source[source_styles_key])
     maps = {}
     def group(root, name):
         element = root.find('{' + S + '}' + name)
@@ -356,7 +374,7 @@ def _styles(target, source):
     # Standard element order is significant to spreadsheet applications.
     order = ['numFmts', 'fonts', 'fills', 'borders', 'cellStyleXfs', 'cellXfs', 'cellStyles', 'dxfs', 'tableStyles', 'colors', 'extLst']
     target_root[:] = sorted(target_root, key=lambda item: order.index(item.tag.split('}')[-1]) if item.tag.split('}')[-1] in order else len(order))
-    target['xl/styles.xml'] = xml(target_root, target_original)
+    target[target_styles_key] = xml(target_root, target_original)
     return maps
 
 
@@ -367,14 +385,17 @@ def workbook_epoch(book):
 
 def append_sheet(content, addition, source_name, requested=None):
     target, source = package(content), package(addition)
-    book = ET.fromstring(target['xl/workbook.xml'])
+    target_by_lower = {name.lower(): name for name in target}
+    source_by_lower = {name.lower(): name for name in source}
+    target_book_key = target_by_lower.get('xl/workbook.xml', 'xl/workbook.xml')
+    source_book_key = source_by_lower.get('xl/workbook.xml', 'xl/workbook.xml')
+    book = ET.fromstring(target[target_book_key])
     sheets = book.find('{' + S + '}sheets')
     title = unique_name([item.get('name') for item in sheets], requested or source_name)
-    source_book = ET.fromstring(source['xl/workbook.xml'])
+    source_book = ET.fromstring(source[source_book_key])
     source_sheet = next((item for item in source_book.find('{' + S + '}sheets') if item.get('name') == source_name), None)
     if source_sheet is None:
         raise ValidationError('La hoja seleccionada no existe en el Excel.')
-    source_by_lower = {name.lower(): name for name in source}
     source_rels_name = source_by_lower.get('xl/_rels/workbook.xml.rels', 'xl/_rels/workbook.xml.rels')
     source_rels = ET.fromstring(source[source_rels_name])
     relation = next((item for item in source_rels if item.get('Id') == source_sheet.get('{' + R + '}id')), None)
@@ -385,17 +406,23 @@ def append_sheet(content, addition, source_name, requested=None):
     style_map = _styles(target, source)
     source_epoch, target_epoch = workbook_epoch(source_book), workbook_epoch(book)
     date_styles = set()
-    if source_epoch != target_epoch and 'xl/styles.xml' in source:
-        styles = ET.fromstring(source['xl/styles.xml'])
+    source_styles_key = source_by_lower.get('xl/styles.xml')
+    if source_epoch != target_epoch and source_styles_key:
+        styles = ET.fromstring(source[source_styles_key])
         formats = {**BUILTIN_FORMATS, **{int(item.get('numFmtId')): item.get('formatCode')
                    for item in styles.findall(f'{{{S}}}numFmts/{{{S}}}numFmt') if item.get('numFmtId', '').isdigit()}}
-        date_styles = {index for index, style in enumerate(styles.find('{' + S + '}cellXfs'))
-                       if is_datetime(formats.get(int(style.get('numFmtId', 0)), '').lower()) in ('date', 'datetime')}
+        cell_xfs = styles.find('{' + S + '}cellXfs')
+        if cell_xfs is not None:
+            date_styles = {index for index, style in enumerate(cell_xfs)
+                           if is_datetime(formats.get(int(style.get('numFmtId', 0)), '').lower()) in ('date', 'datetime')}
     shared = []
-    if 'xl/sharedStrings.xml' in source:
-        shared = list(ET.fromstring(source['xl/sharedStrings.xml']))
-    source_types = ET.fromstring(source['[Content_Types].xml'])
-    types = ET.fromstring(target['[Content_Types].xml'])
+    source_shared_key = source_by_lower.get('xl/sharedstrings.xml')
+    if source_shared_key:
+        shared = list(ET.fromstring(source[source_shared_key]))
+    source_types_key = source_by_lower.get('[content_types].xml', '[Content_Types].xml')
+    target_types_key = target_by_lower.get('[content_types].xml', '[Content_Types].xml')
+    source_types = ET.fromstring(source[source_types_key])
+    types = ET.fromstring(target[target_types_key])
     overrides = {item.get('PartName').lstrip('/'): item.get('ContentType') for item in source_types if item.tag.endswith('Override')}
     defaults = {item.get('Extension'): item.get('ContentType') for item in types if item.tag.endswith('Default')}
     for item in source_types:
@@ -447,8 +474,11 @@ def append_sheet(content, addition, source_name, requested=None):
                     if source_style in date_styles and item.get('t', 'n') == 'n':
                         value = item.find('{' + S + '}v')
                         if value is not None and value.text:
-                            serial = from_excel(float(value.text), source_epoch)
-                            value.text = str(to_excel(serial, target_epoch))
+                            try:
+                                serial = from_excel(float(value.text), source_epoch)
+                                value.text = str(to_excel(serial, target_epoch))
+                            except (ValueError, OverflowError, TypeError):
+                                pass
                     if item.get('t') == 's':
                         value = item.find('{' + S + '}v')
                         idx = int(value.text) if value is not None and value.text and value.text.strip().isdigit() else -1
@@ -504,7 +534,8 @@ def append_sheet(content, addition, source_name, requested=None):
             target[relpath(new)] = xml(relations)
         return new
     new_part = clone(source_part)
-    relations = ET.fromstring(target['xl/_rels/workbook.xml.rels'])
+    target_rels_key = target_by_lower.get('xl/_rels/workbook.xml.rels', 'xl/_rels/workbook.xml.rels')
+    relations = ET.fromstring(target[target_rels_key])
     ids = {item.get('Id') for item in relations}
     number = 1
     while f'rId{number}' in ids:
@@ -532,23 +563,27 @@ def append_sheet(content, addition, source_name, requested=None):
                 if copied.text:
                     copied.text = rewrite(copied.text)
                 dest.append(copied)
-    target['xl/workbook.xml'] = xml(book, target['xl/workbook.xml'])
-    target['xl/_rels/workbook.xml.rels'] = xml(relations)
-    target['[Content_Types].xml'] = xml(types)
+    target[target_book_key] = xml(book, target[target_book_key])
+    target[target_rels_key] = xml(relations)
+    target[target_types_key] = xml(types)
     recalculate(target)
     return packed(target), title
 
 
 def remove_sheet(content, name):
     parts = package(content)
-    book = ET.fromstring(parts['xl/workbook.xml'])
+    by_lower = {k.lower(): k for k in parts}
+    book_key = by_lower.get('xl/workbook.xml', 'xl/workbook.xml')
+    rels_key = by_lower.get('xl/_rels/workbook.xml.rels', 'xl/_rels/workbook.xml.rels')
+    types_key = by_lower.get('[content_types].xml', '[Content_Types].xml')
+    book = ET.fromstring(parts[book_key])
     sheets = book.find('{' + S + '}sheets')
     selected = next((item for item in sheets if item.get('name') == name), None)
     if selected is None or len(sheets) == 1:
         raise ValidationError('El libro debe conservar al menos una hoja.')
     index = list(sheets).index(selected)
     relation_id = selected.get('{' + R + '}id')
-    relations = ET.fromstring(parts['xl/_rels/workbook.xml.rels'])
+    relations = ET.fromstring(parts[rels_key])
     sheets.remove(selected)
     for item in list(relations):
         if item.get('Id') == relation_id:
@@ -565,32 +600,36 @@ def remove_sheet(content, name):
         view.set('activeTab', '0')
         view.set('firstSheet', '0')
     sheets[0].set('state', 'visible')
-    parts['xl/workbook.xml'] = xml(book, parts['xl/workbook.xml'])
-    parts['xl/_rels/workbook.xml.rels'] = xml(relations)
+    parts[book_key] = xml(book, parts[book_key])
+    parts[rels_key] = xml(relations)
     recalculate(parts)
     # Remove parts no longer reachable from the package root; this includes
     # the removed sheet's image/chart data and stale content-type entries.
-    keep, pending = {'[Content_Types].xml'}, ['']
+    by_lower = {k.lower(): k for k in parts}
+    keep, pending = {types_key}, ['']
     while pending:
         part = pending.pop()
         if part:
             if part in keep:
                 continue
             keep.add(part)
-        path = relpath(part) if part else '_rels/.rels'
-        if path in parts:
+        rel_candidate = relpath(part) if part else '_rels/.rels'
+        path = by_lower.get(rel_candidate.lower())
+        if path and path in parts:
             keep.add(path)
             for item in ET.fromstring(parts[path]):
                 if item.get('TargetMode') != 'External':
-                    dest = resolve(part, item.get('Target'))
-                    if dest in parts:
+                    dest_raw = resolve(part, (item.get('Target') or '').replace('\\', '/'))
+                    dest = by_lower.get(dest_raw.lower())
+                    if dest and dest in parts:
                         pending.append(dest)
-    types = ET.fromstring(parts['[Content_Types].xml'])
+    keep_lower = {k.lower() for k in keep}
+    types = ET.fromstring(parts[types_key])
     for item in list(types):
-        if item.tag.endswith('Override') and item.get('PartName').lstrip('/') not in keep:
+        if item.tag.endswith('Override') and item.get('PartName', '').lstrip('/').lower() not in keep_lower:
             types.remove(item)
-    parts['[Content_Types].xml'] = xml(types)
-    return packed({name: payload for name, payload in parts.items() if name in keep})
+    parts[types_key] = xml(types)
+    return packed({part_name: payload for part_name, payload in parts.items() if part_name in keep})
 
 
 _SHEET_REV_LOCK = Lock()

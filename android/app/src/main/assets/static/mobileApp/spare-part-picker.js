@@ -1,4 +1,4 @@
-﻿/* Delegated spare parts picker inside maintenance and defect repair forms. */
+/* Delegated spare parts picker inside maintenance and defect repair forms. */
 (() => {
     const pickerStates = new WeakMap();
     const searchTimers = new WeakMap();
@@ -12,6 +12,7 @@
                 loaded: false,
                 loading: false,
                 error: '',
+                epoch: 0,
             };
             pickerStates.set(picker, state);
         }
@@ -24,10 +25,11 @@
         const payload = [];
         const meta = [];
         for (const [id, entry] of state.selected.entries()) {
+            if (entry.part.stock !== null && entry.part.stock <= 0) continue;
             if (entry.qtyInput?.isConnected) {
                 const raw = parseInt(entry.qtyInput.value, 10);
                 if (Number.isFinite(raw) && raw >= 1) {
-                    entry.quantity = entry.part.stock !== null ? Math.min(raw, Math.max(1, entry.part.stock)) : raw;
+                    entry.quantity = entry.part.stock !== null ? Math.min(raw, entry.part.stock) : raw;
                 }
             }
             payload.push({ spare_part_id: Number(id), quantity: entry.quantity });
@@ -93,6 +95,7 @@
                 if (!Number.isFinite(raw) || raw < 1) return;
                 entry.quantity = part.stock !== null ? Math.min(raw, Math.max(1, part.stock)) : raw;
                 syncHiddenInput(picker, state);
+                renderOptions(picker, state);
             });
             qtyInput.addEventListener('change', () => {
                 let next = parseInt(qtyInput.value, 10);
@@ -101,6 +104,7 @@
                 qtyInput.value = String(next);
                 entry.quantity = next;
                 syncHiddenInput(picker, state);
+                renderOptions(picker, state);
             });
 
             const removeBtn = document.createElement('button');
@@ -201,6 +205,7 @@
         const search = picker.querySelector('[data-picker-search]');
         const query = search ? search.value.trim() : '';
         if (state.loading && !force) return;
+        const requestEpoch = ++state.epoch;
         state.loading = true;
         state.error = '';
         renderOptions(picker, state);
@@ -210,14 +215,36 @@
             if (query) url.searchParams.set('q', query);
             const response = await fetch(url.toString(), { credentials: 'same-origin', cache: 'no-store' });
             const data = await response.json().catch(() => ({}));
+            if (requestEpoch !== state.epoch) return;
             if (!response.ok) throw new Error(data.error || 'No se pudo cargar el inventario de repuestos.');
             state.parts = data.parts || [];
+            const byId = new Map(state.parts.map(p => [String(p.id), p]));
+            let selectedChanged = false;
+            for (const [id, entry] of [...state.selected.entries()]) {
+                const fresh = byId.get(id);
+                if (fresh) {
+                    entry.part = fresh;
+                    if (fresh.stock !== null && fresh.stock <= 0) {
+                        state.selected.delete(id);
+                    } else if (fresh.stock !== null && entry.quantity > fresh.stock) {
+                        entry.quantity = fresh.stock;
+                    }
+                    selectedChanged = true;
+                } else if (!query) {
+                    state.selected.delete(id);
+                    selectedChanged = true;
+                }
+            }
             state.loaded = true;
+            if (selectedChanged) renderSelected(picker, state);
         } catch (error) {
+            if (requestEpoch !== state.epoch) return;
             state.error = error.message || 'Sin conexión para cargar repuestos.';
         } finally {
-            state.loading = false;
-            renderOptions(picker, state);
+            if (requestEpoch === state.epoch) {
+                state.loading = false;
+                renderOptions(picker, state);
+            }
         }
     }
 

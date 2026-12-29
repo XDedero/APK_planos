@@ -7,7 +7,8 @@ from django.shortcuts import get_object_or_404
 from django.views.decorators.http import require_GET, require_POST
 
 from .authorization import api_permissions, is_administrator
-from .models import ButtonCategory, SparePart, SparePartMovement
+from .maintenance_alerts import touch_inboxes
+from .models import ButtonCategory, MaintenanceNotification, SparePart, SparePartMovement
 from .pdf_views import error_response, json_body
 from .spare_parts import (
     MAX_PART_QUANTITY,
@@ -88,6 +89,13 @@ def manage_spare_part(request):
         with transaction.atomic():
             if action == 'delete':
                 part = get_object_or_404(SparePart.objects.select_for_update(), pk=part_id)
+                stale_alerts = MaintenanceNotification.objects.filter(
+                    kind=MaintenanceNotification.Kind.LOW_STOCK, spare_part=part,
+                )
+                affected = set(stale_alerts.values_list('recipient_id', flat=True))
+                if affected:
+                    stale_alerts.delete()
+                    touch_inboxes(affected)
                 part.delete()
                 return JsonResponse({'deleted': True, 'summary': _inventory_summary()})
 
@@ -144,6 +152,9 @@ def manage_spare_part(request):
             part.alert_enabled = alert_enabled
             part.category = category
             part.updated_by = request.user
+            name_key = ' '.join(name.casefold().split())
+            if name_key and SparePart.objects.filter(name_key=name_key).exclude(pk=part.pk).exists():
+                raise ValidationError('Ya existe un repuesto con ese nombre en el inventario.')
             part.full_clean()
             part.save()
 

@@ -38,10 +38,13 @@ def parse_optional_int(value, field_label):
     if isinstance(value, bool):
         raise ValidationError(f'El valor de {field_label} debe ser un número entero.')
     try:
-        number = int(value)
-    except (ValueError, TypeError):
-        raise ValidationError(f'El valor de {field_label} debe ser un número entero.')
-    if isinstance(value, float) and value != number:
+        if isinstance(value, float):
+            if not value.is_integer():
+                raise ValidationError(f'El valor de {field_label} debe ser un número entero.')
+            number = int(value)
+        else:
+            number = int(value)
+    except (ValueError, TypeError, OverflowError):
         raise ValidationError(f'El valor de {field_label} debe ser un número entero.')
     if number < 0:
         raise ValidationError(f'El valor de {field_label} no puede ser negativo.')
@@ -81,9 +84,11 @@ def parse_parts_payload(raw):
             raise ValidationError('Selecciona un repuesto válido.')
         if isinstance(raw_qty, bool) or raw_qty is None or raw_qty == '':
             raise ValidationError('Indica la cantidad utilizada de cada repuesto.')
+        if isinstance(raw_qty, float) and not raw_qty.is_integer():
+            raise ValidationError('La cantidad utilizada debe ser un número entero.')
         try:
             qty = int(raw_qty)
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, OverflowError) as exc:
             raise ValidationError('La cantidad utilizada debe ser un número entero.') from exc
         if qty < 1 or qty > MAX_PART_QUANTITY:
             raise ValidationError(f'La cantidad por repuesto debe estar entre 1 y {MAX_PART_QUANTITY}.')
@@ -91,6 +96,8 @@ def parse_parts_payload(raw):
             order.append(part_id)
             merged[part_id] = 0
         merged[part_id] += qty
+        if merged[part_id] > MAX_PART_QUANTITY:
+            raise ValidationError(f'La cantidad por repuesto debe estar entre 1 y {MAX_PART_QUANTITY}.')
     return [(part_id, merged[part_id]) for part_id in order]
 
 
@@ -222,9 +229,17 @@ def sync_low_stock_alerts(parts):
                     notified_recipients.add(recipient.pk)
                 part.low_stock_alert_active = True
                 part.save(update_fields=['low_stock_alert_active'])
-        elif part.low_stock_alert_active:
-            part.low_stock_alert_active = False
-            part.save(update_fields=['low_stock_alert_active'])
+        else:
+            stale_alerts = MaintenanceNotification.objects.filter(
+                kind=MaintenanceNotification.Kind.LOW_STOCK, spare_part=part,
+            )
+            stale_recipients = set(stale_alerts.values_list('recipient_id', flat=True))
+            if stale_recipients:
+                stale_alerts.delete()
+                notified_recipients.update(stale_recipients)
+            if part.low_stock_alert_active:
+                part.low_stock_alert_active = False
+                part.save(update_fields=['low_stock_alert_active'])
 
     if notifications:
         MaintenanceNotification.objects.bulk_create(notifications)

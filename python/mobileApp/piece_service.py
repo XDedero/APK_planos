@@ -4,7 +4,9 @@ from dataclasses import dataclass, field
 from io import BytesIO
 import json
 import hashlib
+import logging
 from pathlib import Path
+import re
 import threading
 import time
 from tempfile import TemporaryDirectory
@@ -29,9 +31,25 @@ class CatalogState:
     queued: bool = False
     retry_after: float = 0
     read_at: float = 0
+    retry_timer: object = None
 
 
 _catalog_states = defaultdict(CatalogState)
+logger = logging.getLogger(__name__)
+
+
+def _safe_filename(name):
+    return (re.sub(r'[\\/:*?"<>|\x00-\x1f]+', '-', str(name or '')).strip(' .') or 'Pieza')[:240] + '.xlsx'
+
+
+def _cleanup_replaced_ref(ref):
+    if not isinstance(ref, str) or not ref:
+        return
+    try:
+        from django.core.files.storage import default_storage
+        default_storage.delete(ref)
+    except Exception:
+        pass
 
 
 def catalog_state():
@@ -82,7 +100,10 @@ def import_catalog(index, content, deleted=()):
     if content is None:
         return
     names = sheet_names(content)
+    replaced_refs = []
     with transaction.atomic():
+        pending_updates = []
+        new_items = []
         for item in index:
             identifier = UUID(item['id'])
             if str(identifier) in deleted:
@@ -99,27 +120,48 @@ def import_catalog(index, content, deleted=()):
                 continue
             selected = stamp_origin(single_sheet(content, item['sheet']), identifier)
             fingerprint, _ = inspect_motor(selected)
+            digest = hashlib.sha256((str(identifier) + fingerprint).encode()).hexdigest()
+            final_key = f'{category.pk}:{item["name"].casefold()}'
             if existing:
-                WorkbookDocument.objects.filter(pk=existing.workbook_id).update(content=selected, revision=existing.workbook.revision+1,
-                    name=item['name']+'.xlsx', updated_at=timezone.now())
-                SavedPiece.objects.filter(pk=existing.pk).update(name=item['name'], name_key=f'{category.pk}:{item["name"].casefold()}',
-                    category=category, cloud_sheet=item['sheet'], cloud_version=version, data_fingerprint='',
-                    fingerprint=hashlib.sha256((str(identifier)+fingerprint).encode()).hexdigest())
+                pending_updates.append((existing, item, category, selected, digest, version, final_key))
+            else:
+                new_items.append((identifier, item, category, selected, digest, version, final_key))
+        # Two-phase rename prevents UNIQUE(name_key) collisions when swapping/reusing piece names.
+        for existing, _, _, _, _, _, final_key in pending_updates:
+            if existing.name_key != final_key:
+                SavedPiece.objects.filter(pk=existing.pk).update(name_key=f'__tmp__{existing.pk}_{uuid4().hex}')
+        for existing, item, category, selected, digest, version, final_key in pending_updates:
+            previous_ref = existing.workbook.__dict__.get('content')
+            WorkbookDocument.objects.filter(pk=existing.workbook_id).update(
+                content=selected, revision=existing.workbook.revision + 1,
+                name=_safe_filename(item['name']), updated_at=timezone.now(),
+            )
+            if isinstance(previous_ref, str) and previous_ref:
+                replaced_refs.append(previous_ref)
+            SavedPiece.objects.filter(pk=existing.pk).update(
+                name=item['name'], name_key=final_key,
+                category=category, cloud_sheet=item['sheet'], cloud_version=version, data_fingerprint='',
+                fingerprint=digest,
+            )
+        for identifier, item, category, selected, digest, version, final_key in new_items:
+            if SavedPiece.objects.filter(name_key=final_key).exists():
                 continue
-            document = WorkbookDocument.objects.create(name=item['name']+'.xlsx', content=selected, is_motor=True, origin_uuid=identifier)
-            from .plan_workbook import sheet_identity
-            # Older records may already exist with this exact data/name.
-            if SavedPiece.objects.filter(name_key=f'{category.pk}:{item["name"].casefold()}').exists():
-                document.delete(); continue
-            SavedPiece.objects.create(uuid=identifier, name=item['name'], name_key=f'{category.pk}:{item["name"].casefold()}',
-                fingerprint=hashlib.sha256((str(identifier)+fingerprint).encode()).hexdigest(), data_fingerprint='', workbook=document, category=category,
-                cloud_sheet=item['sheet'], cloud_status='synced', cloud_version=version)
+            document = WorkbookDocument.objects.create(
+                name=_safe_filename(item['name']), content=selected, is_motor=True, origin_uuid=identifier,
+            )
+            SavedPiece.objects.create(
+                uuid=identifier, name=item['name'], name_key=final_key,
+                fingerprint=digest, data_fingerprint='', workbook=document, category=category,
+                cloud_sheet=item['sheet'], cloud_status='synced', cloud_version=version,
+            )
+    for ref in replaced_refs:
+        _cleanup_replaced_ref(ref)
 
 
-def refresh_catalog():
+def refresh_catalog(*, force=False):
     state = catalog_state()
     with state.read_lock:
-        if time.monotonic() - state.read_at < 15:
+        if not force and time.monotonic() - state.read_at < 15:
             return
         _, index, content = read_catalog()
         import_catalog(index, content, remote_deletions())
@@ -131,7 +173,7 @@ def sync_catalog():
     from .cloud_projects import CloudUnavailable, drive_command, supabase_query
     lock = catalog_state().write_lock
     if not lock.acquire(blocking=False):
-        return
+        return 'busy'
     lease = str(uuid4())
     acquired = False
     try:
@@ -166,6 +208,10 @@ def sync_catalog():
                 item = next(item for item in index if item['id']==str(record.uuid))
                 if record.cloud_status != 'local':
                     continue
+                if record.cloud_version and item.get('version') and item['version'] != record.cloud_version:
+                    logger.warning('Skipping piece %s upload because remote version %s differs from base %s.',
+                                   record.uuid, item.get('version'), record.cloud_version)
+                    continue
                 if len(sheet_names(content)) == 1:
                     content = None
                 else:
@@ -173,9 +219,10 @@ def sync_catalog():
                 index.remove(item)
             category = record.category
             if category is None:
-                category = ButtonCategory.objects.filter(name__iexact='Motores').first()
+                category = ButtonCategory.objects.filter(name__iexact='Motores').first() or ButtonCategory.objects.order_by('name').first()
             if category is None:
-                raise ValidationError('Asigne una categoría a las piezas existentes.')
+                logger.warning('Skipping piece %s sync because no categories exist.', record.uuid)
+                continue
             source = bytes(record.workbook.content)
             source_name = sheet_names(source)[0]
             requested = f'{category.name}-{record.name}'
@@ -188,7 +235,7 @@ def sync_catalog():
             known.add(str(record.uuid))
         if content is None:
             PieceDeletion.objects.filter(pk__in=deleted).update(synced=True)
-            return
+            return 'ok'
         with TemporaryDirectory(prefix='pieces-write-') as directory:
             base = Path(directory)
             (base/'catalog.xlsx').write_bytes(content)
@@ -215,12 +262,28 @@ def sync_catalog():
             SavedPiece.objects.filter(uuid=item['id'], cloud_status='uploaded', cloud_version=item.get('version', '')).update(cloud_status='synced')
         PieceDeletion.objects.filter(pk__in=deleted).update(synced=True)
         import_catalog(index, content, deleted)
+        return 'ok'
     finally:
         try:
             if acquired:
                 supabase_query(f"UPDATE public.piece_library_registry SET lease=NULL,lease_until=NULL WHERE lease='{lease}';", read_only=False)
         finally:
             lock.release()
+
+
+def _schedule_catalog_retry(state, delay):
+    from .tenant_runtime import capture_workspace
+    with state.queue_lock:
+        if state.retry_timer is not None:
+            return
+        def fire():
+            with state.queue_lock:
+                state.retry_timer = None
+            queue_catalog_sync()
+        timer = threading.Timer(delay, capture_workspace(fire))
+        timer.daemon = True
+        state.retry_timer = timer
+        timer.start()
 
 
 def queue_catalog_sync():
@@ -230,19 +293,29 @@ def queue_catalog_sync():
     state = catalog_state()
     def enqueue():
         with state.queue_lock:
-            if state.queued or time.monotonic() < state.retry_after:
+            if state.queued:
+                return
+            remaining = state.retry_after - time.monotonic()
+            if remaining > 0:
+                _schedule_catalog_retry(state, remaining)
                 return
             state.queued = True
         def task():
+            outcome = 'ok'
             try:
-                sync_catalog()
-                state.read_at = 0
+                outcome = sync_catalog() or 'ok'
+                if outcome == 'ok':
+                    state.read_at = 0
             except Exception:
-                state.retry_after = time.monotonic()+45
+                state.retry_after = time.monotonic() + 45
+                _schedule_catalog_retry(state, 45.0)
                 raise
             finally:
                 with state.queue_lock:
                     state.queued = False
+            if outcome == 'busy':
+                _schedule_catalog_retry(state, 1.5)
+                return
             if SavedPiece.objects.exclude(cloud_status='synced').exists() or PieceDeletion.objects.filter(synced=False).exists():
                 queue_catalog_sync()
         enqueue_sync_task(task)

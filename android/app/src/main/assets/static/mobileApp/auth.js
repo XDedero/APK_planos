@@ -45,6 +45,7 @@
         if (previousId && previousId !== user?.id) {
             window.planWorkflow?.close?.();
             window.pdfWorkflow?.reset?.();
+            window.workbookEditor?.clearCache?.();
             window.planVersions?.reset();
             window.projectWorkspace?.reset();
             window.pieceLibrary?.reset();

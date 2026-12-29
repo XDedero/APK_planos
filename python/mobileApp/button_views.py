@@ -25,6 +25,8 @@ from .views import motor_data
 def maintenance_assignment_options(request):
     if not is_administrator(request.user):
         return error_response('Solo un administrador puede asignar la mantención.', status=403)
+    from . import shared_accounts
+    shared_accounts.sync_accounts_best_effort()
     return JsonResponse(assignment_data(request.user))
 
 
@@ -63,6 +65,8 @@ def button_details(request, kind, button_id):
                     rows = clean_rows(data['descriptions'], rows)
                     button.descriptions = rows
                 if 'maintenance_defects' in data:
+                    if 'maintenance_key' in maintenance and not button.maintenance_key:
+                        button.maintenance_key = maintenance['maintenance_key']
                     button.maintenance_defects = edit_defects(data['maintenance_defects'], button, request.user, catalog)
                     if not button.maintenance_key and any(row.get('repair_id') for row in button.maintenance_defects):
                         button.maintenance_key = maintenance.setdefault('maintenance_key', uuid4())
@@ -90,6 +94,8 @@ def button_details(request, kind, button_id):
             if maintenance and not button.plan.draft_of_id:
                 refresh_button_inboxes(button, previous)
     else:
+        from . import shared_accounts
+        shared_accounts.sync_accounts_best_effort()
         button = get_object_or_404(model.objects.select_related('plan', 'category'), pk=button_id)
         can_edit = can_edit_button(request.user, button)
         catalog = recipient_catalog(workspace.get()) if can_edit else {}
@@ -99,7 +105,7 @@ def button_details(request, kind, button_id):
         'title', 'description', 'performed_on', 'used_parts').first() if button.maintenance_key else None
     if latest and not latest.get('used_parts'):
         latest.pop('used_parts', None)
-    if latest:
+    if latest and button.plan.draft_of_id:
         schedule = {name: getattr(button, name) for name in (
             'last_maintenance', 'next_maintenance', 'maintenance_interval', 'maintenance_unit')}
         keep_approved_date(schedule, latest['performed_on'])
@@ -117,7 +123,9 @@ def button_details(request, kind, button_id):
     if can_edit:
         result['can_assign_repair'] = is_administrator(request.user)
         ids = [row['repair_id'] for row in button.maintenance_defects if row.get('repair_id')]
-        result['locked_repairs'] = list(DefectRepair.objects.filter(pk__in=ids).values_list('pk', flat=True))
+        result['locked_repairs'] = list(
+            DefectRepair.objects.filter(pk__in=ids).exclude(status=DefectRepair.Status.DONE).values_list('pk', flat=True)
+        )
         result['maintenance_assignment'] = assignment_data(request.user, button)
         result['defect_recipient_options'] = [{'value': key, 'label': label, 'can_repair': can_receive_repair(account)}
                                               for key, (account, label) in catalog.items()]

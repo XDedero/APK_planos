@@ -9,7 +9,13 @@
           <a class="back-link" href="{% url 'management_panel' %}" data-inbox-admin hidden>Administración</a>
         {% endif %}
       </nav>
-      <h1 id="inboxTitle">Buzón de notificaciones</h1>
+      <div class="inbox-heading-row">
+        <h1 id="inboxTitle">Buzón de notificaciones</h1>
+        <div class="inbox-sync-spinner" data-inbox-sync-indicator role="status" aria-live="polite" title="Buscando notificaciones recientes…" hidden>
+          <span class="inbox-spinner-ring" aria-hidden="true"></span>
+          <span class="visually-hidden">Buscando notificaciones recientes…</span>
+        </div>
+      </div>
       <div id="deviceNotifications" class="d-flex flex-wrap align-items-center gap-2 mt-3"
            data-subscription-url="{% url 'push_subscription' %}" data-worker-url="{% url 'pwa_service_worker' %}">
         {% csrf_token %}

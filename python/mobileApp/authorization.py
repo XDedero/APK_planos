@@ -108,6 +108,8 @@ def plan_edit_grant(user, plan):
         if not sector_id or sector_id not in sector_ids:
             return None, ''
         return 'sector', sector_id
+    if level == 'add':
+        return 'add', ''
     if admin:
         return 'full', ''
     return level, ''
@@ -307,6 +309,11 @@ def api_permissions(*permissions, allow_add=False):
                 return JsonResponse({'error': 'No tiene acceso a este plano.'}, status=403)
             if any(not can_access_plan(request.user, p) for p in plans):
                 return JsonResponse({'error': 'No tiene acceso al Excel de este plano.'}, status=403)
+            if document is not None and not plans and request.method in ('GET', 'HEAD') and (document.is_motor or document.plan_mode == 'source'):
+                from .models import SavedMotor
+                if not (is_administrator(request.user) or document.updated_by_id == request.user.pk
+                        or SavedMotor.objects.filter(workbook=document).exists()):
+                    return JsonResponse({'error': 'No tiene acceso a este Excel.'}, status=403)
             mutation = request.method not in ('GET', 'HEAD', 'OPTIONS')
             local_action = view.__name__ in ('clear_local_project', 'refresh_project')
             profile = application_profile(request.user)

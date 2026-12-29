@@ -11,7 +11,7 @@ from .device_push import push_worker_wakeup, reset_push
 from .maintenance import next_date
 from .maintenance_alerts import ACTION_KINDS, account_name, current_buttons, record_notifications, touch_inboxes
 from .maintenance_assignments import eligible_users, roles_for_button
-from .maintenance_storage import EvidenceDrive, EvidenceUnavailable
+from .maintenance_storage import EvidenceDrive, EvidenceUnavailable, InvalidEvidenceId
 from .models import LatestMaintenance, MaintenanceNotification, MaintenanceSubmission, Motor, PdfMarker
 from .spare_parts import apply_maintenance_parts, confirm_maintenance_parts, restore_maintenance_parts
 
@@ -98,7 +98,10 @@ def cleanup_report(report, drive=None):
         if report.drive_images:
             drive = drive or EvidenceDrive()
             for file_id in report.drive_images:
-                drive.delete(file_id)
+                try:
+                    drive.delete(file_id)
+                except InvalidEvidenceId:
+                    logger.warning('Se omitió una referencia inválida de evidencia de mantención.')
     except EvidenceUnavailable:
         logger.warning('Se reintentará retirar evidencia temporal de mantención en Drive.')
         return
@@ -143,7 +146,7 @@ def restore_pending_review_notices():
                 touch_inboxes(sync_review_notices(report, button_users(button, sync=True)[1]))
 
 
-def upload_evidence(report, images):
+def upload_evidence(report, images, *, used_parts=None, actor=None):
     drive = None
     try:
         if images:
@@ -152,15 +155,23 @@ def upload_evidence(report, images):
             if not MaintenanceSubmission.objects.filter(pk=report.pk, status=report.Status.UPLOADING).update(
                     drive_images=report.drive_images):
                 raise ValidationError('El botón cambió antes de enviar el reporte.')
+            # Upload outside the database transaction so Drive I/O never holds Postgres row locks.
+            for file_id, photo in zip(report.drive_images, images, strict=True):
+                drive.upload(file_id, photo)
         with transaction.atomic():
             submission = MaintenanceSubmission.objects.select_for_update().filter(
                 pk=report.pk, status=report.Status.UPLOADING,
             ).first()
             if not submission:
                 raise ValidationError('El botón cambió antes de enviar el reporte.')
-            if images:
-                for file_id, photo in zip(report.drive_images, images, strict=True):
-                    drive.upload(file_id, photo)
+            if used_parts:
+                apply_maintenance_parts(
+                    used_parts,
+                    actor=actor or submission.submitted_by,
+                    submission=submission,
+                    maintenance_key=submission.maintenance_key,
+                    note=f'Mantención: {submission.button_name} ({submission.plan_name})',
+                )
             MaintenanceSubmission.objects.filter(
                 pk=submission.pk, status=report.Status.UPLOADING,
             ).update(status=report.Status.PENDING)
@@ -253,7 +264,11 @@ def review_report(report, reviewer, *, accept):
     else:
         # Spare parts physically consumed in a submitted maintenance stay deducted even if rejected.
         confirm_maintenance_parts(submission=report)
-        if button and button.next_maintenance and report.submitted_by in responsible:
+        from .maintenance_alerts import REMINDER_LEAD_TIME
+        due_soon_or_same = same_cycle or bool(
+            button and button.next_maintenance and button.next_maintenance <= timezone.localdate() + REMINDER_LEAD_TIME
+        )
+        if button and button.next_maintenance and due_soon_or_same and report.submitted_by in responsible:
             active_notices(button).filter(recipient=report.submitted_by).delete()
             retry_notice, _ = MaintenanceNotification.objects.update_or_create(
                 kind=MaintenanceNotification.Kind.RETRY, maintenance_key=button.maintenance_key,
@@ -304,6 +319,40 @@ def refresh_button_inboxes(button, previous=None, *, users=None, created=False):
     ).first()
     if pending_report:
         affected |= sync_review_notices(pending_report, supervisors)
+    from .maintenance_assignments import repair_reviewers
+    from .models import DefectRepair
+    review_repairs = list(DefectRepair.objects.filter(
+        maintenance_key=button.maintenance_key, status=DefectRepair.Status.REVIEW,
+    ))
+    new_inspect = []
+    for task in review_repairs:
+        reviewer_ids = {user.pk for user in repair_reviewers(task, button=button, users=users) if user.pk}
+        inspect_qs = MaintenanceNotification.objects.filter(
+            repair=task, kind=MaintenanceNotification.Kind.INSPECT,
+        )
+        previous_ids = set(inspect_qs.values_list('recipient_id', flat=True))
+        stale_ids = previous_ids - reviewer_ids
+        if stale_ids:
+            inspect_qs.filter(recipient_id__in=stale_ids).delete()
+            affected |= stale_ids
+        missing_ids = reviewer_ids - previous_ids
+        if missing_ids:
+            for recipient_id in sorted(missing_ids):
+                new_inspect.append(MaintenanceNotification(
+                    kind=MaintenanceNotification.Kind.INSPECT,
+                    repair=task,
+                    recipient_id=recipient_id,
+                    maintenance_key=task.maintenance_key,
+                    day=today,
+                    plan_name=(task.plan_name or '')[:255],
+                    button_name=(task.button_name or 'Botón')[:255],
+                    sender_name=(task.assignee_name or '')[:301],
+                    message=f'Revisa el arreglo informado por {task.assignee_name}.',
+                ))
+            affected |= missing_ids
+    if new_inspect:
+        MaintenanceNotification.objects.bulk_create(new_inspect, ignore_conflicts=True)
+        transaction.on_commit(push_worker_wakeup.set)
     touch_inboxes(affected | {user.pk for user in (*responsible, *supervisors, *old_responsible, *old_supervisors)})
 
 

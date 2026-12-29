@@ -53,7 +53,9 @@ def edit_defects(raw, button, user, catalog):
     rows = clean_defects(raw)
     previous = {row['key'].casefold(): row for row in button.maintenance_defects}
     assigned = {row['repair_id'] for row in previous.values() if row.get('repair_id')}
-    locked = {str(pk) for pk in DefectRepair.objects.filter(pk__in=assigned).values_list('pk', flat=True)}
+    locked = {
+        str(pk) for pk in DefectRepair.objects.filter(pk__in=assigned).exclude(status=DefectRepair.Status.DONE).values_list('pk', flat=True)
+    }
     retained = set()
     for row, submitted in zip(rows, raw):
         old = previous.get(row['key'].casefold(), {})

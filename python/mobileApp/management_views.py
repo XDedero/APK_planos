@@ -184,13 +184,21 @@ def selected_ids(data, key, model):
 @require_POST
 @administrators_only
 def manage_role(request):
+    from .workbook_service import positive_integer
+    profile = getattr(request.user, 'app_profile', None)
+    if profile is not None and not profile.is_primary_administrator:
+        return error_response('Solo el administrador principal puede gestionar roles de planos.', status=403)
     try:
         data = json_body(request)
         with transaction.atomic():
-            role = get_object_or_404(PlanRole, pk=data['id']) if data.get('id') else PlanRole()
+            raw_id = data.get('id')
             if data.get('action') == 'delete':
+                if not raw_id:
+                    raise ValidationError('Seleccione un rol para eliminar.')
+                role = get_object_or_404(PlanRole, pk=positive_integer(raw_id, 'Rol'))
                 role.delete()
                 return JsonResponse({'deleted': True})
+            role = get_object_or_404(PlanRole, pk=positive_integer(raw_id, 'Rol')) if raw_id else PlanRole()
             role.name = name_value(data)
             description = data.get('description', '')
             if not isinstance(description, str) or len(description) > 255:
@@ -224,13 +232,21 @@ def manage_role(request):
 @require_POST
 @administrators_only
 def manage_role_group(request):
+    from .workbook_service import positive_integer
+    profile = getattr(request.user, 'app_profile', None)
+    if profile is not None and not profile.is_primary_administrator:
+        return error_response('Solo el administrador principal puede gestionar grupos de roles.', status=403)
     try:
         data = json_body(request)
         with transaction.atomic():
-            group = get_object_or_404(PlanRoleGroup, pk=data['id']) if data.get('id') else PlanRoleGroup()
+            raw_id = data.get('id')
             if data.get('action') == 'delete':
+                if not raw_id:
+                    raise ValidationError('Seleccione un grupo para eliminar.')
+                group = get_object_or_404(PlanRoleGroup, pk=positive_integer(raw_id, 'Grupo'))
                 group.delete()
                 return JsonResponse({'deleted': True})
+            group = get_object_or_404(PlanRoleGroup, pk=positive_integer(raw_id, 'Grupo')) if raw_id else PlanRoleGroup()
             group.name = name_value(data)
             group.full_clean()
             group.save()

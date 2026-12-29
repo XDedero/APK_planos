@@ -796,6 +796,58 @@ export function createRepairs({db, q, table, tenant, drive, credentials, require
         }
       }
 
+      if (await hasTables(user, tx) && inbox?.repairReviewers) {
+        const reviewRepairs = await tx.unsafe(
+          `SELECT id::text AS id, maintenance_key::text AS maintenance_key, assigned_by_id,
+                  plan_name, button_name, assignee_name
+           FROM ${model(user, 'defectrepair')}
+           WHERE maintenance_key=$1::uuid AND status='review'`,
+          [entry.maintenanceKey],
+        );
+        for (const task of (reviewRepairs || [])) {
+          const reviewers = await inbox.repairReviewers(user, task, btnObj, tx, members);
+          const reviewerIds = reviewers.map(member => member.id).filter(Boolean);
+          const removedInspect = reviewerIds.length
+            ? await deleteNotificationsSafe(
+              tx, table, tenant(user),
+              "repair_id=$1::uuid AND kind='inspect' AND NOT (recipient_id = ANY($2::bigint[]))",
+              [task.id, reviewerIds],
+              {returning: 'recipient_id'},
+            )
+            : await deleteNotificationsSafe(
+              tx, table, tenant(user),
+              "repair_id=$1::uuid AND kind='inspect'",
+              [task.id],
+              {returning: 'recipient_id'},
+            );
+          for (const row of (removedInspect || [])) if (row?.recipient_id) touched.add(row.recipient_id);
+          const existingInspect = await tx.unsafe(
+            `SELECT recipient_id FROM ${notices} WHERE repair_id=$1::uuid AND kind='inspect'`,
+            [task.id],
+          );
+          const existingSet = new Set((existingInspect || []).map(row => String(row.recipient_id)));
+          for (const reviewer of reviewers) {
+            if (existingSet.has(String(reviewer.id))) continue;
+            await tx.unsafe(
+              `INSERT INTO ${notices}
+                 (kind, repair_id, recipient_id, responsible_id, responsible_name, maintenance_key,
+                  last_maintenance, due_date, day, plan_name, button_name, category_name, sender_name,
+                  message, title, description, button_deleted, push_state${withCreatedAt ? ', created_at' : ''})
+               VALUES ('inspect', $1::uuid, $2, NULL, '', $3::uuid, NULL, NULL, $4::date, $5, $6, '', $7, $8, '', '', false, 'pending'${withCreatedAt ? ', now()' : ''})
+               ON CONFLICT DO NOTHING`,
+              [
+                task.id, reviewer.id, task.maintenance_key || entry.maintenanceKey, today,
+                String(task.plan_name || planName).slice(0, 255),
+                String(task.button_name || entry.buttonName || 'Botón').slice(0, 255),
+                String(task.assignee_name || '').slice(0, 301),
+                `Revisa el arreglo informado por ${task.assignee_name || ''}.`,
+              ],
+            );
+            touched.add(reviewer.id);
+          }
+        }
+      }
+
       for (const member of [...responsible, ...supervisors, ...oldResponsible, ...oldSupervisors]) {
         if (member?.id) touched.add(member.id);
       }

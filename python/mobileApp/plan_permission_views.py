@@ -53,6 +53,9 @@ def plan_edit_permissions(request, kind, plan_id):
     plan = request_plan.draft_of if request_plan.draft_of_id else request_plan
     if not can_manage_plan_permissions(request.user, request_plan):
         return error_response('Solo el dueño del plano, el administrador principal o el creador de un sector puede gestionar estos permisos.', 403)
+    if request.method == 'GET':
+        from . import shared_accounts
+        shared_accounts.sync_accounts_best_effort()
     full_manager = can_manage_all_plan_permissions(request.user, plan)
     draft = request_plan if request_plan.draft_of_id and request_plan.draft_user_id == request.user.pk else (
         plan.drafts.filter(draft_user=request.user).order_by('-id').first()
@@ -85,7 +88,7 @@ def plan_edit_permissions(request, kind, plan_id):
     if request.method == 'POST':
         try:
             data = json_body(request)
-            requested = requested_grants(data, available_sectors, allowed_levels=allowed_levels)
+            requested, preserved_orphans = requested_grants(data, available_sectors, allowed_levels=allowed_levels)
             if requested and get_user_model().objects.filter(pk__in=requested, app_profile__role='viewer').exists():
                 raise ValidationError('No se pueden otorgar permisos a usuarios visualizadores.')
             if set(users.filter(pk__in=requested).values_list('pk', flat=True)) != requested.keys():
@@ -96,6 +99,9 @@ def plan_edit_permissions(request, kind, plan_id):
                 grants = PlanEditGrant.objects.filter(cloud_key=plan.cloud_key)
                 if full_manager:
                     previous = {user_id: (level, sector_id) for user_id, level, sector_id in grants.values_list('user_id', 'level', 'sector_id')}
+                    for pk in preserved_orphans:
+                        if pk in previous and previous[pk][0] == PlanEditGrant.Level.SECTOR:
+                            requested[pk] = previous[pk]
                     if 'grants' not in data:
                         requested = {pk: previous.get(pk, val) for pk, val in requested.items()}
                     reduced = [
@@ -169,12 +175,18 @@ def requested_grants(data, available_sectors, *, allowed_levels=None):
     if not isinstance(entries, list) or len(entries) > 1000:
         raise ValidationError('Seleccione una lista válida de usuarios.')
     grants = {}
+    preserved_orphans = set()
     valid_levels = set(PlanEditGrant.Level.values) if allowed_levels is None else set(allowed_levels)
     for entry in entries:
         if not isinstance(entry, dict):
             raise ValidationError('Seleccione un usuario y un nivel de permiso válidos.')
         pk, level = entry.get('user_id'), entry.get('level')
-        if type(pk) is not int or not 0 < pk < 2**63 or pk in grants or level not in valid_levels:
+        if type(pk) is not int or not 0 < pk < 2**63 or pk in grants or pk in preserved_orphans:
+            raise ValidationError('Seleccione un usuario y un nivel de permiso válidos.')
+        if level == '__deleted_sector__':
+            preserved_orphans.add(pk)
+            continue
+        if level not in valid_levels:
             raise ValidationError('Seleccione un usuario y un nivel de permiso válidos.')
         sector_id = ''
         if level == PlanEditGrant.Level.SECTOR:
@@ -185,4 +197,4 @@ def requested_grants(data, available_sectors, *, allowed_levels=None):
                 raise ValidationError('Seleccione un sector válido del plano.')
             sector_id = raw_sector
         grants[pk] = (level, sector_id)
-    return grants
+    return grants, preserved_orphans

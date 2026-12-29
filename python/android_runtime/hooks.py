@@ -99,7 +99,7 @@ directory_expiry = {}
 catalog_checks = {}
 
 
-def refresh_catalog():
+def refresh_catalog(*, force=False):
     from pathlib import Path
     from tempfile import TemporaryDirectory
     from mobileApp.piece_service import import_catalog
@@ -109,7 +109,7 @@ def refresh_catalog():
     if not current_user():
         return
     last_check, last_revision = catalog_checks.get(active_directory, (0, ''))
-    if monotonic() - last_check < 60:
+    if not force and monotonic() - last_check < 60:
         return
     try:
         info = request('/catalog', timeout=5)

@@ -410,7 +410,7 @@ function createHarness() {
           state.notifications = state.notifications.filter(n => !(n.repair_id === args[0] && n.kind === 'inspect'));
         } else if (s.includes("kind='repair'")) {
           state.notifications = state.notifications.filter(n => !(n.repair_id === args[0] && n.kind === 'repair'));
-        } else if (s.includes("kind='defect'") && s.includes('maintenance_key IS NULL')) {
+        } else if (s.includes("kind='defect'") && s.includes('maintenance_key IS NULL') && !s.includes('id=$1')) {
           const removed = state.notifications.filter(n =>
             n.kind === 'defect' && n.maintenance_key == null && n.plan_name === args[0] && n.button_name === args[1]);
           state.notifications = state.notifications.filter(n => !removed.includes(n));
@@ -429,6 +429,11 @@ function createHarness() {
           return removed.map(n => ({recipient_id: n.recipient_id}));
         } else if (s.includes('WHERE repair_id=$1::uuid')) {
           state.notifications = state.notifications.filter(n => n.repair_id !== args[0]);
+        } else if (s.includes('WHERE id=$1 AND recipient_id=$2')) {
+          const idx = state.notifications.findIndex(n => n.id === args[0] && n.recipient_id === args[1]);
+          if (idx < 0) return [];
+          const [removed] = state.notifications.splice(idx, 1);
+          return [{id: removed.id}];
         } else if (s.includes('WHERE n.id=$1 AND n.recipient_id=$2')) {
           const idx = state.notifications.findIndex(n => {
             if (n.id !== args[0] || n.recipient_id !== args[1]) return false;
@@ -465,6 +470,9 @@ function createHarness() {
       }
       if (s.startsWith('SELECT * FROM') && s.includes("kind='defect'")) {
         return state.notifications.filter(n => n.id === args[0] && n.kind === 'defect' && !n.button_deleted);
+      }
+      if (s.startsWith('SELECT * FROM') && s.includes('WHERE id=$1 AND recipient_id=$2')) {
+        return state.notifications.filter(n => n.id === args[0] && n.recipient_id === args[1]);
       }
       if (s.startsWith('SELECT n.*, n.id AS pk')) {
         return state.notifications

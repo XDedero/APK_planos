@@ -28,6 +28,10 @@ class EvidenceUnavailable(Exception):
     pass
 
 
+class InvalidEvidenceId(EvidenceUnavailable):
+    pass
+
+
 def _decode_android_image(raw_bytes):
     try:
         from java import jclass
@@ -178,8 +182,8 @@ class EvidenceDrive:
 
     @staticmethod
     def url(file_id):
-        if not DRIVE_ID.fullmatch(file_id):
-            raise EvidenceUnavailable('La referencia de la imagen no es válida.')
+        if not isinstance(file_id, str) or not DRIVE_ID.fullmatch(file_id):
+            raise InvalidEvidenceId('La referencia de la imagen no es válida.')
         return f'https://www.googleapis.com/drive/v3/files/{file_id}'
 
     def download(self, file_id):

@@ -111,6 +111,13 @@ def record_notifications(button, today, responsible):
         return
     due = button.next_maintenance
     kind = MaintenanceNotification.Kind.ALERT if due < today else MaintenanceNotification.Kind.REMINDER
+    stale_retries = MaintenanceNotification.objects.filter(
+        kind=MaintenanceNotification.Kind.RETRY, maintenance_key=button.maintenance_key,
+        recipient_id__in=recipients, button_deleted=False,
+    ).exclude(last_maintenance=button.last_maintenance, due_date=due)
+    stale_retry_users = set(stale_retries.values_list('recipient_id', flat=True))
+    if stale_retry_users:
+        stale_retries.delete()
     notifications = MaintenanceNotification.objects.filter(
         kind=kind, maintenance_key=button.maintenance_key, recipient_id__in=recipients, button_deleted=False,
     ).order_by()
@@ -133,12 +140,14 @@ def record_notifications(button, today, responsible):
                     rescheduled_ids.append(pk)
     missing = recipients - existing
     if not missing and not refresh_ids:
+        if stale_retry_users:
+            touch_inboxes(stale_retry_users)
         return
     context = dict(
         day=today, last_maintenance=button.last_maintenance, due_date=due, plan_name=button.plan.name,
         button_name=button_name(button), category_name=button.category.name if button.category_id else '',
     )
-    changed = set(missing)
+    changed = set(missing) | stale_retry_users
     for pk, recipient in notifications.filter(pk__in=refresh_ids, day__lte=today).values_list('pk', 'recipient_id'):
         notifications.filter(pk=pk).update(**context, responsible_id=recipient, responsible_name=account_name(users[recipient]))
         changed.add(recipient)
@@ -180,6 +189,39 @@ def generate_alerts(*, today=None, recipient=None):
                     continue
                 responsible, _ = roles_for_button(button, users)
                 record_notifications(button, today, responsible)
+    # Clean stale ALERT/RETRY notices only for buttons that still exist (never touch standalone orphan fixtures).
+    active_qs = MaintenanceNotification.objects.filter(
+        kind__in=(MaintenanceNotification.Kind.ALERT, MaintenanceNotification.Kind.RETRY),
+        button_deleted=False, maintenance_key__isnull=False,
+    )
+    if recipient is not None:
+        active_qs = active_qs.filter(recipient=recipient)
+    active_keys = set(active_qs.values_list('maintenance_key', flat=True).distinct())
+    if active_keys:
+        button_map = {}
+        for model in (Motor, PdfMarker):
+            for btn in current_buttons(model).filter(maintenance_key__in=active_keys).select_related('plan', 'category'):
+                button_map[btn.maintenance_key] = btn
+        stale_ids = []
+        affected = set()
+        for pk, mkey, rec_id, resp_id, last_m, due_d in active_qs.values_list(
+            'pk', 'maintenance_key', 'recipient_id', 'responsible_id', 'last_maintenance', 'due_date',
+        ):
+            if resp_id != rec_id:
+                continue
+            btn = button_map.get(mkey)
+            if btn is None:
+                continue
+            responsible_ids = {u.pk for u in roles_for_button(btn, users)[0]}
+            if (rec_id not in responsible_ids
+                    or btn.next_maintenance is None
+                    or btn.next_maintenance > today + REMINDER_LEAD_TIME
+                    or (last_m, due_d) != (btn.last_maintenance, btn.next_maintenance)):
+                stale_ids.append(pk)
+                affected.add(rec_id)
+        if stale_ids:
+            MaintenanceNotification.objects.filter(pk__in=stale_ids).delete()
+            touch_inboxes(affected)
 
 
 def generate_all_workspaces(*, check_maintenance=True, run_cleanup=None):

@@ -20,19 +20,19 @@
               {% endfor %}
             </div>
           {% endif %}
-          <form method="post" action="{% url 'decide_maintenance' report.pk %}" class="d-flex flex-wrap gap-2">
+          <form method="post" action="{% url 'decide_maintenance' report.pk %}" class="d-flex flex-wrap gap-2" data-action-progress-form data-action-progress-label="Procesando mantención…">
             {% csrf_token %}
-            <button type="submit" name="decision" value="accept" class="btn btn-primary btn-sm">Aceptar mantención</button>
-            <button type="submit" name="decision" value="reject" class="btn btn-outline-danger btn-sm">Rechazar y volver a avisar</button>
+            <button type="submit" name="decision" value="accept" class="btn btn-primary btn-sm" data-action-progress-label="Confirmando mantención…">Aceptar mantención</button>
+            <button type="submit" name="decision" value="reject" class="btn btn-outline-danger btn-sm" data-action-progress-label="Rechazando mantención…">Rechazar y volver a avisar</button>
           </form>
         </article>
       {% endfor %}
     </div>
     {% if review_page.has_other_pages %}
       <nav class="d-flex flex-wrap align-items-center gap-3 mt-3" aria-label="Páginas de mantenciones por revisar">
-        {% if review_page.has_previous %}<a class="btn btn-outline-secondary btn-sm" href="?revision={{ review_page.previous_page_number }}#maintenance-review-heading">Anterior</a>{% endif %}
+        {% if review_page.has_previous %}<a class="btn btn-outline-secondary btn-sm" href="?revision={{ review_page.previous_page_number }}{% if page.number > 1 %}&amp;page={{ page.number }}{% endif %}#maintenance-review-heading">Anterior</a>{% endif %}
         <span>Página {{ review_page.number }} de {{ review_page.paginator.num_pages }}</span>
-        {% if review_page.has_next %}<a class="btn btn-outline-secondary btn-sm" href="?revision={{ review_page.next_page_number }}#maintenance-review-heading">Siguiente</a>{% endif %}
+        {% if review_page.has_next %}<a class="btn btn-outline-secondary btn-sm" href="?revision={{ review_page.next_page_number }}{% if page.number > 1 %}&amp;page={{ page.number }}{% endif %}#maintenance-review-heading">Siguiente</a>{% endif %}
       </nav>
     {% endif %}
   </section>
@@ -44,7 +44,7 @@
       <h2 class="h5 mb-0">{% include 'mobileApp/maintenance_notice_text.html' with heading=True %}</h2>
       <div class="d-flex align-items-center gap-2">
         <time class="small text-secondary" datetime="{{ item.day|date:'Y-m-d' }}">{{ item.day|date:'d-m-Y' }}</time>
-        {% if item.can_dismiss %}
+        {% if item.dismissible %}
           <form method="post" action="{% url 'dismiss_notification' item.pk %}" data-dismiss-form data-notice-id="{{ item.pk }}">
             {% csrf_token %}
             <button type="submit" class="btn-close" aria-label="Eliminar de mi buzón" title="Eliminar de mi buzón"></button>
@@ -54,7 +54,7 @@
     </div>
     {% include 'mobileApp/maintenance_notice_text.html' %}
     {% if item.kind == 'defect' and item.can_confirm_defect %}
-      <form method="post" action="{% url 'confirm_defect_notification' item.pk %}" class="mt-2">
+      <form method="post" action="{% url 'confirm_defect_notification' item.pk %}" class="mt-2" data-action-progress-form data-action-progress-label="Confirmando desperfecto…">
         {% csrf_token %}
         <button type="submit" class="btn btn-primary btn-sm">Confirmar desperfecto</button>
       </form>
@@ -66,7 +66,7 @@
         {% elif item.can_submit %}
           <details class="mt-3">
             <summary>{% if item.kind == 'retry' %}Volver a enviar mantención{% else %}Informar mantención realizada{% endif %}</summary>
-            <form class="mt-2" method="post" enctype="multipart/form-data" action="{% url 'submit_maintenance' item.pk %}" data-maintenance-submit>
+            <form class="mt-2" method="post" enctype="multipart/form-data" action="{% url 'submit_maintenance' item.pk %}" data-maintenance-submit data-action-progress-form data-action-progress-label="Enviando mantención a revisión…">
               {% csrf_token %}
               <label for="title-{{ item.pk }}" class="form-label">Título</label>
               <input id="title-{{ item.pk }}" class="form-control mb-2" name="title" maxlength="120" required>
@@ -91,9 +91,9 @@
 </div>
 {% if page.has_other_pages %}
   <nav class="d-flex flex-wrap align-items-center gap-3 mt-4" aria-label="Páginas del buzón" data-inbox-pages>
-    {% if page.has_previous %}<a class="btn btn-outline-secondary btn-sm" href="?page={{ page.previous_page_number }}">Anterior</a>{% endif %}
+    {% if page.has_previous %}<a class="btn btn-outline-secondary btn-sm" href="?page={{ page.previous_page_number }}{% if review_page and review_page.number > 1 %}&amp;revision={{ review_page.number }}{% endif %}">Anterior</a>{% endif %}
     <span>Página {{ page.number }} de {{ page.paginator.num_pages }}</span>
-    {% if page.has_next %}<a class="btn btn-outline-secondary btn-sm" href="?page={{ page.next_page_number }}">Siguiente</a>{% endif %}
+    {% if page.has_next %}<a class="btn btn-outline-secondary btn-sm" href="?page={{ page.next_page_number }}{% if review_page and review_page.number > 1 %}&amp;revision={{ review_page.number }}{% endif %}">Siguiente</a>{% endif %}
   </nav>
 {% endif %}
 </div>

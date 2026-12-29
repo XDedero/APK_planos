@@ -514,6 +514,11 @@
             }
         }
 
+        clearCache() {
+            this.openCache?.clear?.();
+            this.prefetchInflight?.clear?.();
+        }
+
         async requestClose() {
             if (!this.visible) return true;
             this.commitAll();
@@ -529,7 +534,17 @@
                 const epoch = this.epoch;
                 if (!(await window.confirmAppAction('Cerrar ficha', 'Esta pieza aún no se ha añadido a Piezas guardadas.', 'Cerrar ficha', { danger: true }))) return false;
                 if (epoch !== this.epoch) return !this.visible;
-            } else if (this.hasUnsavedChanges && !(await this.save())) return false;
+            } else if (this.hasUnsavedChanges && !(await this.save())) {
+                const epoch = this.epoch;
+                const discard = await window.confirmAppAction?.(
+                    'No se pudieron guardar los cambios',
+                    'No se pudieron guardar los cambios en el Excel. ¿Deseas cerrar igualmente y descartar los cambios pendientes?',
+                    'Descartar y cerrar',
+                    { danger: true },
+                );
+                if (!discard || epoch !== this.epoch) return !this.visible;
+                this.pending.clear();
+            }
             return this.close(true);
         }
 
@@ -672,6 +687,13 @@
             try {
                 const data = await this.request(url);
                 if (epoch !== this.epoch || !this.visible) return false;
+                if (data?.revision !== undefined && this.metadata && data.revision !== this.metadata.revision) {
+                    if (!this.pending.size) {
+                        this.setBusy(false);
+                        this.markStale();
+                        return false;
+                    }
+                }
                 if (data?.sheet) {
                     const index = this.metadata.sheets.findIndex((item) => item.name === name);
                     if (index >= 0) this.metadata.sheets[index] = data.sheet;
@@ -942,8 +964,10 @@
             const promise = this.request(url.pathname + url.search).then((data) => {
                 if (epoch !== this.epoch || !this.visible || workbookRevision !== this.metadata.revision) return;
                 if (data.revision !== undefined && data.revision !== this.metadata.revision) {
-                    this.markStale();
-                    return;
+                    if (!this.pending.size) {
+                        this.markStale();
+                        return;
+                    }
                 }
                 const cells = new Map();
                 for (const cell of data.cells) cells.set(`${cell.row}:${cell.col}`, cell);
@@ -1267,8 +1291,12 @@
                 return true;
             } catch (error) {
                 if (epoch === this.epoch) {
-                    if (error.status === 409) this.markStale();
-                    else this.setStatus(error.message, 'error');
+                    if (error.status === 409) {
+                        this.setBusy(false);
+                        this.markStale();
+                    } else {
+                        this.setStatus(error.message, 'error');
+                    }
                 }
                 return false;
             } finally {
@@ -1283,7 +1311,12 @@
             const sheet = this.currentSheet();
             const isRow = type === 'insert_row';
             const motorListing = this.context === 'listing';
-            const index = (isRow ? sheet.rows : this.context === 'listing' ? sheet.layout?.content_bounds?.max_col || sheet.columns : sheet.columns) + 1;
+            const baseCols = isRow
+                ? sheet.rows
+                : motorListing
+                    ? (sheet.layout?.content_bounds?.max_col || sheet.columns)
+                    : Math.max(sheet.layout?.content_bounds?.max_col || 0, Math.min(sheet.columns || 0, 100));
+            const index = baseCols + 1;
             if (index > (isRow ? MAX_ROWS : MAX_COLUMNS)) { this.setStatus('La hoja ya tiene el máximo de filas o columnas de Excel.', 'error'); return; }
             const epoch = this.epoch;
             this.setBusy(true);
@@ -1292,9 +1325,11 @@
                 const operation = { type, sheet: this.sheet, index };
                 const edits = [];
                 if (motorListing) {
-                    operation.copy_from = index - 1;
-                    if (isRow) edits.push({ sheet: this.sheet, row: index, col: 2, value: index - 7 });
-                    else {
+                    operation.copy_from = Math.max(1, index - 1);
+                    if (isRow) {
+                        const covered = (sheet.layout?.merges || []).some((m) => index >= m.min_row && index <= m.max_row && 2 >= m.min_col && 2 <= m.max_col);
+                        if (index - 7 >= 1 && !covered) edits.push({ sheet: this.sheet, row: index, col: 2, value: index - 7 });
+                    } else {
                         operation.extend_header_through_row = 6;
                         edits.push({ sheet: this.sheet, row: 7, col: index, value: 'Nueva columna' });
                     }
@@ -1311,13 +1346,24 @@
                 this.tiles.clear();
                 this.seedInitialTile(result.initial_tile);
                 this.inflight.clear();
+                this.populateSheets();
+                this.sheetSelect.value = this.sheet;
                 this.currentSheetRevision = this.cachedSheetRevision(result, this.sheet);
                 this.rowCount = Math.min(MAX_ROWS, Math.max(this.rowCount, this.currentSheet().rows + 30));
                 this.colCount = Math.min(MAX_COLUMNS, Math.max(this.colCount, this.currentSheet().columns + 5));
                 this.selectCell(isRow ? index : motorListing ? 7 : this.selectedRow, isRow ? motorListing ? 3 : this.selectedCol : index);
                 this.setStatus(isRow ? 'Fila agregada. Toque una celda de la nueva fila para escribir.' : 'Columna agregada. Toque una celda de la nueva columna para escribir.', 'success');
                 this.notifySaved(result);
-            } catch (error) { if (epoch === this.epoch) this.setStatus(error.message, 'error'); }
+            } catch (error) {
+                if (epoch === this.epoch) {
+                    if (error.status === 409) {
+                        this.setBusy(false);
+                        this.markStale();
+                    } else {
+                        this.setStatus(error.message, 'error');
+                    }
+                }
+            }
             finally { if (epoch === this.epoch) this.setBusy(false); }
         }
 
@@ -1333,6 +1379,7 @@
             this.staleRevision = true;
             this.pending.clear();
             this.formulaDirty = false;
+            this.cancelCellEditor();
             this.activeEdit = null;
             this.setStatus('Actualizando Excel con la última versión de la nube…');
             this.reload(true).then(() => {

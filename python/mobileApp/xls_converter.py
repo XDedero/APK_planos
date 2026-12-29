@@ -21,6 +21,7 @@ from defusedxml import ElementTree as SafeET
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.drawing.image import Image as OpenpyxlImage
 from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, TwoCellAnchor
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -188,7 +189,7 @@ def _xlrd_cell_value(cell_type, value, datemode):
     if cell_type in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
         return None, False
     if cell_type == xlrd.XL_CELL_TEXT:
-        return str(value), True
+        return ILLEGAL_CHARACTERS_RE.sub('', str(value)), True
     if cell_type == xlrd.XL_CELL_NUMBER:
         if isinstance(value, float) and math.isfinite(value) and value.is_integer() and abs(value) < 1e15:
             return int(value), False
@@ -1195,8 +1196,21 @@ def _xml_xls_to_xlsx(raw):
     if not worksheets:
         raise ValidationError(INVALID_XLS_ERROR)
 
-    for ws_el in worksheets:
-        name = (ss_attr(ws_el, 'Name') or 'Hoja1')[:31]
+    used_sheet_names = set()
+
+    def _safe_sheet_title(raw_name, fallback):
+        base = re.sub(r'[\\/*?:\[\]]', '-', str(raw_name or fallback)).strip().strip("'")[:31] or fallback
+        candidate = base
+        idx = 2
+        while candidate.casefold() in used_sheet_names:
+            suffix = f' ({idx})'
+            candidate = base[:31 - len(suffix)] + suffix
+            idx += 1
+        used_sheet_names.add(candidate.casefold())
+        return candidate
+
+    for ws_idx, ws_el in enumerate(worksheets):
+        name = _safe_sheet_title(ss_attr(ws_el, 'Name'), f'Hoja{ws_idx + 1}')
         ws = wb.create_sheet(title=name)
         table = ws_el.find(f'{{{ss_ns}}}Table')
         if table is None:
@@ -1220,6 +1234,7 @@ def _xml_xls_to_xlsx(raw):
                     dim.hidden = True
             col_cursor += span + 1
 
+        pending_merges = []
         row_cursor = 1
         for row_el in table.findall(f'{{{ss_ns}}}Row'):
             idx_attr = ss_attr(row_el, 'Index')
@@ -1252,7 +1267,7 @@ def _xml_xls_to_xlsx(raw):
                             num = float(text)
                             val = int(num) if num.is_integer() else num
                         except ValueError:
-                            val = text
+                            val = ILLEGAL_CHARACTERS_RE.sub('', text)
                             is_text = True
                     elif dtype == 'Boolean':
                         val = text.strip() in ('1', 'true', 'TRUE')
@@ -1260,10 +1275,10 @@ def _xml_xls_to_xlsx(raw):
                         try:
                             val = datetime.fromisoformat(text.replace('Z', ''))
                         except ValueError:
-                            val = text
+                            val = ILLEGAL_CHARACTERS_RE.sub('', text)
                             is_text = True
                     else:
-                        val = text
+                        val = ILLEGAL_CHARACTERS_RE.sub('', text)
                         is_text = True
 
                 cell = ws.cell(row=row_cursor, column=col_cursor, value=val)
@@ -1276,12 +1291,12 @@ def _xml_xls_to_xlsx(raw):
                 m_across = _safe_int(ss_attr(cell_el, 'MergeAcross', 0), 0, minimum=0)
                 m_down = _safe_int(ss_attr(cell_el, 'MergeDown', 0), 0, minimum=0)
                 if (m_across or m_down) and row_cursor + m_down <= MAX_XLS_ROWS and col_cursor + m_across <= MAX_XLS_COLUMNS:
-                    ws.merge_cells(
-                        start_row=row_cursor, end_row=row_cursor + m_down,
-                        start_column=col_cursor, end_column=col_cursor + m_across,
-                    )
+                    pending_merges.append((row_cursor, row_cursor + m_down, col_cursor, col_cursor + m_across))
                 col_cursor += 1 + m_across
             row_cursor += 1
+
+        for r1, r2, c1, c2 in pending_merges:
+            ws.merge_cells(start_row=r1, end_row=r2, start_column=c1, end_column=c2)
 
     output = BytesIO()
     wb.save(output)
@@ -1328,10 +1343,22 @@ def xls_to_xlsx(upload_or_bytes):
         out_wb = Workbook()
         out_wb.remove(out_wb.active)
         chart_assignments = {}
+        used_biff_titles = set()
+
+        def _unique_biff_title(raw_name, fallback):
+            base = re.sub(r'[\\/*?:\[\]]', '-', str(raw_name or fallback)).strip().strip("'")[:31] or fallback
+            candidate = base
+            idx = 2
+            while candidate.casefold() in used_biff_titles:
+                suffix = f' ({idx})'
+                candidate = base[:31 - len(suffix)] + suffix
+                idx += 1
+            used_biff_titles.add(candidate.casefold())
+            return candidate
 
         for s_idx in range(book.nsheets):
             src = book.sheet_by_index(s_idx)
-            title = (src.name or f'Hoja{s_idx + 1}')[:31]
+            title = _unique_biff_title(src.name, f'Hoja{s_idx + 1}')
             ws = out_wb.create_sheet(title=title)
             if src.visibility == 1:
                 ws.sheet_state = 'hidden'
@@ -1414,18 +1441,10 @@ def xls_to_xlsx(upload_or_bytes):
                     continue
 
             if src.name in charts_by_sheet:
-                chart_assignments[title] = charts_by_sheet[src.name]
+                chart_assignments[ws.title] = charts_by_sheet[src.name]
 
         for cs in chart_sheets:
-            title = cs['name'][:31]
-            existing = set(out_wb.sheetnames)
-            base = title or 'Gráfico'
-            candidate = base
-            idx = 2
-            while candidate in existing:
-                suffix = f' ({idx})'
-                candidate = base[:31 - len(suffix)] + suffix
-                idx += 1
+            candidate = _unique_biff_title(cs['name'], 'Gráfico')
             ws = out_wb.create_sheet(title=candidate)
             if cs['visibility'] == 1:
                 ws.sheet_state = 'hidden'

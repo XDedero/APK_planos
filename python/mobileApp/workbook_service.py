@@ -670,11 +670,17 @@ def load_document(content, *, read_only=True, data_only=False):
 
 def sheet_dimensions(sheet):
     rows = max(sheet.max_row or 1, max(sheet.row_dimensions, default=1) if hasattr(sheet, 'row_dimensions') else 1)
-    columns = sheet.max_column or 1
+    max_col = sheet.max_column or 1
+    columns = max_col
     if hasattr(sheet, 'column_dimensions'):
         from openpyxl.utils.cell import column_index_from_string
         for key, dimension in sheet.column_dimensions.items():
-            columns = max(columns, dimension.max or column_index_from_string(key))
+            col_min = dimension.min or column_index_from_string(key)
+            col_max = dimension.max or col_min
+            # Ignore huge open-ended style spans (e.g. min=12 max=256/16384) with no data past max_col.
+            if col_max > max_col and (col_max - col_min >= 50 or col_max >= max(max_col + 50, 200)):
+                continue
+            columns = max(columns, col_max)
     return {'name': sheet.title, 'rows': min(rows, MAX_ROWS), 'columns': min(columns, MAX_COLUMNS)}
 
 
@@ -1060,6 +1066,7 @@ def formatted_value(value, number_format='General', epoch=None):
     The raw value is sent separately for editing. Formula displays use the last
     result stored by Excel, rather than replacing that result with formula text.
     """
+    number_format = number_format or 'General'
     if value is None:
         return ''
     if isinstance(value, bool):
@@ -1169,7 +1176,11 @@ def _extract_sheet_cells(sheet, workbook, sheet_name, row, col, rows, cols, cont
             continue
         value = cell.value
         display_value = cached_values.get((row_index, column_index)) if cell.data_type == 'f' else value
-        item = {'row': row_index, 'col': column_index, 'value': cell_value(value), 'display': formatted_value(display_value, cell.number_format, workbook.epoch)}
+        try:
+            fmt = cell.number_format
+        except (IndexError, KeyError):
+            fmt = 'General'
+        item = {'row': row_index, 'col': column_index, 'value': cell_value(value), 'display': formatted_value(display_value, fmt, workbook.epoch)}
         if cell.data_type == 'f':
             item['formula_cached'] = display_value is not None
             if display_value is None:
@@ -1366,6 +1377,64 @@ def _patch_sheet_xml(payload, edits, sheet):
     return xml.encode('utf-8')
 
 
+def _drop_calc_chain_parts(parts):
+    """Drop stale calcChain.xml and request recalculation on load."""
+    from .xlsx_package import resolve, xml as serialize_xml
+    by_lower = {name.lower(): name for name in parts}
+    removed = set()
+    rels_name = by_lower.get('xl/_rels/workbook.xml.rels')
+    if rels_name:
+        try:
+            relations = ET.fromstring(parts[rels_name])
+            rels_changed = False
+            for item in list(relations):
+                if (item.get('Type') or '').endswith('/calcChain'):
+                    target = resolve('xl/workbook.xml', (item.get('Target') or '').replace('\\', '/'))
+                    actual = by_lower.get(target.lower())
+                    if actual:
+                        parts.pop(actual, None)
+                        removed.add(actual.lower())
+                    relations.remove(item)
+                    rels_changed = True
+            if rels_changed:
+                parts[rels_name] = serialize_xml(relations, parts[rels_name])
+        except (ET.ParseError, KeyError):
+            pass
+    chain_name = by_lower.get('xl/calcchain.xml')
+    if chain_name:
+        parts.pop(chain_name, None)
+        removed.add(chain_name.lower())
+    if not removed:
+        return
+    ct_name = by_lower.get('[content_types].xml')
+    if ct_name:
+        try:
+            types = ET.fromstring(parts[ct_name])
+            ct_changed = False
+            for item in list(types):
+                if item.tag.endswith('Override') and (item.get('PartName') or '').lstrip('/').lower() in removed:
+                    types.remove(item)
+                    ct_changed = True
+            if ct_changed:
+                parts[ct_name] = serialize_xml(types, parts[ct_name])
+        except (ET.ParseError, KeyError):
+            pass
+    book_name = by_lower.get('xl/workbook.xml')
+    if book_name:
+        try:
+            wb_ns = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+            book = ET.fromstring(parts[book_name])
+            calc = book.find(wb_ns + 'calcPr')
+            if calc is None:
+                calc = ET.Element(wb_ns + 'calcPr')
+                ext = book.find(wb_ns + 'extLst')
+                book.insert(list(book).index(ext) if ext is not None else len(book), calc)
+            calc.set('fullCalcOnLoad', '1')
+            parts[book_name] = serialize_xml(book, parts[book_name])
+        except (ET.ParseError, KeyError):
+            pass
+
+
 def _lossless_values(content, edits, workbook):
     """Patch cell XML without resaving drawings, styles, charts or extensions.
 
@@ -1379,11 +1448,14 @@ def _lossless_values(content, edits, workbook):
         for edit in edits:
             grouped.setdefault(edit['sheet'], {})[(edit['row'], edit['col'])] = edit
         changed = {paths[name]: _patch_sheet_xml(original.read(paths[name]), list(items.values()), workbook[name]) for name, items in grouped.items()}
+        parts = {info.filename: (changed[info.filename] if info.filename in changed else original.read(info.filename))
+                 for info in original.infolist()}
+        _drop_calc_chain_parts(parts)
         with ZipFile(output, 'w') as result:
             result.comment = original.comment
             for info in original.infolist():
-                payload = changed.get(info.filename)
-                result.writestr(info, original.read(info.filename) if payload is None else payload)
+                if info.filename in parts:
+                    result.writestr(info, parts[info.filename])
     return output.getvalue()
 
 
@@ -1453,7 +1525,9 @@ def _lossless_structural(content, operations, edits, workbook):
             old_xml = original.read(old_paths[name]).decode('utf-8')
             new_xml = generated.read(new_paths[name]).decode('utf-8')
             clone_layout = any(item.get('sheet') == name and item.get('copy_from') is not None for item in operations)
-            for tag in (('sheetData', 'dimension', 'cols', 'mergeCells') if clone_layout else ('sheetData', 'dimension')):
+            has_ops = any(item.get('sheet') == name for item in operations)
+            tags = ('sheetData', 'dimension', 'cols', 'mergeCells') if clone_layout else (('sheetData', 'dimension', 'mergeCells') if has_ops else ('sheetData', 'dimension'))
+            for tag in tags:
                 pattern = r'<(?P<tag>' + _XML_PREFIX + tag + r')\b[^>]*(?:\s*/>|>.*?</(?P=tag)\s*>)'
                 replacement = re.search(pattern, new_xml, re.S)
                 if replacement:
@@ -1467,18 +1541,25 @@ def _lossless_structural(content, operations, edits, workbook):
                         if point:
                             old_xml = old_xml[:point.start()] + fragment + old_xml[point.start():]
             changed[old_paths[name]] = old_xml.encode('utf-8')
-        old_names = set(original.namelist())
-        new_names = set(generated.namelist())
-        if 'xl/styles.xml' in old_names and 'xl/styles.xml' in new_names:
-            changed['xl/styles.xml'] = _extend_styles(original.read('xl/styles.xml'), generated.read('xl/styles.xml'))
-        elif 'xl/styles.xml' in new_names:
-            changed['xl/styles.xml'] = generated.read('xl/styles.xml')
+        old_by_lower = {n.lower(): n for n in original.namelist()}
+        new_by_lower = {n.lower(): n for n in generated.namelist()}
+        old_styles_name = old_by_lower.get('xl/styles.xml')
+        new_styles_name = new_by_lower.get('xl/styles.xml')
+        if old_styles_name and new_styles_name:
+            changed[old_styles_name] = _extend_styles(original.read(old_styles_name), generated.read(new_styles_name))
+        elif new_styles_name:
+            changed['xl/styles.xml'] = generated.read(new_styles_name)
+        parts = {info.filename: changed.get(info.filename, original.read(info.filename)) for info in original.infolist()}
+        if 'xl/styles.xml' in changed and not old_styles_name:
+            parts['xl/styles.xml'] = changed['xl/styles.xml']
+        _drop_calc_chain_parts(parts)
         with ZipFile(output, 'w') as target:
             target.comment = original.comment
             for info in original.infolist():
-                target.writestr(info, changed.get(info.filename, original.read(info.filename)))
-            if 'xl/styles.xml' in changed and 'xl/styles.xml' not in old_names:
-                target.writestr('xl/styles.xml', changed['xl/styles.xml'])
+                if info.filename in parts:
+                    target.writestr(info, parts[info.filename])
+            if 'xl/styles.xml' in parts and not old_styles_name:
+                target.writestr('xl/styles.xml', parts['xl/styles.xml'])
     return output.getvalue()
 
 
@@ -1556,6 +1637,23 @@ def edited_document(content, edits, operations, *, compare_previous=False, inclu
                 for row, style in source_cells.items():
                     sheet.cell(row, index)._style = style
                 if source_width is not None:
+                    # Split any multi-column span overlapping index so Excel never sees overlapping <col> definitions.
+                    for col_key, existing_dim in list(sheet.column_dimensions.items()):
+                        c_min = existing_dim.min or column_index_from_string(col_key)
+                        c_max = existing_dim.max or c_min
+                        if c_min <= index <= c_max and c_min != c_max:
+                            orig_dim = copy(existing_dim)
+                            del sheet.column_dimensions[col_key]
+                            if c_min < index:
+                                left = copy(orig_dim)
+                                left.min, left.max = c_min, index - 1
+                                left.index = get_column_letter(c_min)
+                                sheet.column_dimensions[left.index] = left
+                            if c_max > index:
+                                right = copy(orig_dim)
+                                right.min, right.max = index + 1, c_max
+                                right.index = get_column_letter(index + 1)
+                                sheet.column_dimensions[right.index] = right
                     dimension = sheet.column_dimensions[get_column_letter(index)]
                     dimension.min = dimension.max = index
                     dimension.width = source_width

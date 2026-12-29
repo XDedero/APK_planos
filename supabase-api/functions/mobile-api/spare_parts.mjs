@@ -1,4 +1,6 @@
 /** Spare parts inventory, atomic stock consumption and low-stock alerts. */
+import {deleteNotificationsSafe} from './tenant_cleanup.mjs';
+
 const dates = "to_char(now() AT TIME ZONE 'America/Santiago','YYYY-MM-DD')";
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 export const MAX_PART_QUANTITY = 100000;
@@ -175,6 +177,8 @@ export function createSpareParts({db, q, table, tenant, requireValue: check, inb
         merged.set(partId, 0);
       }
       merged.set(partId, merged.get(partId) + qty);
+      check(merged.get(partId) <= MAX_PART_QUANTITY,
+        `La cantidad por repuesto debe estar entre 1 y ${MAX_PART_QUANTITY}.`);
     }
     return order.map(id => ({spare_part_id: id, quantity: merged.get(id)}));
   }
@@ -228,9 +232,20 @@ export function createSpareParts({db, q, table, tenant, requireValue: check, inb
           await query(tx, `UPDATE ${model(user, 'sparepart')} SET low_stock_alert_active=true WHERE id=$1`, [part.id]);
           part.low_stock_alert_active = true;
         }
-      } else if (part.low_stock_alert_active) {
-        await query(tx, `UPDATE ${model(user, 'sparepart')} SET low_stock_alert_active=false WHERE id=$1`, [part.id]);
-        part.low_stock_alert_active = false;
+      } else {
+        if (await hasNoticeSparePartColumn(user, tx)) {
+          const removed = await deleteNotificationsSafe(
+            tx || {unsafe: q}, table, tenant(user),
+            "kind='low_stock' AND spare_part_id=$1",
+            [part.id],
+            {returning: 'recipient_id'},
+          );
+          for (const row of (removed || [])) if (row?.recipient_id) touched.add(row.recipient_id);
+        }
+        if (part.low_stock_alert_active) {
+          await query(tx, `UPDATE ${model(user, 'sparepart')} SET low_stock_alert_active=false WHERE id=$1`, [part.id]);
+          part.low_stock_alert_active = false;
+        }
       }
     }
     if (touched.size && inbox?.touch) {
@@ -514,6 +529,15 @@ export function createSpareParts({db, q, table, tenant, requireValue: check, inb
           await tx.unsafe(`UPDATE ${model(user, 'maintenancepartusage')} SET spare_part_id=NULL WHERE spare_part_id=$1`, [partId]);
         }
         if (await hasNoticeSparePartColumn(user, tx)) {
+          const removedAlerts = await deleteNotificationsSafe(
+            tx, table, tenant(user),
+            "kind='low_stock' AND spare_part_id=$1",
+            [partId],
+            {returning: 'recipient_id'},
+          );
+          if (removedAlerts?.length && inbox?.touch) {
+            await inbox.touch(user, removedAlerts.map(r => r.recipient_id).filter(Boolean), tx);
+          }
           await tx.unsafe(`UPDATE ${model(user, 'maintenancenotification')} SET spare_part_id=NULL WHERE spare_part_id=$1`, [partId]);
         }
         const removed = await tx.unsafe(`DELETE FROM ${model(user, 'sparepart')} WHERE id=$1 RETURNING id`, [partId]);

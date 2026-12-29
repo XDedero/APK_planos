@@ -78,6 +78,9 @@ def prepare_item(item, user_pk=None, *, is_admin=False):
         repair.setdefault('pk', repair['id'])
         repair['assigned_by_id'] = user_pk if repair.get('assigned_by_me') else None
         repair.setdefault('active_parts', [])
+        evidence = repair.get('evidence') or []
+        repair['repair_photos'] = [photo for photo in evidence if not photo.get('maintenance')]
+        repair['maintenance_photos'] = [photo for photo in evidence if photo.get('maintenance')]
         item['can_review_repair'] = bool(repair.get('can_review_me') or repair.get('assigned_by_me'))
         if 'can_decline_repair' in item:
             item['can_decline_repair'] = bool(item['can_decline_repair'])
@@ -89,9 +92,12 @@ def prepare_item(item, user_pk=None, *, is_admin=False):
                 is_admin and item.get('kind') == 'repair'
                 and not repair.get('assigned_by_me') and repair.get('status') != 'done'
             )
-    if item.get('kind') == 'defect' and not item.get('button_deleted'):
-        item['can_dismiss'] = False
     item['can_confirm_defect'] = bool(item.get('can_confirm_defect'))
+    if item.get('kind') == 'defect' and not item.get('button_deleted'):
+        item['dismissible'] = not item['can_confirm_defect']
+        item['can_dismiss'] = item['dismissible']
+    else:
+        item['dismissible'] = bool(item.get('dismissible', item.get('can_dismiss')))
     try:
         item['get_kind_display'] = MaintenanceNotification.Kind(item['kind']).label
     except ValueError:
@@ -593,11 +599,13 @@ def dismiss(request, identifier):
     target_id = str(identifier)
     cached = read_local_inbox()
     for item in cached.get('items', []):
-        if str(item.get('pk')) == target_id and (
-            item.get('can_dismiss') is False
-            or (item.get('kind') == 'defect' and not item.get('button_deleted'))
-        ):
-            return JsonResponse({'error': 'Esta notificación no se puede quitar.'}, status=404)
+        if str(item.get('pk')) == target_id:
+            if item.get('kind') == 'defect' and not item.get('button_deleted'):
+                dismissible = bool(item.get('dismissible', not item.get('can_confirm_defect')))
+            else:
+                dismissible = bool(item.get('dismissible', item.get('can_dismiss', True)))
+            if not dismissible:
+                return JsonResponse({'error': 'Esta notificación no se puede quitar.'}, status=404)
     remove_local_notice(identifier)
     entity = 'dismiss:' + target_id
     with transaction.atomic():

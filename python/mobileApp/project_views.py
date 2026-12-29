@@ -740,7 +740,12 @@ def save_project(request, kind, plan_id):
             saved, layout_changed = persist_project(kind, plan, request.user, check_conflict=bool(working is not None or offline_sync))
             from django.db.models import F
             from .models import LivePlanState
-            LivePlanState.objects.filter(**{'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': plan.pk}).update(
+            live_target = {'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': plan.pk}
+            if working is not None or layout_changed:
+                LivePlanState.objects.filter(**live_target).update(
+                    revision=F('revision') + 1,
+                )
+            LivePlanState.objects.filter(**live_target).update(
                 archived_revision=F('revision'),
             )
             if working:
@@ -909,12 +914,17 @@ def download_project(request, kind, plan_id):
 
     plan = get_plan(kind, plan_id)
     try:
+        from .plan_workbook import markers as plan_markers, materialize_button_sources
+        if plan_markers(plan).filter(source_workbook__isnull=False).exists():
+            with transaction.atomic():
+                materialize_button_sources(plan, request.user)
         archive = export_project(kind, plan)
-        target = {'pdf_plan' if kind == 'pdf' else 'cad_plan': plan.draft_of_id or plan.pk}
-        SavedProject.objects.filter(**target).update(
-            name=plan.name,
-            content=write_content(archive, 'planproj'),
-        )
+        if not getattr(plan, 'draft_of_id', None):
+            target = {'pdf_plan' if kind == 'pdf' else 'cad_plan': plan.pk}
+            SavedProject.objects.filter(**target).update(
+                name=plan.name,
+                content=write_content(archive, 'planproj'),
+            )
         return project_file(archive, plan.name)
     except (ValidationError, OSError) as exc:
         return error_response(exc)
@@ -931,6 +941,10 @@ def download_saved_project(request, saved_id):
         return error_response('Su rol no permite exportar este plano.', 403)
     try:
         kind = 'pdf' if saved.pdf_plan_id else 'dxf'
+        from .plan_workbook import markers as plan_markers, materialize_button_sources
+        if plan_markers(plan).filter(source_workbook__isnull=False).exists():
+            with transaction.atomic():
+                materialize_button_sources(plan, request.user)
         archive = export_project(kind, plan)
         SavedProject.objects.filter(pk=saved.pk).update(
             name=plan.name,
@@ -947,6 +961,8 @@ def upload_project(request):
     upload = request.FILES.get('file')
     if upload is None:
         return error_response('Seleccione un archivo de proyecto .planproj.')
+    publish = capabilities(request.user)['can_save_pdf_plan']
+    plan = None
     try:
         from .cloud_projects import CloudUnavailable
         from .models import LivePlanState
@@ -959,10 +975,25 @@ def upload_project(request):
                 **({'pdf_plan': plan} if kind == 'pdf' else {'cad_plan': plan}),
                 defaults={'revision': 1, 'archived_revision': 1},
             )
-            persist_project(kind, plan, request.user, live=True)
+            if publish:
+                persist_project(kind, plan, request.user, live=True)
+                if kind == 'pdf':
+                    from .maintenance_reports import refresh_button_inboxes
+                    for marker in plan.markers.exclude(maintenance_key__isnull=True):
+                        refresh_button_inboxes(marker)
     except (CloudUnavailable, OSError):
+        if plan is not None and plan.source:
+            try:
+                plan.source.delete(save=False)
+            except Exception:
+                pass
         return error_response('No se pudo almacenar el proyecto en este momento. Intente nuevamente.', status=503)
     except ValidationError as exc:
+        if plan is not None and plan.source:
+            try:
+                plan.source.delete(save=False)
+            except Exception:
+                pass
         return error_response(exc)
     from .views import plan_data
     return JsonResponse({'kind': kind, 'plan': pdf_data(plan) if kind == 'pdf' else plan_data(plan, detail=True)}, status=201)

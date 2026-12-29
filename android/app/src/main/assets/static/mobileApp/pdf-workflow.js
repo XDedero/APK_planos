@@ -58,6 +58,8 @@
         onSaved(workbook) {
             window.dispatchEvent(new CustomEvent('workbook-saved', { detail: workbook }));
             if (!plan) return;
+            if (plan.workbook?.id === workbook.id) plan.workbook.revision = workbook.revision;
+            if (plan.listing?.id === workbook.id) plan.listing.revision = workbook.revision;
             for (const marker of plan.markers) {
                 if (marker.workbook?.id === workbook.id) {
                     const previous = marker.workbook;
@@ -440,7 +442,7 @@
             if (currentRevision !== revision || !appState.user) return;
             if (result.marker) {
                 const index = plan.markers.findIndex((item) => item.id === marker.id);
-                plan.markers[index] = result.marker;
+                if (index >= 0) plan.markers[index] = result.marker;
             }
             if (result.deleted) {
                 plan.markers = plan.markers.filter((item) => item.id !== marker.id);
@@ -663,13 +665,27 @@
             const source = nextPlan._localSourceFile || await sourcePromise;
             if (currentRevision !== revision) return;
             const loaded = await viewer.load(nextPlan.source_url, nextPlan.markers, samePdf ? page : 1, source, nextPlan.source_revision || '');
-            if (currentRevision !== revision || !loaded) return;
+            if (currentRevision !== revision || !loaded) {
+                if (currentRevision === revision) {
+                    byId('pdfPlanSection').hidden = true;
+                    window.projectWorkspace?.deactivate('pdf');
+                }
+                return false;
+            }
             updateMarkers();
             activateProject();
             if (!plan._fromOfflineCache) window.projectWorkspace?.keepOnDevice?.(plan, nextPlan._localSourceFile);
             status(plan.workbook_error || 'Plano listo. Puede recorrer sus páginas y añadir botones.');
             clearError();
             return true;
+        } catch (error) {
+            if (currentRevision === revision) {
+                byId('pdfPlanSection').hidden = true;
+                window.projectWorkspace?.deactivate('pdf');
+                plan = null;
+                showError(error);
+            }
+            return false;
         } finally { if (currentRevision === revision) setBusy(false); }
     }
 
@@ -680,6 +696,7 @@
         closeAreaControls();
         hideDialog();
         if (closeEditor) editor.close(true);
+        editor.clearCache?.();
         viewer.clear();
         plan = null;
         selectedId = null;
@@ -959,6 +976,7 @@
             try {
                 const updated = await post(plan.update_url, { name });
                 plan.name = updated.name;
+                window.projectWorkspace?.dirty();
             } catch (error) {
                 if (!plan?.is_draft || !window.relOffline?.projectUnavailable?.(error)) throw error;
                 const cleaned = name.trim();

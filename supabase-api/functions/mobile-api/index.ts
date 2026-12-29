@@ -462,6 +462,7 @@ async function projectEditGrant(user:any,key:string,owner:string) {
   const [grant]=await q(`SELECT to_jsonb(g)->>'level' AS level,to_jsonb(g)->>'sector_id' AS sector_id
     FROM ${table(tenant(user),'mobileApp_planeditgrant')} g WHERE user_id=$1 AND cloud_key=$2`,[uid,key]);
   if(grant?.level==='sector') return {level:'sector',sector_id:grant.sector_id||''};
+  if(grant?.level==='add') return {level:'add',sector_id:''};
   const level=user.role==='administrator' || grant?.level==='full' ? 'full' : grant ? 'add' : null;
   return {level,sector_id:''};
 }
@@ -581,11 +582,18 @@ async function editGrants(user:any,id:string,req:Request) {
     const entries=byLevel?value.grants:Array.isArray(value.user_ids)?value.user_ids.map((user_id:any)=>({user_id,level:'add'})):null;
     requireValue(Array.isArray(entries)&&entries.length<=1000,'Seleccione una lista válida de usuarios.');
     const requested=new Map<string,{level:string,sector_id:string}>();
+    const preservedOrphans=new Set<string>();
     for(const entry of entries) {
       const uid=String(entry?.user_id);
       const level=entry?.level;
       requireValue(!viewerIds.has(uid),'No se pueden otorgar permisos a usuarios visualizadores.');
-      requireValue(Number.isSafeInteger(entry?.user_id)&&permitted.has(uid)&&!requested.has(uid)&&allowedLevels.includes(level),
+      requireValue(Number.isSafeInteger(entry?.user_id)&&permitted.has(uid)&&!requested.has(uid)&&!preservedOrphans.has(uid),
+        'Solo puedes autorizar trabajadores o administradores activos de tu empresa con un nivel válido.');
+      if(isFullManager && level==='__deleted_sector__') {
+        preservedOrphans.add(uid);
+        continue;
+      }
+      requireValue(allowedLevels.includes(level),
         'Solo puedes autorizar trabajadores o administradores activos de tu empresa con un nivel válido.');
       const sectorId=level==='sector'?entry.sector_id:'';
       requireValue(level!=='sector'||(supportsSectors&&manageableSectors.has(sectorId)), 'Seleccione un sector publicado del plano.');
@@ -613,6 +621,9 @@ async function editGrants(user:any,id:string,req:Request) {
       };
       if(isFullManager) {
         for(const grant of previous) {
+          if(preservedOrphans.has(grant.user_id) && grant.level==='sector') {
+            requested.set(grant.user_id,{level:grant.level,sector_id:grant.sector_id});
+          }
           if(!byLevel && requested.has(grant.user_id)) requested.set(grant.user_id,{level:grant.level,sector_id:grant.sector_id});
           const next=requested.get(grant.user_id);
           if(!next || rank[next.level]<rank[grant.level] || (next.level==='sector' && next.sector_id!==grant.sector_id))

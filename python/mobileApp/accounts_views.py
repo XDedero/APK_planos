@@ -227,6 +227,8 @@ def manage_user(request):
                 invalidate_user_sessions(user.pk)
                 user.delete()
                 return JsonResponse({'deleted': True})
+            if not user.is_active:
+                raise ValidationError('Esta cuenta está desactivada y no se puede editar.')
             profile = getattr(user, 'app_profile', None)
             if profile is None:
                 profile = UserProfile(user=user, rut=next_test_rut(), rut_is_test=True, role=previous_role)
@@ -275,6 +277,13 @@ def manage_user(request):
                     user.user_permissions.add(permission)
                 else:
                     user.user_permissions.remove(permission)
+                if role == 'viewer':
+                    from .maintenance_alerts import ACTION_KINDS, touch_inboxes
+                    from .models import MaintenanceNotification
+                    MaintenanceNotification.objects.filter(
+                        recipient=user, kind__in=ACTION_KINDS, button_deleted=False,
+                    ).delete()
+                    touch_inboxes([user.pk])
             if changed_role or password is not None:
                 invalidate_user_sessions(user.pk)
         return JsonResponse({'user': user_data(user), 'requires_login': changed_role or password is not None,

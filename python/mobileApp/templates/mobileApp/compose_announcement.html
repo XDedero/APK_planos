@@ -1,6 +1,6 @@
 {% load static %}
 <!doctype html>
-<html lang="es-CL">
+<html lang="es-CL"{% if company_theme %} data-company-themed{% endif %}>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -55,6 +55,7 @@
   all.addEventListener('change', syncRecipients);
   syncRecipients();
   form.addEventListener('submit', () => { form.querySelector('button[type="submit"]').disabled = true; });
+  window.addEventListener('pageshow', () => { form.querySelector('button[type="submit"]').disabled = false; });
 </script>
 </body>
 </html>

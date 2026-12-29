@@ -300,6 +300,15 @@ def list_pdf_plans(request):
                                   for plan in plans]})
 
 
+def _safe_upload_name(raw_name):
+    name = str(raw_name or 'archivo').strip()
+    if len(name) <= 255:
+        return name
+    stem = Path(name).stem
+    suffix = Path(name).suffix[:32]
+    return (stem[:255 - len(suffix)] + suffix)[:255]
+
+
 @require_POST
 @api_permissions()
 def import_pdf(request):
@@ -337,14 +346,17 @@ def import_pdf(request):
     from .models import LivePlanState
     from .project_views import persist_project
 
-    plan = PdfPlan(name=upload.name, size=upload.size, imported_by=request.user,
+    safe_name = _safe_upload_name(upload.name)
+    plan = PdfPlan(name=safe_name, size=upload.size, imported_by=request.user,
                    owner_username=request.user.get_username(), pages=pages, auto_save=True)
+    publish = capabilities(request.user)['can_save_pdf_plan']
     try:
         with transaction.atomic():
-            plan.source.save(upload.name, upload, save=False)
+            plan.source.save(safe_name, upload, save=False)
             plan.save()
             LivePlanState.objects.get_or_create(pdf_plan=plan, defaults={'revision': 1, 'archived_revision': 1})
-            persist_project('pdf', plan, request.user, live=True)
+            if publish:
+                persist_project('pdf', plan, request.user, live=True)
     except (CloudUnavailable, OSError):
         if plan.source:
             try:
@@ -409,16 +421,16 @@ def validated_marker(plan, data, *, partial=False):
     if 'area_radius_x' in data:
         rx = data['area_radius_x']
         if rx is not None and rx != '':
-            if type(rx) not in (int, float) or not math.isfinite(rx) or rx <= 0:
-                raise ValidationError('El radio horizontal debe ser un número positivo.')
+            if type(rx) not in (int, float) or not math.isfinite(rx) or not 0 < rx <= 1:
+                raise ValidationError('El radio horizontal debe ser un número entre 0 y 1.')
             values['area_radius_x'] = float(rx)
         else:
             values['area_radius_x'] = None
     if 'area_radius_y' in data:
         ry = data['area_radius_y']
         if ry is not None and ry != '':
-            if type(ry) not in (int, float) or not math.isfinite(ry) or ry <= 0:
-                raise ValidationError('El radio vertical debe ser un número positivo.')
+            if type(ry) not in (int, float) or not math.isfinite(ry) or not 0 < ry <= 1:
+                raise ValidationError('El radio vertical debe ser un número entre 0 y 1.')
             values['area_radius_y'] = float(ry)
         else:
             values['area_radius_y'] = None
@@ -453,6 +465,8 @@ def create_marker(request, plan_id):
                 from .maintenance_reports import refresh_button_inboxes
                 refresh_button_inboxes(marker, created=True)
     except SectorPermissionDenied as exc:
+        return error_response(exc, status=403)
+    except PermissionError as exc:
         return error_response(exc, status=403)
     except ValidationError as exc:
         return error_response(exc, status=409 if isinstance(exc, WorkbookConflict) else 400)
@@ -493,6 +507,8 @@ def update_marker(request, marker_id):
                 setattr(marker, key, value)
             if values:
                 marker.save(update_fields=list(values))
+    except PermissionError as exc:
+        return error_response(exc, status=403)
     except ValidationError as exc:
         return error_response(exc)
     return JsonResponse({'marker': marker_data(marker)})
@@ -502,10 +518,10 @@ def update_marker(request, marker_id):
 @api_permissions()
 @transaction.atomic
 def delete_marker(request, marker_id):
-    if not capabilities(request.user)['can_delete_pdf_marker']:
+    marker = get_object_or_404(PdfMarker.objects.select_for_update().select_related('plan'), pk=marker_id)
+    if not capabilities(request.user, marker.plan)['can_delete_pdf_marker']:
         return error_response('No tiene permiso para eliminar botones de este plano.', status=403)
     from .maintenance_reports import archive_deleted_button
-    marker = get_object_or_404(PdfMarker.objects.select_for_update(), pk=marker_id)
     archive_deleted_button(marker)
     marker.delete()
     return JsonResponse({'deleted': True})
@@ -527,7 +543,7 @@ def uploaded_document(upload, user):
     validate_excel(upload)
     from .workbook_service import sanitize_col_level
     content = sanitize_col_level(upload.read())
-    return WorkbookDocument.objects.create(name=upload.name, content=content, updated_by=user)
+    return WorkbookDocument.objects.create(name=_safe_upload_name(upload.name), content=content, updated_by=user)
 
 
 @require_POST
@@ -600,6 +616,8 @@ def assign_marker_workbook(request, marker_id):
         if preview is not None:
             return JsonResponse(preview)
         return JsonResponse({'marker': marker_data(marker), **workspace_data(marker.plan, request.user)})
+    except PermissionError as exc:
+        return error_response(exc, status=403)
     except ValidationError as exc:
         return error_response(exc, status=409 if isinstance(exc, WorkbookConflict) else 400)
 
@@ -663,7 +681,10 @@ def workbook_cells(request, workbook_id):
 @require_POST
 @api_permissions()
 def workbook_save(request, workbook_id):
-    if not capabilities(request.user)['can_change_excel']:
+    from .authorization import workbook_plans
+    initial_doc = get_object_or_404(WorkbookDocument, pk=workbook_id)
+    plans = workbook_plans(initial_doc)
+    if not capabilities(request.user, plans[0] if plans else None)['can_change_excel']:
         return error_response('No tiene permiso para modificar el contenido del Excel.', status=403)
     try:
         data = json_body(request)
@@ -673,7 +694,7 @@ def workbook_save(request, workbook_id):
         for attempt in range(2):
             # Read/transform outside the transaction; the conditional UPDATE prevents
             # stale writes even on SQLite, whose SELECT FOR UPDATE is a no-op.
-            document = get_object_or_404(WorkbookDocument, pk=workbook_id)
+            document = initial_doc if attempt == 0 else get_object_or_404(WorkbookDocument, pk=workbook_id)
             if SavedMotor.objects.filter(workbook_id=document.pk).exists():
                 return error_response('Los motores guardados son registros originales. Asigne una copia a un botón para editar sus datos.', status=403)
             rebase = document.revision != revision
@@ -714,9 +735,11 @@ def workbook_save(request, workbook_id):
             on_workbook_saved(WorkbookDocument, document, created=False)
         except Exception:
             pass
+        save_context = data.get('context')
+        target_sheet = None if save_context == 'plan' else data.get('sheet')
         result = workbook_data(
-            document, user=request.user, sheet_name=data.get('sheet'),
-            context=data.get('context'), preferred_sheet=data.get('sheet'),
+            document, user=request.user, sheet_name=target_sheet,
+            context=save_context, preferred_sheet=data.get('sheet'),
             include_initial_tile=True,
         )
         return JsonResponse(result)

@@ -419,7 +419,11 @@
     async function saveDetails(finish = true) {
         const context = current;
         if (!context?.editing) return;
-        if (context.saving) { context.repeatSave = true; return; }
+        if (context.saving) {
+            context.repeatSave = true;
+            if (finish) context.pendingFinish = true;
+            return;
+        }
         const data = {};
         if (context.mode === 'name') data.name = byId('Name').value;
         if (context.mode === 'appearance') data.color = byId('CustomColor').checked ? byId('Color').value : '';
@@ -443,6 +447,12 @@
             const result = await request(context.button.details_url, data);
             if (!isCurrent(context)) return;
             context.data = result;
+            if (!finish && context.mode === 'description' && Array.isArray(result.descriptions) && Array.isArray(context.draft)) {
+                context.draft = context.draft.map((row, index) => {
+                    const matched = result.descriptions[index];
+                    return matched && matched.key === row.key ? { ...row, id: matched.id } : row;
+                });
+            }
             context.editing = !finish;
             context.options.onSaved(result.button);
             status('Cambios guardados.');
@@ -451,7 +461,15 @@
             context.saving = false;
             if (isCurrent(context)) {
                 if (finish) render(context);
-                if (context.repeatSave) { context.repeatSave = false; if (context.mode !== 'maintenance' && isLiveAutoSave()) saveDetails(false); }
+                if (context.repeatSave) {
+                    const nextFinish = Boolean(context.pendingFinish);
+                    context.repeatSave = false;
+                    context.pendingFinish = false;
+                    if (nextFinish || (context.mode !== 'maintenance' && isLiveAutoSave())) {
+                        saveDetails(nextFinish);
+                        return;
+                    }
+                }
                 if (!context.editing && ['name', 'appearance'].includes(context.mode)) modal.hide();
             }
         }

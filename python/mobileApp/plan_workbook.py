@@ -507,8 +507,11 @@ def stage_piece_source(marker, user, piece_id):
         raise ValidationError('El catálogo supera el máximo de 100 MB para la copia del botón.')
     mapping, origins = {chosen: catalog_entry(selected)}, {chosen: selected.uuid}
     for record in records.exclude(pk=selected.pk).order_by('name_key', 'id').iterator(chunk_size=20):
-        source = bytes(record.workbook.content)
-        content, title = append_sheet(content, source, sheet_names(source)[0], catalog_title(record))
+        try:
+            source = bytes(record.workbook.content)
+            content, title = append_sheet(content, source, sheet_names(source)[0], catalog_title(record))
+        except (OSError, ValidationError):
+            continue
         mapping[title] = catalog_entry(record)
         origins[title] = record.uuid
         if len(content) > MAX_WORKBOOK_BYTES:
@@ -579,29 +582,35 @@ def materialize_button_sources(plan, user):
             working_content = remove_sheet(working_content, old)
             active_names.discard(old)
             obsolete_names.add(old)
+            if not marker.piece_source and title != old and old not in active_names:
+                working_content, title = rename_sheet(working_content, title, old)
+                active_names.add(title)
         if title not in created_names:
             created_names.append(title)
+        marker_origin = source.origin_uuid or read_sheet_origins(source.content).get(name)
         marker.workbook = document
         marker.sheet_name = title
         marker.source_output = title
         marker.source_revision = source.revision
         if isinstance(marker, Motor):
             marker.excel_sheets = [title] if title else []
-        updated_markers.append(marker)
+        updated_markers.append((marker, marker_origin))
     if not updated_markers:
         return False
     store(document, working_content, user)
     if obsolete_names:
         document.plan_sheets.filter(name__in=obsolete_names).delete()
     existing_rows = set(document.plan_sheets.values_list('name', flat=True))
+    origin_by_title = {title: origin for m, origin in updated_markers for title in (m.sheet_name,) if origin}
     PlanWorkbookSheet.objects.bulk_create([
-        PlanWorkbookSheet(workbook=document, name=title, created_by=user)
+        PlanWorkbookSheet(workbook=document, name=title, origin_uuid=origin_by_title.get(title), created_by=user)
         for title in created_names if title not in existing_rows
     ])
     fields = ['workbook', 'sheet_name', 'source_output', 'source_revision']
-    if isinstance(updated_markers[0], Motor):
+    updated_objs = [m for m, _ in updated_markers]
+    if isinstance(updated_objs[0], Motor):
         fields.append('excel_sheets')
-    markers(plan).bulk_update(updated_markers, fields)
+    markers(plan).bulk_update(updated_objs, fields)
     return True
 
 
@@ -790,8 +799,18 @@ def assign_marker(marker, user, data=None, upload=None):
         record = _append(document, record_motor.workbook.content, source_name, user,
             title=record_motor.name, origin=record_motor.uuid)
     elif data.get('workbook_id'):
+        from .authorization import can_access_plan, is_administrator, workbook_plans
         from .workbook_service import positive_integer
         source = get_object_or_404(WorkbookDocument, pk=positive_integer(data['workbook_id'], 'Excel'))
+        source_plans = workbook_plans(source)
+        if source_plans:
+            if not any(can_access_plan(user, p) for p in source_plans):
+                raise PermissionError('No tiene acceso al Excel seleccionado.')
+        elif (source.is_motor or source.plan_mode == 'source') and not (
+            is_administrator(user) or source.updated_by_id == user.pk
+            or SavedMotor.objects.filter(workbook=source).exists()
+        ):
+            raise PermissionError('No tiene acceso al Excel seleccionado.')
         names = sheet_names(source.content)
         candidate = source.plan_sheets.filter(is_listing=False).first() if source.plan_mode else None
         name = data.get('source_sheet') or (candidate.name if candidate else names[0])
@@ -899,8 +918,18 @@ def import_workbook(plan, filename, content, user, *, first_as_listing=False):
         PlanWorkbookSheet.objects.create(workbook=document, name=title, is_listing=True,
             is_primary=number == 1, listing_order=number, is_protected=row.is_protected, created_by=row.created_by)
         number += 1
+    stale_source_ids = [marker.source_workbook_id for marker in old_markers if marker.source_workbook_id]
     for marker in old_markers:
+        if marker.source_workbook_id:
+            marker.source_workbook = None
+            marker.source_sheet = marker.source_output = ''
+            marker.source_revision = None
+            marker.save(update_fields=['source_workbook', 'source_sheet', 'source_output', 'source_revision'])
         bind(marker, document, remap.get(marker.sheet_name, ''))
+    if stale_source_ids:
+        WorkbookDocument.objects.filter(
+            pk__in=stale_source_ids, plan_mode='source', markers__isnull=True, motors__isnull=True,
+        ).delete()
     plan.workbook = plan.listing = document
     plan.save(update_fields=['workbook', 'listing'])
     return document

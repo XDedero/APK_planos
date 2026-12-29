@@ -47,6 +47,73 @@
     return 'Procesando…';
   }
 
+  function progressLabelFor(form, submitter) {
+    if (submitter?.dataset?.actionProgressLabel) {
+      return submitter.dataset.actionProgressLabel;
+    }
+    const repairDecision = form.elements?.repair_decision?.value || '';
+    const maintenanceDecision = form.elements?.maintenance_decision?.value || '';
+    if (repairDecision) {
+      if (repairDecision === 'accept' && maintenanceDecision === 'accept') return 'Confirmando arreglo y mantención…';
+      if (repairDecision === 'accept' && maintenanceDecision === 'reject') return 'Confirmando revisión del arreglo…';
+      if (repairDecision === 'accept') return 'Confirmando arreglo…';
+      if (repairDecision === 'reject' && maintenanceDecision === 'accept') return 'Confirmando revisión del arreglo…';
+      if (repairDecision === 'reject') return 'Rechazando arreglo…';
+    }
+    return form.dataset?.actionProgressLabel || 'Procesando…';
+  }
+
+  function startNativeActionProgress(form, submitter) {
+    if (!form?.matches?.('[data-action-progress-form]') || typeof document.createElement !== 'function') {
+      return () => {};
+    }
+    form.querySelector?.('[data-action-progress]')?.remove?.();
+    const bar = document.createElement('div');
+    bar.className = 'inbox-action-progress';
+    if (bar.dataset) bar.dataset.actionProgress = '';
+    bar.setAttribute?.('role', 'status');
+    bar.setAttribute?.('aria-live', 'polite');
+
+    const head = document.createElement('div');
+    head.className = 'inbox-action-progress-head';
+
+    const label = document.createElement('span');
+    label.className = 'inbox-action-progress-label';
+    label.textContent = progressLabelFor(form, submitter);
+
+    const timer = document.createElement('span');
+    timer.className = 'inbox-action-progress-timer';
+    timer.textContent = '0,0 s';
+
+    const track = document.createElement('div');
+    track.className = 'inbox-action-progress-track';
+    track.setAttribute?.('aria-hidden', 'true');
+
+    const fill = document.createElement('span');
+    fill.className = 'inbox-action-progress-fill';
+
+    track.append?.(fill);
+    head.append?.(label, timer);
+    bar.append?.(head, track);
+    form.append?.(bar);
+
+    const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
+    const startedAt = nowMs();
+    const setInt = typeof setInterval === 'function' ? setInterval : null;
+    const clearInt = typeof clearInterval === 'function' ? clearInterval : null;
+    const intervalId = setInt
+      ? setInt(() => {
+        const seconds = Math.max(0, (nowMs() - startedAt) / 1000);
+        timer.textContent = `${seconds.toFixed(1).replace('.', ',')} s`;
+      }, 100)
+      : null;
+
+    return () => {
+      if (intervalId !== null && clearInt) clearInt(intervalId);
+      bar.remove?.();
+    };
+  }
+
   document.addEventListener('cancel', event => {
     const target = event.target;
     if (typeof HTMLDialogElement === 'function' && target instanceof HTMLDialogElement
@@ -576,6 +643,7 @@
       form.querySelector('[data-native-status]')?.remove();
       document.dispatchEvent(new CustomEvent('planos-inbox-submit-start'));
     }
+    const stopActionProgress = !isDismiss ? startNativeActionProgress(form, event.submitter) : () => {};
     try {
       const response = await fetch(form.action, {
         method: 'POST', body, headers: {'X-CSRFToken': body.get('csrfmiddlewaretoken') || ''},
@@ -658,6 +726,7 @@
         button.textContent = state.text;
       }
     } finally {
+      stopActionProgress();
       delete form.dataset.sending;
     }
   }, true);

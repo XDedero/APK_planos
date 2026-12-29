@@ -124,6 +124,9 @@ def auth_login(request):
 @require_POST
 @never_cache
 def auth_logout(request):
+    if request.session.session_key:
+        from .models import DevicePushSubscription
+        DevicePushSubscription.objects.filter(session_key=request.session.session_key).delete()
     django_logout(request)
     return JsonResponse(session_data(request))
 

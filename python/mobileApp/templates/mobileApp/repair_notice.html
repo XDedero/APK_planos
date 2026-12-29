@@ -12,7 +12,7 @@
     <button type="button" class="btn btn-primary btn-sm" data-open-dialog="report-{{ item.pk }}">Informar arreglo</button>
     <dialog id="report-{{ item.pk }}" class="repair-dialog" aria-labelledby="report-heading-{{ item.pk }}">
       <h3 id="report-heading-{{ item.pk }}" class="h5">Informar arreglo de {{ task.piece }}</h3>
-      <form method="post" enctype="multipart/form-data" action="{% url 'submit_repair' task.pk %}">
+      <form method="post" enctype="multipart/form-data" action="{% url 'submit_repair' task.pk %}" data-action-progress-form data-action-progress-label="Enviando arreglo a revisión…">
         {% csrf_token %}<input type="hidden" name="attempt" value="{{ task.attempt }}">
         <label class="d-block mb-2">Título del arreglo<input class="form-control" name="title" maxlength="120" required></label>
         {% now 'Y-m-d' as today %}
@@ -34,7 +34,7 @@
     </dialog>
   {% endif %}
   {% if item.can_decline_repair %}
-    <form class="d-inline" method="post" action="{% url 'decline_repair' task.pk %}">
+    <form class="d-inline" method="post" action="{% url 'decline_repair' task.pk %}" data-action-progress-form data-action-progress-label="Eliminando solicitud de arreglo…">
       {% csrf_token %}<button type="submit" class="btn btn-outline-danger btn-sm">Eliminar solicitud de arreglo</button>
     </form>
   {% endif %}
@@ -43,15 +43,15 @@
   <dialog id="review-{{ item.pk }}" class="repair-dialog" aria-labelledby="review-heading-{{ item.pk }}">
     <h3 id="review-heading-{{ item.pk }}" class="h5">Revisar arreglo de {{ task.piece }}</h3>
     <p class="small">{{ task.assignee_name }} · {{ task.performed_on|date:'d-m-Y' }}</p>
-    <form method="post" action="{% url 'review_repair' task.pk %}">
+    <form method="post" action="{% url 'review_repair' task.pk %}" data-action-progress-form data-action-progress-label="Confirmando revisión…">
       {% csrf_token %}<input type="hidden" name="attempt" value="{{ task.attempt }}">
       <fieldset class="mb-3">
         <legend class="h6">Arreglo · {{ task.title }}</legend>
         <p>{{ task.description|linebreaksbr }}</p>
-        {% for photo in task.evidence %}{% if not photo.maintenance %}
+        {% for photo in task.repair_photos %}
           <a class="d-inline-block mb-2" href="{% url 'repair_image' photo.pk %}"
              data-evidence-preview data-evidence-title="Imagen del arreglo · {{ task.piece }}">Ver imagen del arreglo</a>
-        {% endif %}{% endfor %}
+        {% endfor %}
         <label class="d-block">Decisión del arreglo
           <select class="form-select" name="repair_decision" required><option value="">Elegir</option><option value="accept">Aprobar arreglo</option><option value="reject">Rechazar arreglo</option></select>
         </label>
@@ -61,10 +61,10 @@
         <fieldset class="mb-3">
           <legend class="h6">Mantención general · {{ task.maintenance_title }}</legend>
           <p>{{ task.maintenance_description|linebreaksbr }}</p>
-          {% for photo in task.evidence %}{% if photo.maintenance %}
+          {% for photo in task.maintenance_photos %}
             <a class="d-block mb-2" href="{% url 'repair_image' photo.pk %}"
                data-evidence-preview data-evidence-title="Foto de mantención {{ forloop.counter }} · {{ task.button_name }}">Ver foto de mantención {{ forloop.counter }}</a>
-          {% endif %}{% endfor %}
+          {% endfor %}
           <label class="d-block">Decisión de la mantención
             <select class="form-select" name="maintenance_decision" required><option value="">Elegir</option><option value="accept">Aprobar mantención</option><option value="reject">Rechazar mantención</option></select>
           </label>

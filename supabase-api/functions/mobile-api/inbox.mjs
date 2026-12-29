@@ -61,6 +61,24 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     return null;
   }
 
+  async function buttonByName(user, planName, buttonLabel, tx) {
+    if (!planName || !buttonLabel) return null;
+    const models = [['pdf', 'pdfmarker', 'pdfplan', 'label']];
+    if (await hasTable(user, 'mobileApp_motor', tx) && await hasTable(user, 'mobileApp_plan', tx)) {
+      models.push(['dxf', 'motor', 'plan', 'name']);
+    }
+    for (const [kind, marker, plan, col] of models) {
+      const rows = await query(tx, `SELECT b.*, b.last_maintenance::text AS last_day, b.next_maintenance::text AS due_day,
+            p.name AS plan_name, p.imported_by_id, p.owner_username, p.id AS plan_pk, c.name AS category_name
+        FROM ${model(user, marker)} b JOIN ${model(user, plan)} p ON p.id=b.plan_id
+        LEFT JOIN ${model(user, 'buttoncategory')} c ON c.id=b.category_id
+        WHERE p.draft_of_id IS NULL AND p.name=$1 AND b.${col}=$2
+        ORDER BY b.id DESC LIMIT 1 ${tx ? 'FOR UPDATE OF b' : ''}`, [planName, buttonLabel]);
+      if (rows.length) return {...rows[0], kind, marker};
+    }
+    return null;
+  }
+
   const isPrimaryMember = member => Boolean(member && (member.primary || member.primary_administrator || member.username === 'company_owner'));
 
   async function activeMembers(user, tx) {
@@ -271,15 +289,20 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
       lastMaintenanceCheck.set(checkKey, entry);
     }
     const withCreatedAt = await hasCreatedAtColumn(user);
-    const pendingSql = user.role === 'administrator'
+    const hasRepairs = await hasRepairTables(user);
+    const pendingSql = ['administrator', 'worker'].includes(user.role)
       ? `coalesce((SELECT string_agg(sub.id::text, ',') FROM (SELECT id FROM ${model(user,'maintenancesubmission')} WHERE status='pending' ORDER BY id LIMIT 100) sub), '')`
+      : "''";
+    const repairSql = hasRepairs
+      ? `coalesce((SELECT count(DISTINCT r.id)::text || ':' || coalesce(max(r.attempt)::text,'') || ':' || count(DISTINCT r.id) FILTER (WHERE r.status='open')::text || ':' || count(DISTINCT r.id) FILTER (WHERE r.status='review')::text || ':' || count(DISTINCT r.id) FILTER (WHERE r.status='done')::text FROM ${model(user,'defectrepair')} r LEFT JOIN ${model(user,'maintenancenotification')} rn ON rn.repair_id=r.id WHERE r.assignee_id=$1 OR rn.recipient_id=$1), '')`
       : "''";
     const [row] = await q(`SELECT ${dates} AS day,
        coalesce((SELECT revision::text FROM ${model(user,'maintenanceinboxstate')} WHERE user_id=$1),'') AS revision,
        coalesce(stats.total, 0) AS total,
        coalesce(stats.latest_id::text, '') AS latest_id,
        coalesce(${withCreatedAt ? 'stats.latest_at::text' : "''"}, '') AS latest_at,
-       ${pendingSql} AS pending_sig
+       ${pendingSql} AS pending_sig,
+       ${repairSql} AS repair_sig
        FROM (
          SELECT count(*)::int AS total, max(n.id) AS latest_id${withCreatedAt ? ', max(n.created_at) AS latest_at' : ''}
          FROM ${model(user,'maintenancenotification')} n
@@ -289,7 +312,7 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     return [
       user.company_id, uid, user.role,
       String(row.total ?? 0), String(row.latest_id ?? ''), String(row.latest_at ?? ''), String(row.pending_sig ?? ''),
-      row.day, row.revision,
+      String(row.repair_sig ?? ''), row.day, row.revision,
     ].join(':');
   }
 
@@ -418,27 +441,36 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
           item.repair = repairTask;
           item.can_decline_repair = Boolean(row.kind === 'repair' && repairTask?.can_decline_me);
           item.can_dismiss = repairTask ? repairTask.status === 'done' : (row.button_deleted || !actions.includes(row.kind));
+          item.dismissible = Boolean(item.can_dismiss);
           if (repairTask?.maintenance_key && repairTask.status === 'open') {
             const currentBtn = await getButton(repairTask.maintenance_key);
             item.button_category_id = currentBtn?.category_id ? String(currentBtn.category_id) : '';
             item.button_category_name = currentBtn?.category_name || '';
           }
         } else {
-          item.can_dismiss = !(row.kind === 'defect' && !row.button_deleted) && (row.button_deleted || !actions.includes(row.kind));
-          if (row.kind === 'defect' && !row.button_deleted && user.role === 'administrator') {
-            if (user.primary_administrator) {
-              item.can_confirm_defect = true;
-            } else if (row.maintenance_key) {
-              const currentBtn = await getButton(row.maintenance_key);
-              if (currentBtn) {
-                const assigned = await getRoles(currentBtn);
-                item.can_confirm_defect = assigned.supervisors.some(member => String(member.id) === String(uid));
+          if (row.kind === 'defect' && !row.button_deleted) {
+            if (user.role === 'administrator') {
+              if (user.primary_administrator) {
+                item.can_confirm_defect = true;
+              } else if (row.maintenance_key) {
+                const currentBtn = await getButton(row.maintenance_key);
+                if (currentBtn) {
+                  const assigned = await getRoles(currentBtn);
+                  item.can_confirm_defect = assigned.supervisors.some(member => String(member.id) === String(uid));
+                } else {
+                  item.can_confirm_defect = true;
+                }
               } else {
                 item.can_confirm_defect = true;
               }
             } else {
-              item.can_confirm_defect = true;
+              item.can_confirm_defect = false;
             }
+            item.dismissible = !item.can_confirm_defect;
+            item.can_dismiss = item.dismissible;
+          } else {
+            item.can_dismiss = row.button_deleted || !actions.includes(row.kind);
+            item.dismissible = Boolean(item.can_dismiss);
           }
           if (row.kind === 'confirmed' && latest_date) {
             item.latest = {
@@ -586,6 +618,42 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
             [...args,type]);
           if(changed.length) await touch(user,[uid],tx);
         });
+      }
+    }
+    // Clean stale alert/retry notices for buttons that still exist (never touch orphan fixtures).
+    const activeNotices = await q(`SELECT id, maintenance_key::text AS maintenance_key,
+        last_maintenance::text AS last_maintenance, due_date::text AS due_date,
+        ((${dates})::date + 2)::text AS limit_day
+      FROM ${model(user,'maintenancenotification')}
+      WHERE recipient_id=$1 AND responsible_id=$1 AND kind IN ('alert','retry')
+        AND NOT button_deleted AND maintenance_key IS NOT NULL`, [uid]);
+    if (activeNotices?.length) {
+      const members = await activeMembers(user);
+      const staleIds = [];
+      const checkedButtons = new Map();
+      for (const notice of activeNotices) {
+        const key = String(notice.maintenance_key);
+        if (!checkedButtons.has(key)) {
+          checkedButtons.set(key, await button(user, key));
+        }
+        const currentBtn = checkedButtons.get(key);
+        if (!currentBtn) continue;
+        const assigned = await roles(user, currentBtn, null, members);
+        const isStillResponsible = assigned.responsible.some(member => String(member.id) === String(uid));
+        const sameDates = (notice.last_maintenance ?? null) === (currentBtn.last_day ?? null)
+          && (notice.due_date ?? null) === (currentBtn.due_day ?? null);
+        const outOfLead = !currentBtn.due_day || (notice.limit_day && String(currentBtn.due_day) > String(notice.limit_day));
+        if (!isStillResponsible || outOfLead || !sameDates) {
+          staleIds.push(notice.id);
+        }
+      }
+      if (staleIds.length) {
+        const runStale = async tx => {
+          await deleteNotificationsSafe(tx, table, tenant(user), 'id = ANY($1::bigint[])', [staleIds]);
+          await touch(user, [uid], tx);
+        };
+        if (db?.begin) await db.begin(runStale);
+        else await runStale({unsafe: q});
       }
     }
   }
@@ -922,7 +990,13 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
         if (spareParts) {
           await spareParts.confirmUsage(user, {submissionId: report.id}, tx);
         }
-        if (current.due_day && assigned.responsible.some(member=>String(member.id)===String(report.submitted_by_id))) {
+        const sameCycle = matches(current, report);
+        let dueSoonOrSame = sameCycle;
+        if (!dueSoonOrSame && current.due_day) {
+          const [limitRow] = await tx.unsafe(`SELECT ((${dates})::date + 2)::text AS limit_day`);
+          dueSoonOrSame = Boolean(limitRow?.limit_day && String(current.due_day) <= String(limitRow.limit_day));
+        }
+        if (current.due_day && dueSoonOrSame && assigned.responsible.some(member=>String(member.id)===String(report.submitted_by_id))) {
           await deleteNotificationsSafe(
             tx, table, tenant(user),
             "maintenance_key=$1 AND recipient_id=$2 AND NOT button_deleted AND kind IN ('alert','reminder','retry')",
@@ -944,17 +1018,36 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
 
   async function dismiss(user, uid, id) {
     const repairTables = await hasRepairTables(user);
+    const notices = model(user, 'maintenancenotification');
     await db.begin(async tx=>{
-      const condition = repairTables
-        ? `(n.repair_id IS NULL OR EXISTS (SELECT 1 FROM ${model(user,'defectrepair')} r WHERE r.id=n.repair_id AND r.status='done'))`
-        : 'true';
-      const removed = await deleteNotificationsSafe(
-        tx, table, tenant(user),
-        `n.id=$1 AND n.recipient_id=$2 AND ${condition} AND (n.button_deleted OR n.kind NOT IN ('alert','reminder','retry','review','defect'))`,
+      const [notice] = await tx.unsafe(
+        `SELECT * FROM ${notices} WHERE id=$1 AND recipient_id=$2 FOR UPDATE`,
         [id, uid],
-        { alias: 'n', returning: 'n.id' },
       );
-      check(removed.length,'Esta notificación no se puede quitar.',404);
+      check(notice, 'Esta notificación no se puede quitar.', 404);
+      if (repairTables && notice.repair_id) {
+        const [doneRepair] = await tx.unsafe(
+          `SELECT 1 FROM ${model(user,'defectrepair')} WHERE id=$1::uuid AND status='done'`,
+          [notice.repair_id],
+        );
+        check(doneRepair, 'Esta notificación no se puede quitar.', 404);
+      }
+      let dismissible = Boolean(notice.button_deleted) || !['alert','reminder','retry','review','defect'].includes(notice.kind);
+      if (!dismissible && notice.kind === 'defect' && !notice.button_deleted) {
+        if (user.role !== 'administrator') {
+          dismissible = true;
+        } else if (!user.primary_administrator) {
+          const currentBtn = notice.maintenance_key
+            ? await button(user, notice.maintenance_key, tx)
+            : await buttonByName(user, notice.plan_name, notice.button_name, tx);
+          if (currentBtn) {
+            const assigned = await roles(user, currentBtn, tx);
+            dismissible = !assigned.supervisors.some(member => String(member.id) === String(uid));
+          }
+        }
+      }
+      check(dismissible, 'Esta notificación no se puede quitar.', 404);
+      await deleteNotificationsSafe(tx, table, tenant(user), 'id=$1 AND recipient_id=$2', [id, uid], {returning: 'id'});
       await touch(user,[uid],tx);
     });
     return {saved:true};
@@ -966,22 +1059,43 @@ export function createInbox({db, q, table, tenant, userId, drive, credentials, r
     await db.begin(async tx => {
       const [notice] = await tx.unsafe(`SELECT * FROM ${notices} WHERE id=$1 AND kind='defect' AND NOT button_deleted FOR UPDATE`, [id]);
       check(notice, 'La alerta de desperfecto ya no está disponible.', 404);
-      if (!user.primary_administrator) {
-        if (notice.maintenance_key) {
-          const currentBtn = await button(user, notice.maintenance_key, tx);
-          if (currentBtn) {
-            const assigned = await roles(user, currentBtn, tx);
-            check(assigned.supervisors.some(member => String(member.id) === String(uid)), 'No tienes permiso para confirmar este desperfecto.', 403);
-          } else {
-            check(String(notice.recipient_id) === String(uid), 'No tienes permiso para confirmar este desperfecto.', 403);
-          }
+      const currentBtn = notice.maintenance_key
+        ? await button(user, notice.maintenance_key, tx)
+        : await buttonByName(user, notice.plan_name, notice.button_name, tx);
+      const isPrimary = Boolean(user.primary_administrator);
+      if (!isPrimary) {
+        if (currentBtn) {
+          const assigned = await roles(user, currentBtn, tx);
+          check(assigned.supervisors.some(member => String(member.id) === String(uid)), 'No tienes permiso para confirmar este desperfecto.', 403);
         } else {
           check(String(notice.recipient_id) === String(uid), 'No tienes permiso para confirmar este desperfecto.', 403);
         }
       }
-      const deleted = (notice.maintenance_key && notice.title)
-        ? await deleteNotificationsSafe(tx, table, tenant(user), "kind='defect' AND NOT button_deleted AND (id=$1 OR (maintenance_key=$2::uuid AND title=$3))", [notice.id, notice.maintenance_key, notice.title], { returning: 'recipient_id' })
-        : await deleteNotificationsSafe(tx, table, tenant(user), "kind='defect' AND NOT button_deleted AND (id=$1 OR (plan_name=$2 AND button_name=$3 AND message=$4 AND description=$5))", [notice.id, notice.plan_name, notice.button_name, notice.message, notice.description], { returning: 'recipient_id' });
+      let deleted;
+      if (!isPrimary && !currentBtn) {
+        deleted = await deleteNotificationsSafe(tx, table, tenant(user), 'id=$1', [notice.id], { returning: 'recipient_id' });
+      } else if (notice.maintenance_key && notice.title) {
+        deleted = await deleteNotificationsSafe(
+          tx, table, tenant(user),
+          `kind='defect' AND NOT button_deleted AND (
+             id=$1
+             OR (maintenance_key=$2::uuid AND title=$3)
+             OR (plan_name=$4 AND button_name=$5 AND description=$6 AND (message=$7 OR title='' OR maintenance_key IS NULL))
+           )`,
+          [notice.id, notice.maintenance_key, notice.title, notice.plan_name, notice.button_name, notice.description, notice.message],
+          { returning: 'recipient_id' },
+        );
+      } else {
+        deleted = await deleteNotificationsSafe(
+          tx, table, tenant(user),
+          `kind='defect' AND NOT button_deleted AND (
+             id=$1
+             OR (plan_name=$2 AND button_name=$3 AND description=$4 AND (message=$5 OR title='' OR maintenance_key IS NULL))
+           )`,
+          [notice.id, notice.plan_name, notice.button_name, notice.description, notice.message],
+          { returning: 'recipient_id' },
+        );
+      }
       await touch(user, deleted.map(r => r.recipient_id), tx);
     });
     return {confirmed: true};
